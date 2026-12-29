@@ -46,6 +46,24 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(m33_tests).step);
     test_step.dependOn(&b.addRunArtifact(ui_tests).step);
 
+    const ble_mod = b.addModule("ble", .{
+        .root_source_file = b.path("src/ble/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const ble_tests = b.addTest(.{ .root_module = ble_mod });
+    test_step.dependOn(&b.addRunArtifact(ble_tests).step);
+
+    const ble_e2e_mod = b.createModule(.{
+        .root_source_file = b.path("tests/ble_bbw_e2e.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ble", .module = ble_mod },
+        },
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ble_e2e_mod })).step);
+
     const m33_e2e_mod = b.createModule(.{
         .root_source_file = b.path("tests/m33_safety_e2e.zig"),
         .target = target,
