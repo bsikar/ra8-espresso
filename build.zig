@@ -8,10 +8,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // Optional local checkout roots and emulator integration flags (mirroring ra8-dap-ereader).
-    const fw_root = b.option([]const u8, "fw-root", "Path to local bsikar/ra8-firmware checkout");
+    // Optional emulator integration flag.
     const with_emu = b.option(bool, "with-emu", "Enable ra8-emulator integration targets") orelse false;
-    _ = fw_root;
 
     const test_step = b.step("test", "Run host unit and E2E tests for ra8-espresso");
 
@@ -87,6 +85,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "board", .module = board_mod },
             .{ .name = "net", .module = net_mod },
         },
     });
@@ -251,10 +250,22 @@ pub fn build(b: *std.Build) void {
         .root_module = net_fs_m85,
     });
 
+    const ble_fs_m85 = b.createModule(.{
+        .root_source_file = b.path("src/ble/root.zig"),
+        .target = cpu0_target,
+        .optimize = .ReleaseSmall,
+        .unwind_tables = .none,
+    });
+    const ble_m85_obj = b.addObject(.{
+        .name = "ra8_espresso_ble_m85",
+        .root_module = ble_fs_m85,
+    });
+
     const fs_step = b.step("freestanding", "Build freestanding RA8D2 Cortex-M85 (cpu0) and Cortex-M33 (cpu1) ELFs");
     fs_step.dependOn(&b.addInstallArtifact(cpu0_elf, .{}).step);
     fs_step.dependOn(&b.addInstallArtifact(cpu1_elf, .{}).step);
     fs_step.dependOn(&net_m85_obj.step);
+    fs_step.dependOn(&ble_m85_obj.step);
 
     // Optional ra8-emulator CustomPart, 7-scenario SIL fault gate, and `--web` preview.
     if (with_emu) {

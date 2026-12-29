@@ -12,6 +12,7 @@
 //!    - In-system ESP32-C6 OTA over HTTP `/api/ota/c6` + hardware recovery bootloader fallback
 
 const std = @import("std");
+const board = @import("board");
 const net = @import("net");
 
 const state = net.state;
@@ -387,4 +388,15 @@ test "E2E: Dual-chip OTA full RA8D2 round-trip + forced bad-image rollback + ESP
     sim_c6.unresponsive_after_boot = true;
     try std.testing.expectEqual(@as(u32, 1), try c6_ota.triggerRecovery());
     try std.testing.expectEqual(@as(u32, 1), sim_c6.recovery_resets);
+}
+
+test "OTA max_ra8_image_bytes matches symmetric MRAM_APP_SLOT_A/B partitions" {
+    try std.testing.expectEqual(
+        board.linker_contract.mram_app_slot_a.size,
+        board.linker_contract.mram_app_slot_b.size,
+    );
+    try std.testing.expectEqual(
+        board.linker_contract.mram_app_slot_a.size,
+        ota.max_ra8_image_bytes,
+    );
 }

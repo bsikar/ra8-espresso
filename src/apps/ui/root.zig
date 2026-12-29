@@ -3,7 +3,7 @@
 //!
 //! Public entry point for `ra8-espresso` UI (`RA8FW-2085`): pure-Zig freestanding
 //! RA8D2 Cortex-M85 1024x600 GLCDC + DRW espresso dashboard targeting ER-TFT070-6
-//! with zero external SDRAM (< 2 MiB on-chip SRAM).
+//! with zero external SDRAM (1,664 KiB on-chip SRAM).
 
 pub const framebuffer = @import("framebuffer.zig");
 pub const font = @import("font.zig");

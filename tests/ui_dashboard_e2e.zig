@@ -3,7 +3,7 @@
 //!
 //! End-to-end verification suite for RA8FW-2085:
 //! - Both RGB565 single-buffered (1,228,800 B + VSYNC dirty-rect) and CLUT8
-//!   double-buffered (2 x 614,400 = 1,228,800 B) modes within 2 MiB RA8D2 SRAM.
+//!   double-buffered (2 x 614,400 = 1,228,800 B) modes within 1,664 KiB RA8D2 on-chip SRAM.
 //! - Home/Ready, Live Shot (10-20 Hz curves), Schedule & Settings (M33 MRAM IPC,
 //!   DreamSteam 145-150 C, BLE scale, OTA), Auto-Backflush, touch + rotary input.
 //! - `--web` RGB888 framebuffer export hook.

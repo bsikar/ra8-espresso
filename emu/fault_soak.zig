@@ -437,7 +437,7 @@ test "SIL fault 4: power-on latched Brew switch rejected per IEC 60335-1 until c
     _ = try rig.mounted().control("sw.power", "1", &ctl);
     try rig.runClosedLoopMs(500, true, true);
 
-    // IEC 60335-1: power-on latched Brew MUST be rejected — pump and solenoid MUST stay OFF!
+    // IEC 60335-1: power-on latched Brew MUST be rejected -- pump and solenoid MUST stay OFF!
     try std.testing.expect(rig.ctrl.faults.power_on_brew_latched);
     try std.testing.expect(rig.ctrl.mode != .brewing);
     try std.testing.expect(!rig.state().virtual.effective_pump_on);
