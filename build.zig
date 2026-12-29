@@ -26,11 +26,28 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const m33_mod = b.addModule("m33", .{
+        .root_source_file = b.path("src/board/m33/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const board_tests = b.addTest(.{ .root_module = board_mod });
     const plant_tests = b.addTest(.{ .root_module = plant_mod });
+    const m33_tests = b.addTest(.{ .root_module = m33_mod });
     test_step.dependOn(&b.addRunArtifact(board_tests).step);
     test_step.dependOn(&b.addRunArtifact(plant_tests).step);
+    test_step.dependOn(&b.addRunArtifact(m33_tests).step);
+
+    const m33_e2e_mod = b.createModule(.{
+        .root_source_file = b.path("tests/m33_safety_e2e.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "m33", .module = m33_mod },
+        },
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m33_e2e_mod })).step);
 
     const plant_e2e_mod = b.createModule(.{
         .root_source_file = b.path("tests/plant_e2e.zig"),
@@ -59,6 +76,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "board", .module = board_mod },
             .{ .name = "plant", .module = plant_mod },
+            .{ .name = "m33", .module = m33_mod },
         },
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cpu0_host_mod })).step);
@@ -98,6 +116,11 @@ pub fn build(b: *std.Build) void {
         .target = cpu1_target,
         .optimize = .ReleaseSmall,
     });
+    const m33_fs_m33 = b.createModule(.{
+        .root_source_file = b.path("src/board/m33/root.zig"),
+        .target = cpu1_target,
+        .optimize = .ReleaseSmall,
+    });
 
     const cpu0_m85_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -117,6 +140,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "board", .module = board_fs_m33 },
             .{ .name = "plant", .module = plant_fs_m33 },
+            .{ .name = "m33", .module = m33_fs_m33 },
         },
     });
 
