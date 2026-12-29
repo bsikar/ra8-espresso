@@ -13,7 +13,7 @@
 //!   - RTC  (Realtime Clock, VBATT 32.768 kHz): base 0x4020_2000, BCD calendar & alarm
 //!   - ADC_B (12/16-bit SAR ADC): base 0x4033_8000, ratiometric pressure channel
 //!   - SPI0 (MAX31865 PT1000 RTD): base 0x4035_C000
-//!   - IPC  (Dual-core M33 <-> M85): base 0x4002_0000, shared SRAM 0x2210_0000
+//!   - IPC  (Dual-core M33 <-> M85): base 0x4002_0000, shared SRAM 0x221E_0000
 
 const std = @import("std");
 const ac = @import("ac_zero_cross.zig");
@@ -29,7 +29,7 @@ pub const Ra8d2Base = struct {
     pub const poeg0: usize = 0x4021_2000;
     pub const adc_b: usize = 0x4033_8000;
     pub const spi0: usize = 0x4035_C000;
-    pub const shared_sram: usize = 0x2210_0000;
+    pub const shared_sram: usize = 0x221E_0000;
 };
 
 /// POEG register layout (R01UH1065EJ, POEG section).
