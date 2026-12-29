@@ -89,7 +89,6 @@ pub const espresso_ra8d2_machine: machine_mod.Machine = .{
     .part = .ra8d2,
 };
 
-
 pub const LoadedBootElf = struct {
     bytes: []u8,
     is_real_built_elf: bool,
