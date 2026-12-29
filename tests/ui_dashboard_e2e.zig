@@ -13,13 +13,13 @@ const board = @import("board");
 const plant = @import("plant");
 const ui = @import("ui");
 
-test "RA8D2 zero-SDRAM budget fits both RGB565 single and CLUT8 double inside 2 MiB SRAM" {
+test "RA8D2 zero-SDRAM budget fits both RGB565 single and CLUT8 double inside 1664 KiB SRAM" {
     try std.testing.expect(!board.memory_map.has_external_sdram);
     try std.testing.expectEqual(@as(usize, 1_228_800), ui.framebuffer.rgb565_single_bytes);
     try std.testing.expectEqual(@as(usize, 1_228_800), ui.framebuffer.clut8_double_bytes);
     try std.testing.expect(@sizeOf(ui.framebuffer.Surface(.clut8_double)) <= board.linker_contract.sram_display_fb.size);
     try std.testing.expect(@sizeOf(ui.framebuffer.Surface(.rgb565_single)) <= board.linker_contract.sram_display_fb.size);
-    try std.testing.expectEqual(@as(u64, 2 * 1024 * 1024), board.linker_contract.totalBytesForSpace(.sram));
+    try std.testing.expectEqual(@as(u64, 1664 * 1024), board.linker_contract.totalBytesForSpace(.sram));
 }
 
 test "E2E 6:30 AM session: Home -> Preheat -> Live Shot 20 Hz curves -> Settings -> Auto-Backflush" {

@@ -9,7 +9,7 @@
 //!   - VBATT 32.768 kHz RTC wake schedule + 16 A safety relay Standby cutoff
 //!   - Hard 60 s shot timeout, dT/dt dry-fire latch, M85 hang House Default fallback
 //!   - POEG + IWDT + WdtSupervisor feeding external TPS3823 HV_EN watchdog rail
-//!   - Lock-free shared-SRAM IPC mailbox at `SRAM_IPC` (`0x221E_0000`)
+//!   - Lock-free shared-SRAM IPC mailbox at `SRAM_IPC` (`0x2218_0000`)
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -27,7 +27,7 @@ extern const g_ra8_cpu1_data_load: u32;
 extern var g_ra8_cpu1_bss_start: u32;
 extern var g_ra8_cpu1_bss_end: u32;
 
-/// Lock-free M33 <-> M85 shared-SRAM mailbox placed in `.ipc_mailbox` (`0x221E_0000`).
+/// Lock-free M33 <-> M85 shared-SRAM mailbox placed in `.ipc_mailbox` (`0x2218_0000`).
 var g_m33_mailbox: m33.ipc.SharedMailbox = .{};
 
 /// Zero-heap static M33 safety controller instance.
@@ -44,22 +44,37 @@ var g_mram_schedule: m33.rtc_schedule.MramScheduleRecord = .{};
 
 const BareMetalHw = struct {
     fn readMax31865(_: *anyopaque) m33.ra8d2_hw.Max31865Raw {
-        // SPI0 MAX31865 frame transfer is populated when SPI0 DMA/IRQ driver is active;
-        // default safe fault-flagged reading prevents blind heating if unconfigured.
+        if (is_freestanding) {
+            const spi0: *volatile m33.ra8d2_hw.SpiBRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.spi0);
+            const port7: *volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port7);
+            return m33.ra8d2_hw.mmioSpi0ReadMax31865(spi0, port7);
+        }
+        // Host unit test fallback: safe fault-flagged default prevents blind heating.
         return .{ .rtd_msb = 0xFF, .rtd_lsb = 0xFE, .fault_reg = m33.sensors.Max31865FaultBits.rtd_high_thresh, .spi_ok = false };
     }
 
     fn readPressureAdc(_: *anyopaque) u16 {
+        if (is_freestanding) {
+            return m33.ra8d2_hw.mmioAdcBScanPressure(m33.ra8d2_hw.Ra8d2Base.adc_b);
+        }
         return 0;
     }
 
     fn readSwitches(_: *anyopaque) m33.switches.RawSwitchLevels {
+        if (is_freestanding) {
+            const port0: *const volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port0);
+            return m33.ra8d2_hw.mmioPortReadSwitches(port0);
+        }
         return .{ .power = false, .brew = false, .steam = false };
     }
 
     fn applyActuators(_: *anyopaque, out: m33.ac_zero_cross.ActuatorOutputs) void {
         const ptr: *volatile m33.ac_zero_cross.ActuatorOutputs = &g_last_outputs;
         ptr.* = out;
+        if (is_freestanding) {
+            const port1: *volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port1);
+            m33.ra8d2_hw.mmioPortApplyActuators(port1, out);
+        }
     }
 
     fn refreshIwdt(_: *anyopaque) void {
@@ -70,7 +85,10 @@ const BareMetalHw = struct {
     }
 
     fn strobeTps3823Wdi(_: *anyopaque) void {
-        // Hardware WDI GPIO toggle hook (active only when WdtSupervisor healthy and no critical fault).
+        if (is_freestanding) {
+            const port1: *volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port1);
+            m33.ra8d2_hw.mmioPortToggleOutputPin(port1, m33.ra8d2_hw.PinBits.p1_wdt_heartbeat_out);
+        }
     }
 
     fn setPoegShutoff(_: *anyopaque, shutoff: bool) void {
@@ -166,6 +184,9 @@ fn resetHandler() callconv(.c) noreturn {
             data_ptr[0] = load_ptr[0];
         }
 
+        const systick: *volatile m33.ra8d2_hw.SysTickRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.systick);
+        m33.ra8d2_hw.mmioSysTickInit(systick, m33.ra8d2_hw.m33_systick_1ms_reload);
+
         const hw = BareMetalHw.ops();
         g_m33_ctrl = m33.EspressoM33Controller.init(.{}, g_mram_schedule, 0, 1);
         g_m33_ctrl.start(hw, &g_m33_mailbox);
@@ -211,7 +232,7 @@ comptime {
 }
 
 test "CPU1 M33 safety core aligns shared-SRAM IPC base and defaults to safe state" {
-    try std.testing.expectEqual(@as(u32, 0x221E_0000), board.linker_contract.ipc_mailbox_base);
+    try std.testing.expectEqual(@as(u32, 0x2218_0000), board.linker_contract.ipc_mailbox_base);
     try std.testing.expectEqual(@as(usize, board.linker_contract.ipc_mailbox_base), m33.ra8d2_hw.Ra8d2Base.shared_sram);
     var mb = m33.ipc.SharedMailbox{};
     var ctrl = m33.EspressoM33Controller.init(.{ .use_wdt_supervisor = false }, .{}, 0, 1);

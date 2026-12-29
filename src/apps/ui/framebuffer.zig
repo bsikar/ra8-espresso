@@ -13,10 +13,10 @@ pub const width: u16 = 1024;
 pub const height: u16 = 600;
 pub const pixel_count: usize = @as(usize, width) * @as(usize, height);
 
-/// RA8D2 on-chip SRAM capacity (2 MiB, zero external SDRAM).
-pub const ra8d2_sram_total_bytes: usize = 2 * 1024 * 1024;
-/// Reserved SRAM budget for M33 safety core + shared IPC + M85 stack/net/UI state.
-pub const non_fb_sram_budget_bytes: usize = 512 * 1024;
+/// RA8D2 contiguous on-chip system SRAM capacity (1,664 KiB = SRAM0 1024 KiB + SRAM1 640 KiB, zero SDRAM).
+pub const ra8d2_sram_total_bytes: usize = 1664 * 1024;
+/// Reserved SRAM budget for M33 safety core (64 KiB) + shared IPC (64 KiB) + M85 OS/net/UI state (256 KiB; M85 stack lives in DTCM).
+pub const non_fb_sram_budget_bytes: usize = 384 * 1024;
 
 pub const clut8_single_bytes: usize = pixel_count;
 pub const clut8_double_bytes: usize = pixel_count * 2;
@@ -441,8 +441,8 @@ test "ER-TFT070-6 timing and 2 MB on-chip SRAM budget leave comfortable headroom
     const pclk = er_tft070_6_timing.pixelClockHz(60);
     try std.testing.expect(pclk >= 50_000_000 and pclk <= 52_000_000);
 
-    try std.testing.expect(BufferMode.clut8_double.sramHeadroomBytes() > 300 * 1024);
-    try std.testing.expect(BufferMode.rgb565_single.sramHeadroomBytes() > 300 * 1024);
+    try std.testing.expect(BufferMode.clut8_double.sramHeadroomBytes() > 64 * 1024);
+    try std.testing.expect(BufferMode.rgb565_single.sramHeadroomBytes() > 64 * 1024);
 }
 
 test "DirtyRects merges overlapping regions and caps overflow safely" {

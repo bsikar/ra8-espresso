@@ -9,7 +9,7 @@
 
 ## Memory Map (`src/board/memory_map.zig` & `linker_contract.zig`)
 
-All runtime buffers fit strictly inside the RA8D2's **2 MiB on-chip SRAM** and **1 MiB on-chip MRAM** â€” **zero external SDRAM** is used or permitted by the linker contract:
+All runtime buffers fit strictly inside the RA8D2's **1,664 KiB on-chip SRAM** and **1 MiB on-chip MRAM** â€” **zero external SDRAM** is used or permitted by the linker contract:
 
 | Region | Base | Size | Owner | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
@@ -22,8 +22,8 @@ All runtime buffers fit strictly inside the RA8D2's **2 MiB on-chip SRAM** and *
 | `SRAM_CPU0_OS` | `0x2200_0000` | 1024 KiB - 256 B | CPU0 M85 | OS, UI, telemetry |
 | `NOINIT_CRASHLOG` | `0x220F_FF00` | 256 B | CPU0 M85 | Warm-reset crashlog |
 | `SRAM_DISPLAY_FB` | `0x2210_0000` | 896 KiB | CPU0 M85 | On-chip display framebuffer |
-| `SRAM_IPC` | `0x221E_0000` | 64 KiB | Shared | Lock-free CPU0 <-> CPU1 IPC mailbox |
-| `SRAM_CPU1` | `0x221F_0000` | 64 KiB | CPU1 M33 | Safety core RAM + 8 KiB stack |
+| `SRAM_IPC` | `0x2218_0000` | 64 KiB | Shared | Lock-free CPU0 <-> CPU1 IPC mailbox |
+| `SRAM_CPU1` | `0x2219_0000` | 64 KiB | CPU1 M33 | Safety core RAM + 8 KiB stack |
 
 ## Pure-Zig Plant & Control Core (`src/plant/`)
 

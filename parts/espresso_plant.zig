@@ -27,7 +27,7 @@ pub const PlantOutputs = plant_mod.PlantOutputs;
 pub const Max31865 = max31865_mod.Max31865;
 pub const RtdFault = max31865_mod.InjectedFault;
 
-/// Authoritative RA8D2 BGA-289 pin mapping locked to `espresso/specs/pinmux.json`.
+/// Authoritative RA8D2 BGA-289 pin mapping locked to `ra8-espresso/specs/pinmux.json`.
 /// Port indices: P0..P9 = 0..9, PA = 10, PB = 11, PC = 12, PD = 13.
 pub const Pin = struct {
     port: u8,

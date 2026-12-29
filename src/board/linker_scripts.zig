@@ -69,7 +69,7 @@ pub const ra8d2_cpu0_m85_ld: []const u8 = blk: {
     break :blk
     \\/* SPDX-License-Identifier: MIT
     \\ * Copyright (c) 2026 Brighton Sikarskie
-    \\ * Generated from src/board/linker_contract.zig (RA8D2 CPU0 Cortex-M85, 2 MiB on-chip SRAM only).
+    \\ * Generated from src/board/linker_contract.zig (RA8D2 CPU0 Cortex-M85, 1664 KiB on-chip SRAM only).
     \\ */
     \\
     \\ENTRY(_start)
@@ -334,10 +334,10 @@ comptime {
 test "generated RA8D2 CPU0 M85 and CPU1 M33 linker scripts match contract with zero SDRAM" {
     try validateAll();
     try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu0_m85_ld, "MRAM_APP_A (rx) : ORIGIN = 0x02010000, LENGTH = 0x00070000") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu0_m85_ld, "SRAM_DISPLAY_FB (rw) : ORIGIN = 0x220B0000, LENGTH = 0x00130000") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu0_m85_ld, "SRAM_IPC (rw) : ORIGIN = 0x221E0000, LENGTH = 0x00010000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu0_m85_ld, "SRAM_DISPLAY_FB (rw) : ORIGIN = 0x22050000, LENGTH = 0x00130000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu0_m85_ld, "SRAM_IPC (rw) : ORIGIN = 0x22180000, LENGTH = 0x00010000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu1_m33_ld, "MRAM_CPU1 (rx) : ORIGIN = 0x020F0000, LENGTH = 0x00010000") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu1_m33_ld, "SRAM_CPU1 (rwx) : ORIGIN = 0x221F0000, LENGTH = 0x00010000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu1_m33_ld, "SRAM_CPU1 (rwx) : ORIGIN = 0x22190000, LENGTH = 0x00010000") != null);
 }
 
 test "negative script verifier rejects heap sections, heap anchors, and SDRAM references" {

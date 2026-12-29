@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Dual-core RA8D2 MRAM, ITCM, DTCM, and 2 MiB on-chip SRAM partition contract
+//! Dual-core RA8D2 MRAM, ITCM, DTCM, and 1,664 KiB on-chip SRAM partition contract
 //! for `ra8-espresso` (ZERO external SDRAM).
 //!
 //! Enforces compile-time non-overlap, alignment, parent-window containment,
@@ -52,7 +52,7 @@ pub const dma_align_bytes: u32 = 32;
 pub const stack_align_bytes: u32 = 8;
 
 /// Shared IPC mailbox constants (must match CPU0 and CPU1 linker scripts).
-pub const ipc_mailbox_base: u32 = 0x221E_0000;
+pub const ipc_mailbox_base: u32 = 0x2218_0000;
 pub const ipc_mailbox_size: u32 = 64 * 1024;
 
 /// On-chip TCM partitions (Cortex-M85 64 KiB ITCM + 64 KiB DTCM).
@@ -124,13 +124,13 @@ pub const mram_cpu1_safety: Partition = .{
     .access = .rx,
 };
 
-/// On-chip 2 MiB SRAM partitions (ZERO external SDRAM).
+/// On-chip 1,664 KiB contiguous system SRAM partitions (`0x2200_0000..0x221A_0000`, ZERO SDRAM).
 pub const sram_cpu0_os: Partition = .{
     .name = "SRAM_CPU0_OS",
     .space = .sram,
     .owner = .cpu0_m85,
     .base = 0x2200_0000,
-    .size = (704 * 1024) - 256,
+    .size = (320 * 1024) - 256,
     .min_align = 256,
     .access = .rwx,
 };
@@ -139,7 +139,7 @@ pub const sram_noinit_crashlog: Partition = .{
     .name = "SRAM_NOINIT_CRASHLOG",
     .space = .sram,
     .owner = .cpu0_m85,
-    .base = 0x220A_FF00,
+    .base = 0x2204_FF00,
     .size = 256,
     .min_align = 256,
     .access = .rw,
@@ -149,7 +149,7 @@ pub const sram_display_fb: Partition = .{
     .name = "SRAM_DISPLAY_FB",
     .space = .sram,
     .owner = .cpu0_m85,
-    .base = 0x220B_0000,
+    .base = 0x2205_0000,
     .size = 1216 * 1024,
     .min_align = 4 * 1024,
     .access = .rw,
@@ -169,13 +169,13 @@ pub const sram_cpu1_safety: Partition = .{
     .name = "SRAM_CPU1_SAFETY",
     .space = .sram,
     .owner = .cpu1_m33,
-    .base = 0x221F_0000,
+    .base = 0x2219_0000,
     .size = 64 * 1024,
     .min_align = 4 * 1024,
     .access = .rwx,
 };
 
-/// CPU1 (Cortex-M33) 8 KiB stack at top of `SRAM_CPU1_SAFETY` (`0x221F_E000..0x2220_0000`).
+/// CPU1 (Cortex-M33) 8 KiB stack at top of `SRAM_CPU1_SAFETY` (`0x2219_E000..0x221A_0000`).
 pub const cpu1_default_stack_size: u32 = 8 * 1024;
 pub const cpu1_stack_top: u32 = sram_cpu1_safety.base + sram_cpu1_safety.size;
 pub const cpu1_stack_limit: u32 = cpu1_stack_top - cpu1_default_stack_size;
@@ -291,14 +291,15 @@ comptime {
     validateAll() catch |err| @compileError("linker_contract invariant failed: " ++ @errorName(err));
 }
 
-test "RA8D2 linker contract accounts for 100% of MRAM, TCM, and 2 MiB SRAM with symmetric A/B slots" {
+test "RA8D2 linker contract accounts for 100% of MRAM, TCM, and 1664 KiB SRAM with symmetric A/B slots" {
     try validateAll();
     try std.testing.expectEqual(@as(u64, 1024 * 1024), totalBytesForSpace(.mram));
-    try std.testing.expectEqual(@as(u64, 2 * 1024 * 1024), totalBytesForSpace(.sram));
+    try std.testing.expectEqual(@as(u64, 1664 * 1024), totalBytesForSpace(.sram));
     try std.testing.expectEqual(mram_app_slot_a.size, mram_app_slot_b.size);
     try std.testing.expectEqual(@as(u32, 0x020F_0000), mram_cpu1_safety.base);
-    try std.testing.expectEqual(@as(u32, 0x221E_0000), sram_ipc_mailbox.base);
-    try std.testing.expectEqual(@as(u32, 0x221F_0000), sram_cpu1_safety.base);
+    try std.testing.expectEqual(@as(u32, 0x2218_0000), sram_ipc_mailbox.base);
+    try std.testing.expectEqual(@as(u32, 0x2219_0000), sram_cpu1_safety.base);
+    try std.testing.expectEqual(@as(u32, 0x221A_0000), cpu1_stack_top);
     const slot_b = findByName("MRAM_APP_SLOT_B") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 448 * 1024), slot_b.size);
 }
@@ -330,7 +331,7 @@ test "linker negative checks reject overlap, misalignment, duplicate names, and 
         .name = "BAD_OOB",
         .space = .sram,
         .owner = .cpu1_m33,
-        .base = 0x221F_0000,
+        .base = 0x2219_0000,
         .size = 128 * 1024,
         .min_align = 4096,
         .access = .rwx,
