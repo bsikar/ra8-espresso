@@ -31,13 +31,20 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const ui_mod = b.addModule("ui", .{
+        .root_source_file = b.path("src/apps/ui/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const board_tests = b.addTest(.{ .root_module = board_mod });
     const plant_tests = b.addTest(.{ .root_module = plant_mod });
     const m33_tests = b.addTest(.{ .root_module = m33_mod });
+    const ui_tests = b.addTest(.{ .root_module = ui_mod });
     test_step.dependOn(&b.addRunArtifact(board_tests).step);
     test_step.dependOn(&b.addRunArtifact(plant_tests).step);
     test_step.dependOn(&b.addRunArtifact(m33_tests).step);
+    test_step.dependOn(&b.addRunArtifact(ui_tests).step);
 
     const m33_e2e_mod = b.createModule(.{
         .root_source_file = b.path("tests/m33_safety_e2e.zig"),
@@ -60,6 +67,18 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = plant_e2e_mod })).step);
 
+    const ui_e2e_mod = b.createModule(.{
+        .root_source_file = b.path("tests/ui_dashboard_e2e.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "board", .module = board_mod },
+            .{ .name = "plant", .module = plant_mod },
+            .{ .name = "ui", .module = ui_mod },
+        },
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui_e2e_mod })).step);
+
     const cpu0_host_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -67,6 +86,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "board", .module = board_mod },
             .{ .name = "plant", .module = plant_mod },
+            .{ .name = "ui", .module = ui_mod },
         },
     });
     const cpu1_host_mod = b.createModule(.{
@@ -106,6 +126,11 @@ pub fn build(b: *std.Build) void {
         .target = cpu0_target,
         .optimize = .ReleaseSmall,
     });
+    const ui_fs_m85 = b.createModule(.{
+        .root_source_file = b.path("src/apps/ui/root.zig"),
+        .target = cpu0_target,
+        .optimize = .ReleaseSmall,
+    });
     const board_fs_m33 = b.createModule(.{
         .root_source_file = b.path("src/board/root.zig"),
         .target = cpu1_target,
@@ -130,6 +155,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "board", .module = board_fs_m85 },
             .{ .name = "plant", .module = plant_fs_m85 },
+            .{ .name = "ui", .module = ui_fs_m85 },
         },
     });
     const cpu1_m33_mod = b.createModule(.{

@@ -67,9 +67,9 @@ pub const on_chip = struct {
     pub const ofs_cfg: Region = .{ .name = "OFS_CFG", .base = 0x02C9_F000, .size = 2 * 1024, .access = .r, .kind = .internal_option_memory };
     pub const ofs_otp: Region = .{ .name = "OFS_OTP", .base = 0x02E0_7000, .size = 68 * 1024, .access = .r, .kind = .internal_option_memory };
     pub const dtcm: Region = .{ .name = "DTCM", .base = 0x2000_0000, .size = m85_dtcm_bytes, .access = .rwx, .kind = .internal_tcm };
-    pub const sram_cpu0: Region = .{ .name = "SRAM_CPU0", .base = 0x2200_0000, .size = (1024 * 1024) - 256, .access = .rwx, .kind = .internal_sram };
-    pub const noinit_crashlog: Region = .{ .name = "NOINIT_CRASHLOG", .base = 0x220F_FF00, .size = 256, .access = .rw, .kind = .internal_noinit };
-    pub const sram_display_fb: Region = .{ .name = "SRAM_DISPLAY_FB", .base = 0x2210_0000, .size = 896 * 1024, .access = .rw, .kind = .internal_sram };
+    pub const sram_cpu0: Region = .{ .name = "SRAM_CPU0", .base = 0x2200_0000, .size = (704 * 1024) - 256, .access = .rwx, .kind = .internal_sram };
+    pub const noinit_crashlog: Region = .{ .name = "NOINIT_CRASHLOG", .base = 0x220A_FF00, .size = 256, .access = .rw, .kind = .internal_noinit };
+    pub const sram_display_fb: Region = .{ .name = "SRAM_DISPLAY_FB", .base = 0x220B_0000, .size = 1216 * 1024, .access = .rw, .kind = .internal_sram };
     pub const sram_ipc: Region = .{ .name = "SRAM_IPC", .base = 0x221E_0000, .size = 64 * 1024, .access = .rw, .kind = .internal_sram };
     pub const sram_cpu1: Region = .{ .name = "SRAM_CPU1", .base = 0x221F_0000, .size = 64 * 1024, .access = .rwx, .kind = .internal_sram };
     pub const ns_mram_alias: Region = .{ .name = "NS_MRAM_ALIAS", .base = 0x1208_0000, .size = 512 * 1024, .access = .rx, .kind = .non_secure_alias, .is_alias = true };
