@@ -8,8 +8,9 @@
 //!   - `zig-out/bin/ra8_espresso_cpu0_m85.elf` (Cortex-M85 CPU0)
 //!   - `zig-out/bin/ra8_espresso_cpu1_m33.elf` (Cortex-M33 CPU1 safety core)
 //!
-//! Verifies ZERO external SDRAM segments, live dual-core execution, `ESP1`
-//! shared-SRAM IPC mailbox init at `0x221E_0000`, `MAX31865` SPI0 reads,
+//! Verifies ZERO external SDRAM segments, strict real-silicon 1,664 KiB SRAM
+//! (`<= 0x221A_0000`) on unmodified `catalog.ra8d2`, live dual-core execution,
+//! `ESP1` shared-SRAM IPC mailbox init at `0x2218_0000`, `MAX31865` SPI0 reads,
 //! `ADC_B` ratiometric pressure injection, `H11AA1` `P105/IRQ0` zero-cross
 //! edge train, `POEG0 -> GPT` output disable, and `1024x600` `ER-TFT070-6`
 //! PNG frame rendering for `--web`.
@@ -21,73 +22,11 @@ const m33 = @import("m33");
 
 pub const cpu0_elf_path = "zig-out/bin/ra8_espresso_cpu0_m85.elf";
 pub const cpu1_elf_path = "zig-out/bin/ra8_espresso_cpu1_m33.elf";
-pub const ipc_mailbox_addr: u32 = 0x221E_0000;
+pub const ipc_mailbox_addr: u32 = 0x2218_0000;
 
 const elf_mod = ra8.board.image.elf;
 const machine_mod = ra8.chip.core.machine;
 const memmap = ra8.chip.core.memmap;
-
-/// Compatibility RA8D2 Machine map covering the 2 MiB SRAM layout currently linked
-/// by `src/board/linker_contract.zig` (`0x2200_0000..0x2220_0000`, zero SDRAM).
-/// NOTE: Real Renesas RA8D2 silicon (R01UH1065EJ / `ra8-emulator` `memmap.sram_end`)
-/// has 1,664 KiB contiguous system SRAM (`0x2200_0000..0x221A_0000`); a linked bug
-/// tracks shrinking `SRAM_DISPLAY_FB`/`SRAM_IPC`/`SRAM_CPU1` to fit <= `0x221A_0000`.
-const espresso_regions = [_]machine_mod.memory.Region{
-    .{
-        .name = "MRAM",
-        .base = memmap.mram_base,
-        .size = memmap.mram_end - memmap.mram_base,
-        .track_code = true,
-        .role = .flash,
-    },
-    .{
-        .name = "DTCM",
-        .base = memmap.dtcm_base,
-        .size = memmap.dtcm_end - memmap.dtcm_base,
-        .track_code = true,
-    },
-    .{
-        .name = "SRAM",
-        .base = memmap.sram_base,
-        .size = memmap.sram_end - memmap.sram_base,
-        .shared = true,
-        .track_code = true,
-        .role = .sram,
-    },
-    .{
-        .name = "SRAM_UPPER_COMPAT",
-        .base = memmap.sram_end,
-        .size = 0x2220_0000 - memmap.sram_end,
-        .shared = true,
-        .track_code = false,
-    },
-    .{
-        .name = "PPB",
-        .base = memmap.ppb_base,
-        .size = memmap.ppb_size,
-        .perms = .{ .exec = false },
-        .role = .ppb,
-    },
-};
-
-const espresso_memory: machine_mod.memory.MemoryMap = .{
-    .regions = &espresso_regions,
-    .aliases = machine_mod.memory.ra8.aliases,
-    .mmio = machine_mod.memory.ra8.mmio,
-    .unknown_mmio = .shadow_alternating,
-    .attach_ra8_blocks = true,
-    .has_external = false,
-    .allow_extra_pages = true,
-    .enforce_extra_mram_holes = true,
-};
-
-pub const espresso_ra8d2_machine: machine_mod.Machine = .{
-    .name = "ra8d2",
-    .label = "RA8D2 (espresso zero-SDRAM)",
-    .cores = machine_mod.catalog.ra8d2.cores,
-    .memory = &espresso_memory,
-    .part = .ra8d2,
-};
 
 pub const LoadedBootElf = struct {
     bytes: []u8,
@@ -106,10 +45,10 @@ pub fn openEspressoSession(
         .custom => |entry| entry.part,
         .builtin => return error.UnknownPart,
     };
+    // Boot directly on unmodified real-silicon `catalog.ra8d2` (1,664 KiB SRAM <= 0x221A_0000, zero shim).
     return ra8.session.harness.open(allocator, io, .{
         .elf_bytes = cpu0_bytes,
         .device = .ra8d2,
-        .machine = &espresso_ra8d2_machine,
         .custom_part = part_spec,
         .history_frames = 0,
     });
@@ -125,13 +64,26 @@ pub fn hasNoSdramSegments(img: elf_mod.Image) bool {
     return true;
 }
 
+pub fn fitsRealSiliconSram(img: elf_mod.Image) bool {
+    var idx: u16 = 0;
+    while (idx < img.segmentCount()) : (idx += 1) {
+        const seg = img.loadSegment(idx) orelse continue;
+        if (seg.paddr >= memmap.sram_base and seg.paddr < 0x2240_0000) {
+            const end: u64 = @as(u64, seg.paddr) + @as(u64, seg.memsz);
+            if (end > memmap.sram_end) return false;
+        }
+    }
+    return true;
+}
+
 pub fn loadRealElf(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !LoadedBootElf {
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024));
     errdefer allocator.free(raw);
 
     const img = try elf_mod.Image.init(raw);
     if (!hasNoSdramSegments(img)) return error.ForbiddenSdramSegment;
-    const map = espresso_ra8d2_machine.memory;
+    if (!fitsRealSiliconSram(img)) return error.ExceedsRealRa8d2Sram;
+    const map = machine_mod.catalog.ra8d2.memory;
     if (img.vectorBaseFor(map) == null) return error.MissingVectorTable;
 
     return .{
@@ -235,7 +187,7 @@ test "e2e dual-core boot: real compiled RA8D2 cpu0 M85 + cpu1 M33 ELFs boot with
     try sess.setRunBudget(.cpu1, 200_000);
     _ = try sess.run(.cpu1, .cont);
 
-    // Verify CPU1 M33 initialized the lock-free ESP1 IPC mailbox at 0x221E_0000
+    // Verify CPU1 M33 initialized the lock-free ESP1 IPC mailbox at 0x2218_0000 on unmodified catalog.ra8d2
     // (or CPU0 wrote its boot header if CPU0 ran after CPU1).
     const ipc_magic = try readU32Le(sess, ipc_mailbox_addr);
     try std.testing.expect(ipc_magic == m33.ipc.ipc_magic or ipc_magic == 0xE590_19C0);
