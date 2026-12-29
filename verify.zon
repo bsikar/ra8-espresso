@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Brighton Sikarskie
+//
+// RFC 0002 unified verification contract for bsikar/ra8-espresso (RA8D2 dual-core
+// Cortex-M85 cpu0 OS/UI + Cortex-M33 cpu1 deterministic 60 Hz AC control & safety core).
+.{
+    .schema_version = 1,
+    .shared = .{
+        .lanes = .{"ek-ra8d2"},
+        .mode = .alive,
+        .expect_negative = .{
+            "HardFault",
+            "MemManage",
+            "BusFault",
+            "HEATER_RUNAWAY",
+            "SSR_STUCK_ON",
+            "DRY_FIRE_TRIP",
+            "THERMAL_FUSE_OPEN",
+        },
+        .hil_timeout_s = 30,
+        .elf_rel = "zig-out/bin/ra8_espresso_cpu0_m85.elf",
+        .cpu1_elf_rel = "zig-out/bin/ra8_espresso_cpu1_m33.elf",
+    },
+    .eil = .{
+        .device_override = .ra8d2,
+        .bus_errors = true,
+        .idle_skip = true,
+        .budgets = .{
+            .max_virtual_ms = 3000,
+            .max_instructions = 2_000_000,
+        },
+        .hardware_truth = .{
+            .mpu_violations = .{ .exact = 0 },
+            .sau_secure_faults = .{ .exact = 0 },
+            .bus_faults = .{ .exact = 0 },
+            .ecc_single_bit = .{ .exact = 0 },
+            .ecc_double_bit = .{ .exact = 0 },
+            .poeg_trips = .{ .exact = 0 },
+            .wdt_underflows = .{ .exact = 0 },
+            .iwdt_underflows = .{ .exact = 0 },
+            .allow_bkpt = false,
+            .allow_unmapped_access = false,
+        },
+    },
+}
