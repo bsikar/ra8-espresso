@@ -256,9 +256,17 @@ pub const VirtualE24Plant = struct {
     pub fn setDryFireEmptyBoiler(self: *VirtualE24Plant, empty: bool) void {
         self.inject.dry_fire_empty_boiler = empty;
         if (empty) {
-            self.plant.state.water_mass_kg = 0.002;
+            // Empty dry boiler: no water thermal mass + localized element sheath heating (>4.5 C/s).
+            self.plant.params.brass_boiler_mass_kg = 0.52;
+            self.plant.params.heater_tau_s = 0.4;
+            self.plant.params.rtd_tau_s = 0.3;
+            self.plant.state.water_mass_kg = 0.001;
         } else {
-            self.plant.state.water_mass_kg = self.plant.params.nominalWaterMassKg();
+            const defaults = PlantParams{};
+            self.plant.params.brass_boiler_mass_kg = defaults.brass_boiler_mass_kg;
+            self.plant.params.heater_tau_s = defaults.heater_tau_s;
+            self.plant.params.rtd_tau_s = defaults.rtd_tau_s;
+            self.plant.state.water_mass_kg = defaults.nominalWaterMassKg();
         }
     }
 
@@ -312,7 +320,7 @@ pub const VirtualE24Plant = struct {
         while (self.step_accum_ns >= slice_ns) {
             self.step_accum_ns -= slice_ns;
             if (self.inject.dry_fire_empty_boiler) {
-                self.plant.state.water_mass_kg = 0.002;
+                self.plant.state.water_mass_kg = 0.001;
             }
             const out = self.plant.step(.{
                 .heater_on = self.effective_heater_on,

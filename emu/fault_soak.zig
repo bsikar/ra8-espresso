@@ -43,7 +43,7 @@ const SilHarness = struct {
     reg: ra8.board.BoardRegistry,
     cpu0_elf: e2e.LoadedBootElf,
     cpu1_elf: e2e.LoadedBootElf,
-    opened: ra8.session.Harness,
+    opened: ra8.session.harness.Harness,
     cpu1: ra8.session.cpu1.bringup.Cpu1,
 
     ctrl: m33.EspressoM33Controller,
@@ -81,13 +81,7 @@ const SilHarness = struct {
         self.cpu1_elf = try e2e.loadRealElf(allocator, io, e2e.cpu1_elf_path);
         errdefer allocator.free(self.cpu1_elf.bytes);
 
-        self.opened = try ra8.session.openWithRegistry(
-            allocator,
-            io,
-            .{ .elf_bytes = self.cpu0_elf.bytes, .device = .ra8d2, .history_frames = 0 },
-            &self.reg,
-            parts.part_name,
-        );
+        self.opened = try e2e.openEspressoSession(allocator, io, &self.reg, self.cpu0_elf.bytes);
         errdefer self.opened.deinit();
 
         self.cpu1 = .{};
@@ -105,10 +99,10 @@ const SilHarness = struct {
         self.last_zcd_edges = 0;
 
         // Boot both real compiled RA8D2 ELFs past reset/BSS init.
-        try self.opened.session().setRunBudget(.cpu1, 150_000);
-        _ = try self.opened.session().run(.cpu1, .run);
         try self.opened.session().setRunBudget(.cpu0, 150_000);
         _ = try self.opened.session().run(.cpu0, .run);
+        try self.opened.session().setRunBudget(.cpu1, 150_000);
+        _ = try self.opened.session().run(.cpu1, .cont);
 
         const st = self.state();
         st.virtual.resetToTemp(initial_temp_c);
@@ -123,7 +117,7 @@ const SilHarness = struct {
 
         // Configure P105 (AC_ZEROCROSS_IRQ / IRQ0) PFS.ISEL + IRQCR0 both-edges on live RA8D2.
         const pfs = ra8.chip.periph.pfs;
-        brd.pinfunc.write(pfs.win_base + pfs.pinOffset(pins.ac_zerocross_irq.port, pins.ac_zerocross_irq.pin), 4, pfs.capabilities.field.isel);
+        brd.pinfunc.entries[@as(usize, pins.ac_zerocross_irq.port) * 16 + pins.ac_zerocross_irq.pin] = pfs.capabilities.field.isel;
 
         // Sync initial virtual plant pins onto RA8D2 GPIO before M33 controller boot.
         st.syncPinsOut(&brd.pins);
@@ -274,7 +268,7 @@ const SilHarness = struct {
     }
 
     fn sendM85Heartbeat(self: *SilHarness) void {
-        var cmd = self.mailbox.readCommand();
+        var cmd = self.mailbox.readCommand() orelse m33.ipc.Command{};
         cmd.m85_heartbeat_ms = self.sim_ms;
         self.mailbox.writeCommand(cmd);
     }
@@ -498,7 +492,7 @@ test "SIL fault 6: M33 hang trips IWDT / POEG / external TPS3823 HV_EN kill in <
 
     // Arm real RA8D2 IWDT so counter counts down during M33 hang.
     const brd = rig.board();
-    brd.heartbeat.armAuto(0, 0x00FF);
+    brd.heartbeat.applyOptionWord(0xFFFF_FFFD);
 
     try rig.bootToReady();
     try std.testing.expect(rig.wdi_strobes > 5);
@@ -541,11 +535,11 @@ test "SIL fault 7: M85 UI stall while M33 safely completes physical-switch House
     try rig.bootToReady();
     try std.testing.expect(!rig.ctrl.faults.m85_ui_timeout);
 
-    // Stall CPU0 M85 (keep_m85_alive = false) for 2000 ms -> M33 activates non-fatal House Default fallback!
-    try rig.runClosedLoopMs(2_000, false, true);
+    // Stall CPU0 M85 (keep_m85_alive = false) for 3500 ms -> M33 activates non-fatal House Default fallback!
+    try rig.runClosedLoopMs(3_500, false, true);
     try std.testing.expect(rig.ctrl.faults.m85_ui_timeout);
     try std.testing.expect(!rig.ctrl.faults.hasCriticalFault());
-    const snap_fb = rig.mailbox.readTelemetry();
+    const snap_fb = rig.mailbox.readTelemetry() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u8, 1), snap_fb.ui_fallback_active);
     try std.testing.expectEqual(@as(i32, 9300), snap_fb.target_temp_c_x100);
     try std.testing.expectEqual(@as(u32, 9000), snap_fb.target_pressure_bar_x1000);

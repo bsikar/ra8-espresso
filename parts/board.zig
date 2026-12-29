@@ -168,10 +168,12 @@ pub const EspressoState = struct {
         self.pins_ref = host.pins;
         self.sampleActuatorPins(host.pins, host.now_ns);
 
-        // Read GPT0 PWM & POEG output-disable state if GPT/POEG is active.
-        if (host.readPwm(0)) |pwm| {
-            self.virtual.actuators.poeg_shutoff_active = pwm.output_disabled;
-            self.virtual.actuators.bldc_duty_permille = pwm.duty_a_permille;
+        // Read GPT0 POEG output-disable state (HV hardware safety gate) and optional GPT1 BLDC PWM.
+        if (host.readPwm(0)) |pwm0| {
+            self.virtual.actuators.poeg_shutoff_active = pwm0.output_disabled;
+        } else |_| {}
+        if (host.readPwm(1)) |pwm1| {
+            self.virtual.actuators.bldc_duty_permille = if (pwm1.running and !pwm1.output_disabled) pwm1.duty_a_permille else 0;
         } else |_| {}
 
         const zcd_edge = self.virtual.stepNs(host.delta_ns);
@@ -350,11 +352,11 @@ pub const custom_part: CustomPart = .{
     .vtable = &vtable,
 };
 
-pub fn register(registry: *BoardRegistry) BoardRegistry.Error!void {
+pub fn register(registry: *BoardRegistry) ra8.board.registry.Error!void {
     try registry.register(&custom_part);
 }
 
-pub fn buildRegistry() BoardRegistry.Error!BoardRegistry {
+pub fn buildRegistry() ra8.board.registry.Error!BoardRegistry {
     var reg = BoardRegistry.init();
     try register(&reg);
     return reg;
@@ -362,9 +364,9 @@ pub fn buildRegistry() BoardRegistry.Error!BoardRegistry {
 
 /// Drive a firmware GPIO output pin directly on `ra8-emulator` (sets PDR output + PODR level).
 pub fn driveGpioOutput(g: *gpio.Gpio, p: Pin, high: bool) void {
-    const base = gpio.portAddress(p.port);
+    const base = gpio.win_base + @as(u32, p.port) * gpio.port_stride;
     const mask: u32 = @as(u32, 1) << p.pin;
-    const cur = g.read(base, 4);
+    const cur = g.readReg(base, 4);
     var next = cur | mask;
     const podr_bit: u32 = @as(u32, 1) << (@as(u5, p.pin) + 16);
     if (high) {
@@ -372,7 +374,7 @@ pub fn driveGpioOutput(g: *gpio.Gpio, p: Pin, high: bool) void {
     } else {
         next &= ~podr_bit;
     }
-    g.write(base, 4, next);
+    g.applyWrite(base, 4, next);
 }
 
 test "espresso CustomPart registers cleanly on ra8d2 with ZERO SDRAM and 1024x600 ER-TFT070-6" {
