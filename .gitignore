@@ -1,0 +1,11 @@
+.zig-cache/
+zig-out/
+zig-pkg/
+*.o
+*.elf
+*.bin
+*.hex
+*.map
+__pycache__/
+*.pyc
+.DS_Store
