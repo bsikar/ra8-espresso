@@ -64,6 +64,24 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ble_e2e_mod })).step);
 
+    const net_mod = b.addModule("net", .{
+        .root_source_file = b.path("src/net/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const net_tests = b.addTest(.{ .root_module = net_mod });
+    test_step.dependOn(&b.addRunArtifact(net_tests).step);
+
+    const net_e2e_mod = b.createModule(.{
+        .root_source_file = b.path("tests/net_ota_e2e.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "net", .module = net_mod },
+        },
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = net_e2e_mod })).step);
+
     const m33_e2e_mod = b.createModule(.{
         .root_source_file = b.path("tests/m33_safety_e2e.zig"),
         .target = target,
@@ -212,9 +230,21 @@ pub fn build(b: *std.Build) void {
     cpu1_elf.link_function_sections = true;
     cpu1_elf.link_data_sections = true;
 
+    const net_fs_m85 = b.createModule(.{
+        .root_source_file = b.path("src/net/root.zig"),
+        .target = cpu0_target,
+        .optimize = .ReleaseSmall,
+        .unwind_tables = .none,
+    });
+    const net_m85_obj = b.addObject(.{
+        .name = "ra8_espresso_net_m85",
+        .root_module = net_fs_m85,
+    });
+
     const fs_step = b.step("freestanding", "Build freestanding RA8D2 Cortex-M85 (cpu0) and Cortex-M33 (cpu1) ELFs");
     fs_step.dependOn(&b.addInstallArtifact(cpu0_elf, .{}).step);
     fs_step.dependOn(&b.addInstallArtifact(cpu1_elf, .{}).step);
+    fs_step.dependOn(&net_m85_obj.step);
 
     const fmt_check = b.addFmt(.{
         .paths = &.{
