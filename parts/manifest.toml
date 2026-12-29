@@ -1,0 +1,71 @@
+# Declarative RA8D2 hardware manifest for bsikar/ra8-espresso (Gaggia Classic E24 SIN035R).
+# Parsed by ra8-emulator src/board/parts_manifest.zig via `--parts-dir parts`.
+# Authoritative 289-BGA pinout locked to bsikar/ra8-hardware espresso/specs/pinmux.json (ZERO SDRAM).
+
+[board]
+name = "espresso"
+base_mcu = "ra8d2"
+sd_writable = false
+
+[[part]]
+name = "espresso_plant"
+kind = "custom"
+source = "espresso_plant.zig"
+bus = "gpio+gpt+poeg"
+mpn = "Gaggia Classic E24 (SIN035R) Virtual Plant"
+pins = "BOILER_SSR_CTRL(P101),PUMP_TRIAC_CTRL(P102),SOLENOID_TRIAC_CTRL(P103),SAFETY_RELAY_EN(P104),BLDC_PWM_OUT(P112),BLDC_TACH_IN(P113)"
+notes = "120V/60Hz 1350W 108mL brass boiler, ULKA EX5 pump, Shades 9-bar OPV, 3-way solenoid, 16A safety relay"
+
+[[part]]
+name = "max31865"
+kind = "custom"
+source = "max31865.zig"
+bus = "spi:spi0"
+mpn = "MAX31865ATP+ (PT1000 Class A RTD)"
+pins = "RTD_SPI_MISO(P700),RTD_SPI_MOSI(P701),RTD_SPI_SCK(P702),RTD_SPI_CS_N(P703),RTD_DRDY_N(P704)"
+notes = "4300 Ohm reference resistor, IEC 60751 Callendar-Van Dusen encoding, open/short/SPI fault injection"
+
+[[part]]
+name = "pressure_transducer"
+kind = "custom"
+source = "espresso_plant.zig"
+bus = "adc:adc_b:an000"
+mpn = "0-16 bar Ratiometric Pressure Transducer"
+pins = "PRESSURE_ADC_IN(P000/AN000),VREF_5V_DIV_ADC(P001/AN001),BOARD_NTC_ADC(P002/AN002)"
+notes = "12-bit ratiometric 10%-90% (410..3686 counts) with wire-break/short-Vdd fault injection"
+
+[[part]]
+name = "h11aa1_zcd"
+kind = "custom"
+source = "espresso_plant.zig"
+bus = "irq:irq0"
+mpn = "H11AA1 AC Zero-Cross Optocoupler"
+pins = "AC_ZEROCROSS_IRQ(P105/IRQ0)"
+notes = "120 Hz zero-cross edge train (8.333 ms half-cycle) with missing-ZCD and frequency-OOR fault injection"
+
+[[part]]
+name = "tps3823_hv_en"
+kind = "custom"
+source = "espresso_plant.zig"
+bus = "gpio+poeg"
+mpn = "TPS3823-33DBVR External Watchdog + POEG HV_EN"
+pins = "WDT_HEARTBEAT_OUT(P106),HV_EN_SENSE_IN(P107),POEG_HV_FAULT_N(P100/GTETRGA)"
+notes = "Hardware <200ms HV_EN kill rail gated on M33 WDI heartbeat strobes and POEG0 shutoff"
+
+[[part]]
+name = "switches"
+kind = "custom"
+source = "espresso_plant.zig"
+bus = "gpio"
+mpn = "Gaggia Classic E24 Dry-Contact Rocker Switches"
+pins = "SW_BREW_N(P004),SW_STEAM_N(P005),SW_POWER_N(P006)"
+notes = "Active-low dry-contact inputs with IEC 60335-1 power-on latched Brew rejection support"
+
+[[part]]
+name = "er_tft070_6"
+kind = "custom"
+source = "espresso_plant.zig"
+bus = "glcdc:rgb565"
+mpn = "ER-TFT070-6 1024x600 RGB565 TFT + Capacitive Touch"
+pins = "LCD_CLK(P515),LCD_HSYNC(P805),LCD_VSYNC(P806),LCD_DE(P807),LCD_BLEN(P514),LCD_RST_N(P606),TP_INT_N(P111/IRQ19)"
+notes = "1024x600 RGB565 preview framebuffer served live via ra8.web (--web) with zero external SDRAM"

@@ -12,7 +12,6 @@ pub fn build(b: *std.Build) void {
     const fw_root = b.option([]const u8, "fw-root", "Path to local bsikar/ra8-firmware checkout");
     const with_emu = b.option(bool, "with-emu", "Enable ra8-emulator integration targets") orelse false;
     _ = fw_root;
-    _ = with_emu;
 
     const test_step = b.step("test", "Run host unit and E2E tests for ra8-espresso");
 
@@ -45,6 +44,17 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(plant_tests).step);
     test_step.dependOn(&b.addRunArtifact(m33_tests).step);
     test_step.dependOn(&b.addRunArtifact(ui_tests).step);
+
+    // Standalone virtual hardware plant & IC models (zero ra8-emulator dependency).
+    const parts_core_mod = b.addModule("parts_core", .{
+        .root_source_file = b.path("parts/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "plant", .module = plant_mod },
+        },
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = parts_core_mod })).step);
 
     const ble_mod = b.addModule("ble", .{
         .root_source_file = b.path("src/ble/root.zig"),
@@ -246,12 +256,101 @@ pub fn build(b: *std.Build) void {
     fs_step.dependOn(&b.addInstallArtifact(cpu1_elf, .{}).step);
     fs_step.dependOn(&net_m85_obj.step);
 
+    // Optional ra8-emulator CustomPart, 7-scenario SIL fault gate, and `--web` preview.
+    if (with_emu) {
+        const emu_optimize = if (optimize == .Debug) .ReleaseFast else optimize;
+        const ra8_dep = b.lazyDependency("ra8_emulator", .{
+            .target = target,
+            .optimize = emu_optimize,
+        });
+        if (ra8_dep) |dep| {
+            const ra8_mod = dep.module("ra8");
+            const plant_emu_mod = b.createModule(.{
+                .root_source_file = b.path("src/plant/root.zig"),
+                .target = target,
+                .optimize = emu_optimize,
+            });
+            const m33_emu_mod = b.createModule(.{
+                .root_source_file = b.path("src/board/m33/root.zig"),
+                .target = target,
+                .optimize = emu_optimize,
+            });
+            const parts_mod = b.addModule("parts", .{
+                .root_source_file = b.path("parts/board.zig"),
+                .target = target,
+                .optimize = emu_optimize,
+                .imports = &.{
+                    .{ .name = "ra8", .module = ra8_mod },
+                    .{ .name = "plant", .module = plant_emu_mod },
+                },
+            });
+            const emu_root_mod = b.createModule(.{
+                .root_source_file = b.path("emu/root.zig"),
+                .target = target,
+                .optimize = emu_optimize,
+                .imports = &.{
+                    .{ .name = "ra8", .module = ra8_mod },
+                    .{ .name = "parts", .module = parts_mod },
+                    .{ .name = "m33", .module = m33_emu_mod },
+                },
+            });
+            const web_mod = b.createModule(.{
+                .root_source_file = b.path("emu/web_main.zig"),
+                .target = target,
+                .optimize = emu_optimize,
+                .imports = &.{
+                    .{ .name = "ra8", .module = ra8_mod },
+                    .{ .name = "parts", .module = parts_mod },
+                },
+            });
+
+            const test_emu = b.step("test-emu", "Run ra8-espresso CustomPart + 7-scenario SIL fault-injection gate on compiled RA8D2 ELFs");
+            const run_parts_tests = b.addRunArtifact(b.addTest(.{ .root_module = parts_mod }));
+            const run_emu_tests = b.addRunArtifact(b.addTest(.{ .root_module = emu_root_mod }));
+            run_emu_tests.step.dependOn(fs_step);
+            test_emu.dependOn(&run_parts_tests.step);
+            test_emu.dependOn(&run_emu_tests.step);
+
+            const web_exe = b.addExecutable(.{
+                .name = "ra8-espresso-web",
+                .root_module = web_mod,
+            });
+            b.installArtifact(web_exe);
+
+            const web_step = b.step("web", "Serve live 1024x600 ER-TFT070-6 ra8-espresso --web preview");
+            const run_web = b.addRunArtifact(web_exe);
+            run_web.addArg("--web");
+            run_web.step.dependOn(fs_step);
+            if (b.args) |args| run_web.addArgs(args);
+            web_step.dependOn(&run_web.step);
+
+            const mcp_step = b.step("mcp", "Run ra8-espresso MCP server (stdio)");
+            mcp_step.dependOn(&b.addRunArtifact(web_exe).step);
+
+            const mcp_http_step = b.step("mcp-http", "Run ra8-espresso MCP HTTP server (--mcp-http)");
+            const run_mcp_http = b.addRunArtifact(web_exe);
+            run_mcp_http.addArg("--mcp-http");
+            mcp_http_step.dependOn(&run_mcp_http.step);
+        }
+    } else {
+        _ = b.addModule("parts", .{
+            .root_source_file = b.path("parts/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "plant", .module = plant_mod },
+            },
+        });
+    }
+
     const fmt_check = b.addFmt(.{
         .paths = &.{
             b.path("build.zig"),
             b.path("build.zig.zon"),
             b.path("verify.zon"),
             b.path("src"),
+            b.path("parts"),
+            b.path("emu"),
             b.path("tests"),
         },
         .check = true,
