@@ -1,13 +1,13 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Shared-SRAM IPC wire contract (`ESP1`, version 1, base `0x2210_0000`)
-//! matching `apps/espresso/fw_m33/src/ipc.zig` byte-for-byte, plus M85-local
+//! Shared-SRAM IPC wire contract (`ESP1`, version 1, base `0x2218_0000`)
+//! matching `src/board/m33/ipc.zig` byte-for-byte, plus M85-local
 //! BLE scale and OTA display status structures.
 
 const std = @import("std");
 
-pub const shared_sram_base: usize = 0x2210_0000;
+pub const shared_sram_base: usize = 0x2218_0000;
 pub const magic_esp1: u32 = 0x4553_5031; // "ESP1"
 pub const protocol_version: u16 = 1;
 

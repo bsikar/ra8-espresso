@@ -129,6 +129,7 @@ comptime {
 
 test "CPU0 boot module wires RA8D2 zero-SDRAM framebuffer, E24 plant, and UI dashboard" {
     try std.testing.expect(!board.memory_map.has_external_sdram);
+    try std.testing.expectEqual(@as(usize, board.linker_contract.ipc_mailbox_base), ui.schedule.shared_sram_base);
     try std.testing.expectEqualStrings("SIN035R", board.gaggia_e24.profile.model_code);
     try std.testing.expect(@sizeOf(ui.framebuffer.Surface(.clut8_double)) <= board.linker_contract.sram_display_fb.size);
     const p = plant.PlantParams{};

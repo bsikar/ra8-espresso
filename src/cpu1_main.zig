@@ -234,6 +234,7 @@ comptime {
 test "CPU1 M33 safety core aligns shared-SRAM IPC base and defaults to safe state" {
     try std.testing.expectEqual(@as(u32, 0x2218_0000), board.linker_contract.ipc_mailbox_base);
     try std.testing.expectEqual(@as(usize, board.linker_contract.ipc_mailbox_base), m33.ra8d2_hw.Ra8d2Base.shared_sram);
+    try std.testing.expectEqual(@as(usize, board.linker_contract.ipc_mailbox_base), m33.ipc.shared_sram_base_addr);
     var mb = m33.ipc.SharedMailbox{};
     var ctrl = m33.EspressoM33Controller.init(.{ .use_wdt_supervisor = false }, .{}, 0, 1);
     const hw = BareMetalHw.ops();

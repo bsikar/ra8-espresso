@@ -15,7 +15,7 @@ const std = @import("std");
 
 pub const sha256_len: usize = 32;
 pub const max_sig_len: usize = 64;
-pub const max_ra8_image_bytes: u32 = 512 * 1024; // 512 KiB per RA8D2 MRAM bank
+pub const max_ra8_image_bytes: u32 = 448 * 1024; // 448 KiB per symmetric MRAM_APP_SLOT_A/B bank
 pub const max_c6_chunk_bytes: usize = 1024; // Fits cleanly in ESP-Hosted SPI frame
 pub const max_unconfirmed_boots: u8 = 2;
 
@@ -586,6 +586,24 @@ test "RA8D2 OTA rejects CRC mismatch, tampered digest, and invalid signature" {
     try mgr.writeChunk(0, image);
     try std.testing.expectError(error.SignatureInvalid, mgr.finalizeAndCommit());
     try std.testing.expectEqual(@as(u8, 0), mram.startup_bank);
+}
+
+test "RA8D2 OTA enforces 448 KiB MRAM slot limit matching linker_contract" {
+    var mram: MockMram = .{};
+    var mgr = try Ra8OtaManager.init(mram.backend());
+    const digest: [sha256_len]u8 = @splat(0x22);
+    const sig: [64]u8 = @splat(0x33);
+
+    try std.testing.expectEqual(@as(u32, 448 * 1024), max_ra8_image_bytes);
+    try std.testing.expectError(
+        error.ImageTooLarge,
+        mgr.begin(max_ra8_image_bytes + 1, 2, digest, &sig),
+    );
+    try std.testing.expectEqual(Ra8Phase.idle, mgr.phase);
+
+    try mgr.begin(max_ra8_image_bytes, 2, digest, &sig);
+    try std.testing.expectEqual(Ra8Phase.receiving, mgr.phase);
+    try std.testing.expectEqual(max_ra8_image_bytes, mgr.expected_size);
 }
 
 test "C6CoprocessorOta updates over chunked CRC32 transport and recovers on unresponsive boot" {

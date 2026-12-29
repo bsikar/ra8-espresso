@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! On-chip 2 MB SRAM framebuffer manager for the 7.0" ER-TFT070-6 (1024x600)
+//! On-chip 1,664 KiB SRAM framebuffer manager for the 7.0" ER-TFT070-6 (1024x600)
 //! GLCDC panel with zero external SDRAM. Supports both:
 //! - `.clut8_double`: double-buffered 8-bit GLCDC CLUT (2 x 614,400 B = 1.23 MB)
 //! - `.rgb565_single`: single-buffered RGB565 (1,228,800 B = 1.23 MB) + VSYNC
@@ -435,7 +435,7 @@ pub fn Surface(comptime mode: BufferMode) type {
 // Unit tests
 // ============================================================================
 
-test "ER-TFT070-6 timing and 2 MB on-chip SRAM budget leave comfortable headroom" {
+test "ER-TFT070-6 timing and 1,664 KiB on-chip SRAM budget leave comfortable headroom" {
     try std.testing.expectEqual(@as(u32, 1348), er_tft070_6_timing.hTotal());
     try std.testing.expectEqual(@as(u32, 638), er_tft070_6_timing.vTotal());
     const pclk = er_tft070_6_timing.pixelClockHz(60);

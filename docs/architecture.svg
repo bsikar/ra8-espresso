@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <!-- Outer card canvas (high contrast in both GitHub light and dark themes) -->
+  <rect x="2" y="2" width="1196" height="676" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
+
+  <!-- Top Header Banner -->
+  <rect x="24" y="20" width="1152" height="64" rx="10" fill="#0f172a"/>
+  <text x="600" y="48" text-anchor="middle" fill="#f8fafc" font-size="20" font-weight="700">Renesas RA8D2 Dual-Core Espresso Controller (ra8-espresso)</text>
+  <text x="600" y="70" text-anchor="middle" fill="#94a3b8" font-size="13" font-weight="500">Zero External SDRAM  |  1,664 KiB On-Chip SRAM + 1 MiB MRAM  |  64 KiB ITCM + 64 KiB DTCM  |  Pure Zig 0.17.0</text>
+
+  <!-- ===================================================================== -->
+  <!-- LEFT COLUMN: CPU0 Cortex-M85                                          -->
+  <!-- ===================================================================== -->
+  <rect x="24" y="106" width="448" height="330" rx="10" fill="#eff6ff" stroke="#3b82f6" stroke-width="2"/>
+  <rect x="24" y="106" width="448" height="46" rx="10" fill="#1d4ed8"/>
+  <rect x="24" y="138" width="448" height="14" fill="#1d4ed8"/>
+  <text x="248" y="128" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700">CPU0 -- Cortex-M85 @ 1 GHz (src/main.zig)</text>
+  <text x="248" y="145" text-anchor="middle" fill="#dbeafe" font-size="11">MRAM_APP_A/B 448 KiB ea  |  SRAM_CPU0 320 KiB  |  SRAM_DISPLAY_FB 1,216 KiB</text>
+
+  <!-- CPU0 Card 1: UI -->
+  <rect x="44" y="170" width="408" height="72" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.5"/>
+  <text x="60" y="192" fill="#1e3a8a" font-size="13" font-weight="700">ER-TFT070-6 Display UI (src/apps/ui/)</text>
+  <text x="60" y="211" fill="#334155" font-size="11.5">7.0&quot; 1024x600 GLCDC + DRW dashboard (zero external SDRAM)</text>
+  <text x="60" y="228" fill="#475569" font-size="11">Double-buffered 8-bit CLUT or single RGB565 + dirty-rect VSYNC</text>
+
+  <!-- CPU0 Card 2: Network & OTA -->
+  <rect x="44" y="256" width="408" height="78" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.5"/>
+  <text x="60" y="278" fill="#1e3a8a" font-size="13" font-weight="700">ESP32-C6 Network &amp; Dual-Chip OTA (src/net/)</text>
+  <text x="60" y="297" fill="#334155" font-size="11.5">HTTP/1.1 SPA + REST, RFC 6455 WebSocket (20 Hz telemetry)</text>
+  <text x="60" y="314" fill="#475569" font-size="11">MQTT / Home Assistant discovery, SNTPv4 + POSIX DST -&gt; RTC</text>
+  <text x="60" y="328" fill="#475569" font-size="11">A/B MRAM fw_ota (448 KiB max, SHA-256 + rollback) &amp; C6 recovery</text>
+
+  <!-- CPU0 Card 3: BLE -->
+  <rect x="44" y="348" width="408" height="72" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.5"/>
+  <text x="60" y="370" fill="#1e3a8a" font-size="13" font-weight="700">BLE 5.3 Scale GATT &amp; Brew-by-Weight (src/ble/)</text>
+  <text x="60" y="389" fill="#334155" font-size="11.5">Adapters for Bookoo, Decent, and Acaia scales over HCI/GATT</text>
+  <text x="60" y="406" fill="#475569" font-size="11">Predictive drip-stop BBW with unconditional no-scale fallback</text>
+
+  <!-- ===================================================================== -->
+  <!-- CENTER BRIDGE: Shared-SRAM IPC                                        -->
+  <!-- ===================================================================== -->
+  <line x1="472" y1="270" x2="508" y2="270" stroke="#2563eb" stroke-width="2.5" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)"/>
+  <line x1="692" y1="270" x2="728" y2="270" stroke="#059669" stroke-width="2.5" marker-start="url(#arrow-emerald)" marker-end="url(#arrow-emerald)"/>
+
+  <rect x="510" y="182" width="180" height="176" rx="10" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
+  <rect x="510" y="182" width="180" height="38" rx="10" fill="#b45309"/>
+  <rect x="510" y="206" width="180" height="14" fill="#b45309"/>
+  <text x="600" y="205" text-anchor="middle" fill="#ffffff" font-size="13" font-weight="700">Lock-Free SRAM IPC</text>
+
+  <text x="600" y="242" text-anchor="middle" fill="#78350f" font-size="12" font-weight="700">SRAM_IPC @ 0x2218_0000</text>
+  <text x="600" y="260" text-anchor="middle" fill="#92400e" font-size="11">64 KiB region (152 B mailbox)</text>
+  <line x1="530" y1="274" x2="670" y2="274" stroke="#f59e0b" stroke-width="1"/>
+  <text x="600" y="294" text-anchor="middle" fill="#78350f" font-size="11" font-weight="600">Magic: &quot;ESP1&quot; (v1 seqlock)</text>
+  <text x="600" y="313" text-anchor="middle" fill="#92400e" font-size="10.5">M33 -&gt; M85: 20 Hz Telemetry</text>
+  <text x="600" y="329" text-anchor="middle" fill="#92400e" font-size="10.5">M85 -&gt; M33: Cmds + Heartbeat</text>
+  <text x="600" y="346" text-anchor="middle" fill="#92400e" font-size="10.5">M33 -&gt; M85: Ack + Fault Bits</text>
+
+  <!-- Fallback note below IPC bridge -->
+  <rect x="510" y="376" width="180" height="44" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.5"/>
+  <text x="600" y="395" text-anchor="middle" fill="#92400e" font-size="10.5" font-weight="700">If M85 stalls / reboots:</text>
+  <text x="600" y="410" text-anchor="middle" fill="#78350f" font-size="10.5">M33 keeps House Default safe</text>
+
+  <!-- ===================================================================== -->
+  <!-- RIGHT COLUMN: CPU1 Cortex-M33                                         -->
+  <!-- ===================================================================== -->
+  <rect x="728" y="106" width="448" height="330" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="2"/>
+  <rect x="728" y="106" width="448" height="46" rx="10" fill="#047857"/>
+  <rect x="728" y="138" width="448" height="14" fill="#047857"/>
+  <text x="952" y="128" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700">CPU1 -- Cortex-M33 @ 250 MHz (src/cpu1_main.zig)</text>
+  <text x="952" y="145" text-anchor="middle" fill="#d1fae5" font-size="11">MRAM_CPU1 64 KiB  |  SRAM_CPU1 64 KiB  |  Zero-Heap Safety &amp; AC Control</text>
+
+  <!-- CPU1 Card 1: 60 Hz AC Control -->
+  <rect x="748" y="170" width="408" height="72" rx="8" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="764" y="192" fill="#065f46" font-size="13" font-weight="700">60 Hz AC Control (src/board/m33/)</text>
+  <text x="764" y="211" fill="#334155" font-size="11.5">H11AA1 120 Hz ZCD (P105/IRQ0), full-cycle Bresenham SSR &amp; PSM</text>
+  <text x="764" y="228" fill="#475569" font-size="11">PID + cold-water inlet enthalpy feedforward + DreamSteam 145-150 C</text>
+
+  <!-- CPU1 Card 2: Sensors & Switches -->
+  <rect x="748" y="256" width="408" height="78" rx="8" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="764" y="278" fill="#065f46" font-size="13" font-weight="700">Sensors &amp; Dry-Contact Switches (MMIO)</text>
+  <text x="764" y="297" fill="#334155" font-size="11.5">MAX31865 PT1000 Class A RTD over SPI0 (P700..P704)</text>
+  <text x="764" y="314" fill="#475569" font-size="11">ADC_B 0-16 bar ratiometric pressure (AN000) + 5V/2 ref + NTC</text>
+  <text x="764" y="328" fill="#475569" font-size="11">Brew/Steam/Power switches (P004..P006), IEC 60335-1 edge-armed</text>
+
+  <!-- CPU1 Card 3: Safety & Schedule -->
+  <rect x="748" y="348" width="408" height="72" rx="8" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="764" y="370" fill="#065f46" font-size="13" font-weight="700">Safety Interlocks &amp; RTC Schedule</text>
+  <text x="764" y="389" fill="#334155" font-size="11.5">152 C SW cutoff, dT/dt dry-fire trip, 60 s shot cap, runaway latch</text>
+  <text x="764" y="406" fill="#475569" font-size="11">POEG0 + IWDT + TPS3823 HV_EN watchdog, VBATT RTC + 16 A relay</text>
+
+  <!-- Vertical connectors down to Virtual Machine / Physical Hardware layer -->
+  <line x1="248" y1="436" x2="248" y2="474" stroke="#475569" stroke-width="2" marker-start="url(#arrow-slate)" marker-end="url(#arrow-slate)"/>
+  <line x1="952" y1="436" x2="952" y2="474" stroke="#475569" stroke-width="2" marker-start="url(#arrow-slate)" marker-end="url(#arrow-slate)"/>
+  <text x="260" y="460" fill="#475569" font-size="10.5" font-weight="600">GLCDC / SPI / HCI / --web preview</text>
+  <text x="940" y="460" text-anchor="end" fill="#475569" font-size="10.5" font-weight="600">SPI0 / ADC_B / IRQ0 / PORT0 / PORT1 / POEG0</text>
+
+  <!-- ===================================================================== -->
+  <!-- BOTTOM LAYER: Target Machine & Software Simulator                     -->
+  <!-- ===================================================================== -->
+  <rect x="24" y="476" width="1152" height="178" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="2"/>
+  <rect x="24" y="476" width="1152" height="36" rx="10" fill="#334155"/>
+  <rect x="24" y="498" width="1152" height="14" fill="#334155"/>
+  <text x="600" y="499" text-anchor="middle" fill="#f8fafc" font-size="13.5" font-weight="700">Physical Target Machine &amp; Virtual Software Simulator (parts/ + emu/ + src/plant/)</text>
+
+  <!-- Bottom Box 1: Real Machine Profile -->
+  <rect x="44" y="528" width="356" height="108" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="60" y="550" fill="#0f172a" font-size="12.5" font-weight="700">Gaggia Classic E24 (SIN035R)</text>
+  <text x="60" y="569" fill="#334155" font-size="11">120 V~ / 60 Hz / 1,350 W (11.25 A, 16.67 ms cycle)</text>
+  <text x="60" y="586" fill="#334155" font-size="11">108 mL lead-free brass boiler (1.10 kg)</text>
+  <text x="60" y="603" fill="#334155" font-size="11">ULKA EX5/EP5 60 Hz pump + Shades 9-bar OPV</text>
+  <text x="60" y="620" fill="#475569" font-size="10.5">HW safety: 155 C series thermostat + 184 C TCO fuse</text>
+
+  <!-- Bottom Box 2: Virtual Plant -->
+  <rect x="422" y="528" width="356" height="108" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="438" y="550" fill="#0f172a" font-size="12.5" font-weight="700">Pure-Zig Physics &amp; IC Models (parts/, src/plant/)</text>
+  <text x="438" y="569" fill="#334155" font-size="11">CustomPart &quot;espresso&quot; layered on catalog.ra8d2</text>
+  <text x="438" y="586" fill="#334155" font-size="11">Thermohydraulic 60 Hz plant (4x sub-stepping)</text>
+  <text x="438" y="603" fill="#334155" font-size="11">MAX31865 Callendar-Van Dusen RTD, ADC, H11AA1 ZCD</text>
+  <text x="438" y="620" fill="#475569" font-size="10.5">5 profiles: 9-bar, Blooming, Londinium, Turbo, Steam</text>
+
+  <!-- Bottom Box 3: Emulation & Verification -->
+  <rect x="800" y="528" width="356" height="108" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="816" y="550" fill="#0f172a" font-size="12.5" font-weight="700">Verification &amp; Tooling (emu/, verify.zon)</text>
+  <text x="816" y="569" fill="#334155" font-size="11">e2e_boot.zig: boots real compiled M85 &amp; M33 ELFs</text>
+  <text x="816" y="586" fill="#334155" font-size="11">fault_soak.zig: 7 fault-injection safety scenarios</text>
+  <text x="816" y="603" fill="#334155" font-size="11">web_main.zig: --web preview &amp; --mcp / --mcp-http</text>
+  <text x="816" y="620" fill="#475569" font-size="10.5">Companion HW: bsikar/ra8-hardware (ra8-espresso/)</text>
+</svg>

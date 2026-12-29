@@ -6,19 +6,9 @@
     .fingerprint = 0xbada8154fe17f6d8,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .ra8_firmware = .{
-            .url = "https://github.com/bsikar/ra8-firmware/archive/40c599054cd90e2464e9bcdec0fea660ade732ee.tar.gz",
-            .hash = "ra8_firmware-0.1.1-HagwjS1rOwkbRfopuEIP3ldz1QA8hMDaPX0H0-kSKGDd",
-            .lazy = true,
-        },
         .ra8_emulator = .{
             .url = "https://github.com/bsikar/ra8-emulator/archive/4a8023d74df7a75cada893f1f36ebe91e50ce3d0.tar.gz",
             .hash = "ra8_emulator-0.1.0-6kUoUzedgAG-R5rXrYzxCZ9W_7fc3_t1s6pKfmJM4xCm",
-            .lazy = true,
-        },
-        .fw_rpc = .{
-            .url = "https://github.com/bsikar/fw-rpc/archive/refs/tags/v0.1.2.tar.gz",
-            .hash = "fw_rpc-0.1.2-FrPYnVULBADSBU22X472oJ4_6SvRLjqh3_Z3jyfXURVp",
             .lazy = true,
         },
     },
@@ -30,6 +20,7 @@
         "parts",
         "emu",
         "tests",
+        "tools",
         "docs",
         "LICENSE",
         "README.md",

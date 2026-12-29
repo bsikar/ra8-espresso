@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap shared-SRAM IPC wire contract (`ESP1`, version 1) between RA8D2
-//! Cortex-M33 safety core and Cortex-M85 UI/network core at 0x2210_0000.
+//! Cortex-M33 safety core and Cortex-M85 UI/network core at 0x2218_0000.
 //!
 //! Concurrency model:
 //!   - Lock-free seqlock (`seq` odd = write in progress, even = stable snapshot)
@@ -14,7 +14,7 @@
 const std = @import("std");
 const rtc = @import("rtc_schedule.zig");
 
-pub const shared_sram_base_addr: usize = 0x2210_0000;
+pub const shared_sram_base_addr: usize = 0x2218_0000;
 pub const ipc_magic: u32 = 0x4553_5031; // "ESP1"
 pub const ipc_version: u16 = 1;
 pub const telemetry_period_ms: u32 = 50; // 20 Hz
@@ -120,7 +120,7 @@ pub const Ack = extern struct {
     reserved: [3]u8 = .{ 0, 0, 0 },
 };
 
-/// Complete shared-SRAM mailbox at 0x2210_0000 (152 bytes, zero implicit padding).
+/// Complete shared-SRAM mailbox at 0x2218_0000 (152 bytes, zero implicit padding).
 pub const SharedMailbox = extern struct {
     header: Header = .{},
     telemetry: Telemetry = .{},
