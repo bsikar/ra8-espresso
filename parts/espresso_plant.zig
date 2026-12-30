@@ -6,14 +6,18 @@
 //!
 //! Models the physical electrical/thermal/hydraulic plant + external safety
 //! hardware attached to the RA8D2:
-//!   - `MAX31865` PT1000 Class A RTD IC (SPI0)
-//!   - `0-16 bar` ratiometric pressure transducer (`ADC_B AN000`, 10%-90% 12-bit)
+//!   - `MAX31865` PT1000 Class A RTD IC (SPI0, real POR CONFIG = 0x00)
+//!   - `0-16 bar` ratiometric pressure transducer (`ADC_B AN000`, 10%-90% 12-bit
+//!     via 0.667x 10k/20k divider onto 3.3 V Vref)
 //!   - `H11AA1` 120 Hz zero-cross edge generator (`P105/IRQ0`)
 //!   - Dry-contact active-low rocker switches (`SW_BREW_N`, `SW_STEAM_N`, `SW_POWER_N`)
 //!   - Heater SSR (`P101`), ULKA pump TRIAC (`P102`), 3-way solenoid (`P103`),
-//!     16 A safety relay (`P104`), and optional BLDC PWM (`P112`)
-//!   - External `TPS3823` watchdog rail (`WDT_HEARTBEAT_OUT P106` -> `HV_EN_SENSE_IN P107`
-//!     + `POEG_HV_FAULT_N P100`, hard `<200 ms` HV kill)
+//!     16 A safety relay (`P104`), and optional BLDC PWM (`P112` / `GPT3 B`)
+//!   - External `TPS3823-33DBVR` watchdog rail (`WDT_HEARTBEAT_OUT P106` ->
+//!     `HV_EN_SENSE_IN P107` + `POEG_HV_FAULT_N P100`): per TI datasheet,
+//!     `t_tout = 1.6 s` typ (`0.9..2.5 s`) with `200 ms` reset pulse feeding an
+//!     external latched HV_EN AND gate. Boots with `hv_en_high = false` and
+//!     `tps3823_armed = true` so cold-boot M33 hangs cannot energize mains.
 //!   - `ER-TFT070-6` `1024x600` RGB565 virtual preview framebuffer for `--web`
 
 const std = @import("std");
@@ -55,7 +59,7 @@ pub const pins = struct {
     pub const wdt_heartbeat_out: Pin = .{ .port = 1, .pin = 6 }; // P106
     pub const hv_en_sense_in: Pin = .{ .port = 1, .pin = 7 }; // P107
     pub const tp_int_n: Pin = .{ .port = 1, .pin = 11 }; // P111 / IRQ19
-    pub const bldc_pwm_out: Pin = .{ .port = 1, .pin = 12 }; // P112
+    pub const bldc_pwm_out: Pin = .{ .port = 1, .pin = 12 }; // P112 / GTIOC3B
     pub const bldc_tach_in: Pin = .{ .port = 1, .pin = 13 }; // P113
 
     // Rotary encoder
@@ -63,9 +67,25 @@ pub const pins = struct {
     pub const enc_b: Pin = .{ .port = 3, .pin = 1 }; // P301
     pub const enc_sw_n: Pin = .{ .port = 3, .pin = 2 }; // P302
 
+    // Wired NAU7802 load-cell scale (I2C0)
+    pub const scale_i2c_sda: Pin = .{ .port = 4, .pin = 7 }; // P407
+    pub const scale_i2c_scl: Pin = .{ .port = 4, .pin = 8 }; // P408
+    pub const scale_drdy: Pin = .{ .port = 4, .pin = 9 }; // P409
+
     // Display control
     pub const lcd_blen: Pin = .{ .port = 5, .pin = 14 }; // P514
     pub const lcd_rst_n: Pin = .{ .port = 6, .pin = 6 }; // P606
+
+    // ESP32-C6 Wi-Fi / BLE coprocessor interconnect
+    pub const c6_spi_miso: Pin = .{ .port = 6, .pin = 1 }; // P601
+    pub const c6_spi_mosi: Pin = .{ .port = 6, .pin = 2 }; // P602
+    pub const c6_spi_sck: Pin = .{ .port = 6, .pin = 3 }; // P603
+    pub const c6_spi_cs_n: Pin = .{ .port = 6, .pin = 4 }; // P604
+    pub const c6_handshake: Pin = .{ .port = 6, .pin = 5 }; // P605
+    pub const c6_data_ready: Pin = .{ .port = 6, .pin = 7 }; // P607
+    pub const c6_reset_n: Pin = .{ .port = 6, .pin = 8 }; // P608
+    pub const c6_boot_n: Pin = .{ .port = 6, .pin = 9 }; // P609
+    pub const c6_uart_tx: Pin = .{ .port = 6, .pin = 10 }; // P610
 
     // MAX31865 PT1000 SPI0
     pub const rtd_spi_miso: Pin = .{ .port = 7, .pin = 0 }; // P700
@@ -78,6 +98,13 @@ pub const pins = struct {
 pub const panel_width: u16 = 1024;
 pub const panel_height: u16 = 600;
 pub const panel_bytes: usize = @as(usize, panel_width) * @as(usize, panel_height) * 2;
+
+/// TI TPS3823-33DBVR datasheet timing constants:
+///   - WDI watchdog timeout t_tout = 1.6 s typical (0.9 s min, 2.5 s max)
+///   - /RESET active pulse width t_d = 200 ms typical
+///   - External SR fault latch holds HV_EN LOW once /RESET trips until power-cycle.
+pub const tps3823_datasheet_timeout_ns: u64 = 1_600_000_000;
+pub const tps3823_datasheet_reset_pulse_ns: u64 = 200_000_000;
 
 pub const PressureFault = enum(u8) {
     none = 0,
@@ -144,13 +171,15 @@ pub const VirtualE24Plant = struct {
     zcd_accum_ns: u64 = 0,
     zcd_edges: u64 = 0,
 
-    // External TPS3823 supervisor (<200 ms timeout; nominal 160 ms)
-    tps3823_timeout_ns: u64 = 160_000_000,
-    tps3823_armed: bool = false,
+    // External TPS3823-33DBVR supervisor + external latched HV_EN AND gate.
+    // Armed at power-on with HV_EN LOW so a cold-boot M33 hang cannot energize mains.
+    tps3823_timeout_ns: u64 = tps3823_datasheet_timeout_ns,
+    tps3823_reset_pulse_ns: u64 = tps3823_datasheet_reset_pulse_ns,
+    tps3823_armed: bool = true,
     tps3823_last_wdi_level: bool = false,
     tps3823_last_strobe_ns: u64 = 0,
     tps3823_strobe_count: u64 = 0,
-    hv_en_high: bool = true,
+    hv_en_high: bool = false,
 
     // Effective HV outputs after relay, HV_EN, thermostat, TCO, and stuck-SSR physics
     effective_heater_on: bool = false,
@@ -191,12 +220,18 @@ pub const VirtualE24Plant = struct {
 
     pub fn resetToTemp(self: *VirtualE24Plant, boiler_temp_c: f64) void {
         const p = PlantParams{};
+        const prev_cfg = self.rtd.regs[max31865_mod.Reg.config];
         self.plant = EspressoPlant.initEquilibrium(p, boiler_temp_c);
         self.rtd = Max31865.init(boiler_temp_c);
+        // Preserve already-programmed MAX31865 config if firmware already booted it.
+        if (prev_cfg != 0) {
+            self.rtd.regs[max31865_mod.Reg.config] = prev_cfg;
+            self.rtd.refreshRegisters();
+        }
         self.inject = .{};
         self.faults = .{};
-        self.hv_en_high = true;
-        self.tps3823_armed = false;
+        self.hv_en_high = false;
+        self.tps3823_armed = true;
         self.tps3823_last_strobe_ns = self.sim_time_ns;
         self.last_outputs.boiler_temp_c = boiler_temp_c;
         self.last_outputs.group_temp_c = self.plant.state.group_temp_c;
@@ -239,43 +274,40 @@ pub const VirtualE24Plant = struct {
             self.tps3823_armed = true;
             self.tps3823_last_strobe_ns = now_ns;
             self.tps3823_strobe_count +%= 1;
-            if (!self.actuators.poeg_shutoff_active and !self.inject.force_poeg_fault_pin) {
+            if (!self.actuators.poeg_shutoff_active and !self.inject.force_poeg_fault_pin and !self.faults.tps3823_hv_kill) {
                 self.hv_en_high = true;
-                self.faults.tps3823_hv_kill = false;
             }
         }
     }
 
-    /// Arm the TPS3823 external supervisor explicitly (e.g., when M33 starts running).
+    /// Arm the TPS3823 external supervisor explicitly (e.g., on reset).
     pub fn armTps3823(self: *VirtualE24Plant, now_ns: u64) void {
         self.tps3823_armed = true;
         self.tps3823_last_strobe_ns = now_ns;
     }
 
-    /// Set empty-boiler dry-fire condition (drains water mass so dT/dt spikes >3 C/s).
+    /// Set empty-boiler dry-fire condition using the TRUE 1.10 kg E24 brass boiler mass
+    /// and nominal thermal/RTD time constants (only drains boiler water mass to ~1 g).
     pub fn setDryFireEmptyBoiler(self: *VirtualE24Plant, empty: bool) void {
         self.inject.dry_fire_empty_boiler = empty;
+        const defaults = PlantParams{};
+        self.plant.params.brass_boiler_mass_kg = defaults.brass_boiler_mass_kg;
+        self.plant.params.heater_tau_s = defaults.heater_tau_s;
+        self.plant.params.rtd_tau_s = defaults.rtd_tau_s;
         if (empty) {
-            // Empty dry boiler: no water thermal mass + localized element sheath heating (>4.5 C/s).
-            self.plant.params.brass_boiler_mass_kg = 0.52;
-            self.plant.params.heater_tau_s = 0.4;
-            self.plant.params.rtd_tau_s = 0.3;
+            // Physically empty 1.10 kg brass boiler (~3.1 C/s adiabatic max at 1,350 W).
             self.plant.state.water_mass_kg = 0.001;
         } else {
-            const defaults = PlantParams{};
-            self.plant.params.brass_boiler_mass_kg = defaults.brass_boiler_mass_kg;
-            self.plant.params.heater_tau_s = defaults.heater_tau_s;
-            self.plant.params.rtd_tau_s = defaults.rtd_tau_s;
             self.plant.state.water_mass_kg = defaults.nominalWaterMassKg();
         }
     }
 
     /// Advance the virtual plant, H11AA1 zero-cross generator, and TPS3823 rail by `delta_ns`.
-    /// Returns true if a zero-cross edge fired on `P105/IRQ0` during this tick.
+    /// Returns true if one or more zero-cross edges fired on `P105/IRQ0` during this tick.
     pub fn stepNs(self: *VirtualE24Plant, delta_ns: u64) bool {
         self.sim_time_ns +|= delta_ns;
 
-        // 1. Evaluate external TPS3823 + POEG HV_EN rail (<200 ms watchdog kill).
+        // 1. Evaluate external TPS3823 (1.6 s datasheet timeout) + external latched HV_EN AND gate.
         if (self.tps3823_armed) {
             const since_wdi = self.sim_time_ns -| self.tps3823_last_strobe_ns;
             if (since_wdi >= self.tps3823_timeout_ns) {
@@ -288,15 +320,18 @@ pub const VirtualE24Plant = struct {
         }
 
         // 2. H11AA1 120 Hz zero-cross edge generation (8.333 ms half-cycle at 60 Hz).
+        // Loop so large idle_skip deltas never drop zero-cross edges.
         var zcd_edge = false;
         if (!self.inject.zcd_lost and self.inject.zcd_freq_hz > 1.0) {
             const half_cycle_ns: u64 = @intFromFloat(@round(500_000_000.0 / self.inject.zcd_freq_hz));
-            self.zcd_accum_ns +|= delta_ns;
-            if (self.zcd_accum_ns >= half_cycle_ns) {
-                self.zcd_accum_ns %= half_cycle_ns;
-                self.zcd_level = !self.zcd_level;
-                self.zcd_edges +%= 1;
-                zcd_edge = true;
+            if (half_cycle_ns > 0) {
+                self.zcd_accum_ns +|= delta_ns;
+                while (self.zcd_accum_ns >= half_cycle_ns) {
+                    self.zcd_accum_ns -= half_cycle_ns;
+                    self.zcd_level = !self.zcd_level;
+                    self.zcd_edges +%= 1;
+                    zcd_edge = true;
+                }
             }
         }
 
@@ -430,9 +465,13 @@ pub const VirtualE24Plant = struct {
         if (std.mem.eql(u8, command, "faults.clear")) {
             self.inject = .{};
             self.faults = .{};
-            self.hv_en_high = true;
-            self.rtd.injectFault(.none);
+            self.plant.params = PlantParams{};
             self.plant.state.water_mass_kg = self.plant.params.nominalWaterMassKg();
+            self.rtd.injectFault(.none);
+            self.tps3823_last_strobe_ns = self.sim_time_ns;
+            if (!self.actuators.poeg_shutoff_active) {
+                self.hv_en_high = true;
+            }
             self.frame_gen +%= 1;
             return std.fmt.bufPrint(out_buf, "faults=cleared", .{});
         }
@@ -523,21 +562,41 @@ fn fillRect(dst: []u8, x0: u16, y0: u16, w: u16, h: u16, color: u16) void {
     }
 }
 
-test "VirtualE24Plant wraps EspressoPlant, encodes ADC/RTD, and enforces TPS3823 <200ms HV_EN kill" {
+test "VirtualE24Plant enforces cold-boot HV_EN safe start, TPS3823 1.6s timeout, true 1.10kg dry-fire, and multi-edge ZCD" {
     var v = VirtualE24Plant.init(93.0);
     try std.testing.expectEqual(@as(u16, 410), v.pressureAdcCode());
     try std.testing.expectEqual(@as(u16, 2253), VirtualE24Plant.pressureBarToAdc12(9.0));
 
-    v.armTps3823(0);
+    // Cold boot: HV_EN starts LOW and TPS3823 is already armed (catches cold-boot hang).
+    try std.testing.expect(!v.hv_en_high);
+    try std.testing.expect(v.tps3823_armed);
+
+    // First WDI strobe raises HV_EN; continued strobes keep it alive.
     v.actuators.safety_relay_cmd = true;
     v.actuators.boiler_ssr_cmd = true;
-    _ = v.stepNs(50_000_000);
-    try std.testing.expect(v.hv_en_high);
     v.observeWdiPin(true, v.sim_time_ns);
-    _ = v.stepNs(100_000_000);
+    try std.testing.expect(v.hv_en_high);
+    _ = v.stepNs(500_000_000);
+    try std.testing.expect(v.hv_en_high);
+    v.observeWdiPin(false, v.sim_time_ns);
+    _ = v.stepNs(500_000_000);
     try std.testing.expect(v.hv_en_high);
 
-    _ = v.stepNs(170_000_000);
+    // Large step (50 ms) must emit 6 ZCD edges (never drop edges during idle_skip).
+    const edges_before = v.zcd_edges;
+    _ = v.stepNs(50_000_000);
+    try std.testing.expect(v.zcd_edges >= edges_before + 6);
+
+    // Dry-fire must preserve true 1.10 kg brass boiler mass and restore all params on faults.clear.
+    v.setDryFireEmptyBoiler(true);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.10), v.plant.params.brass_boiler_mass_kg, 1e-6);
+    var buf: [64]u8 = undefined;
+    _ = try v.applyControl("faults.clear", "", &buf);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.10), v.plant.params.brass_boiler_mass_kg, 1e-6);
+    try std.testing.expectApproxEqAbs(PlantParams.nominalWaterMassKg(.{}), v.plant.state.water_mass_kg, 1e-6);
+
+    // Stopping WDI strobes for >= 1.6 s (TI TPS3823 typ) kills HV_EN and latches tps3823_hv_kill.
+    _ = v.stepNs(1_700_000_000);
     try std.testing.expect(!v.hv_en_high);
     try std.testing.expect(v.faults.tps3823_hv_kill);
     try std.testing.expect(!v.effective_heater_on);

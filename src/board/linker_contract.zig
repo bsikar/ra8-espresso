@@ -5,7 +5,8 @@
 //! for `ra8-espresso` (ZERO external SDRAM).
 //!
 //! Enforces compile-time non-overlap, alignment, parent-window containment,
-//! symmetric A/B `fw_ota` MRAM slots, shared IPC mailbox agreement, and stack margins.
+//! symmetric 448 KiB A/B `fw_ota` MRAM slots, dedicated 16 KiB ping-pong MRAM NVS,
+//! shared IPC mailbox agreement, and stack margins.
 
 const std = @import("std");
 const memory_map = @import("memory_map.zig");
@@ -83,7 +84,8 @@ pub const cpu0_stack_limit: u32 = cpu0_stack_top - cpu0_default_stack_size;
 pub const cpu0_stack_worst_case_bytes: u32 = 12 * 1024;
 pub const cpu0_stack_min_margin_bytes: u32 = 16 * 1024;
 
-/// On-chip MRAM partitions (1 MiB total: MCUboot + symmetric 448 KiB A/B `fw_ota` slots + 64 KiB CPU1 safety core).
+/// On-chip MRAM partitions (1 MiB total: 64 KiB bootloader + symmetric 448 KiB A/B
+/// `fw_ota` slots + 48 KiB CPU1 safety core + 16 KiB ping-pong MRAM NVS).
 pub const mram_bootloader: Partition = .{
     .name = "MRAM_BOOTLOADER",
     .space = .mram,
@@ -119,10 +121,26 @@ pub const mram_cpu1_safety: Partition = .{
     .space = .mram,
     .owner = .cpu1_m33,
     .base = 0x020F_0000,
-    .size = 64 * 1024,
+    .size = 48 * 1024,
     .min_align = mram_align_bytes,
     .access = .rx,
 };
+
+/// Dedicated 16 KiB non-volatile MRAM NVS partition with dual 8 KiB ping-pong slots
+/// (`0x020F_C000` Slot A and `0x020F_E000` Slot B) for wake schedules and settings.
+pub const mram_nvs: Partition = .{
+    .name = "MRAM_NVS",
+    .space = .mram,
+    .owner = .cpu1_m33,
+    .base = 0x020F_C000,
+    .size = 16 * 1024,
+    .min_align = mram_align_bytes,
+    .access = .rw,
+};
+
+pub const mram_nvs_slot_size: u32 = 8 * 1024;
+pub const mram_nvs_slot_a_base: u32 = mram_nvs.base;
+pub const mram_nvs_slot_b_base: u32 = mram_nvs.base + mram_nvs_slot_size;
 
 /// On-chip 1,664 KiB contiguous system SRAM partitions (`0x2200_0000..0x221A_0000`, ZERO SDRAM).
 pub const sram_cpu0_os: Partition = .{
@@ -187,6 +205,7 @@ pub const all_partitions = [_]Partition{
     mram_app_slot_a,
     mram_app_slot_b,
     mram_cpu1_safety,
+    mram_nvs,
     sram_cpu0_os,
     sram_noinit_crashlog,
     sram_display_fb,
@@ -202,6 +221,7 @@ pub const ContractError = error{
     DuplicatePartitionName,
     SpaceCapacityMismatch,
     AsymmetricAbSlots,
+    InvalidNvsLayout,
     IpcMailboxMismatch,
     InvalidStackContract,
     ExternalSdramForbidden,
@@ -273,6 +293,13 @@ pub fn validateAll() ContractError!void {
 
     if (mram_app_slot_a.size != mram_app_slot_b.size) return error.AsymmetricAbSlots;
 
+    if (mram_nvs.size != 2 * mram_nvs_slot_size or
+        mram_nvs.base != memory_map.on_chip.mram_nvs_base or
+        mram_nvs_slot_b_base != memory_map.on_chip.mram_nvs_slot_b_base)
+    {
+        return error.InvalidNvsLayout;
+    }
+
     if (sram_ipc_mailbox.base != ipc_mailbox_base or sram_ipc_mailbox.size != ipc_mailbox_size) {
         return error.IpcMailboxMismatch;
     }
@@ -291,17 +318,22 @@ comptime {
     validateAll() catch |err| @compileError("linker_contract invariant failed: " ++ @errorName(err));
 }
 
-test "RA8D2 linker contract accounts for 100% of MRAM, TCM, and 1664 KiB SRAM with symmetric A/B slots" {
+test "RA8D2 linker contract accounts for 100% of MRAM, TCM, and 1664 KiB SRAM with symmetric A/B slots and MRAM NVS" {
     try validateAll();
     try std.testing.expectEqual(@as(u64, 1024 * 1024), totalBytesForSpace(.mram));
     try std.testing.expectEqual(@as(u64, 1664 * 1024), totalBytesForSpace(.sram));
     try std.testing.expectEqual(mram_app_slot_a.size, mram_app_slot_b.size);
     try std.testing.expectEqual(@as(u32, 0x020F_0000), mram_cpu1_safety.base);
+    try std.testing.expectEqual(@as(u32, 48 * 1024), mram_cpu1_safety.size);
+    try std.testing.expectEqual(@as(u32, 0x020F_C000), mram_nvs.base);
+    try std.testing.expectEqual(@as(u32, 16 * 1024), mram_nvs.size);
     try std.testing.expectEqual(@as(u32, 0x2218_0000), sram_ipc_mailbox.base);
     try std.testing.expectEqual(@as(u32, 0x2219_0000), sram_cpu1_safety.base);
     try std.testing.expectEqual(@as(u32, 0x221A_0000), cpu1_stack_top);
     const slot_b = findByName("MRAM_APP_SLOT_B") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 448 * 1024), slot_b.size);
+    const nvs = findByName("MRAM_NVS") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 16 * 1024), nvs.size);
 }
 
 test "linker negative checks reject overlap, misalignment, duplicate names, and out-of-bounds" {

@@ -23,19 +23,28 @@ STALE_PATTERNS = (
     ("apps/espresso/fw_m33", "stale monorepo path apps/espresso/fw_m33"),
     ("2 MiB", "stale 2 MiB SRAM reference (real RA8D2 SRAM is 1,664 KiB)"),
     ("2 MB", "stale 2 MB SRAM reference (real RA8D2 SRAM is 1,664 KiB)"),
+    ("docs/reference/ra8d2-hardware-user-manual.pdf", "stale missing local PDF reference"),
 )
 BAD_PINMUX_RE = re.compile(r"(?<!ra8-)espresso/specs/pinmux\.json")
+FLOAT_FIELD_RE = re.compile(r"\.([a-z0-9_]+)\s*=\s*([0-9]+(?:\.[0-9]+)?)")
 SELF_NAME = "check_espresso_hygiene.py"
 
 
 def iter_files(root: Path) -> list[Path]:
-    skip_dirs = {".git", ".zig-cache", "zig-out", "__pycache__"}
+    skip_dirs = {".git", ".zig-cache", "zig-out", "zig-pkg", "__pycache__"}
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in sorted(dirnames) if d not in skip_dirs]
         for name in sorted(filenames):
             files.append(Path(dirpath) / name)
     return files
+
+
+def _parse_float_fields(text: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for m in FLOAT_FIELD_RE.finditer(text):
+        out[m.group(1)] = float(m.group(2))
+    return out
 
 
 def check_repo(root: Path) -> list[str]:
@@ -106,6 +115,40 @@ def check_repo(root: Path) -> list[str]:
     else:
         errors.append("missing linker_contract.zig or ota_dualchip.zig for OTA parity check")
 
+    # Thermal threshold parity: gaggia_e24.zig & cpu1_main.zig calibrated cutoffs MUST sit below 155 C thermostat
+    e24_path = root / "src/board/gaggia_e24.zig"
+    cpu1_path = root / "src/cpu1_main.zig"
+    if e24_path.exists():
+        e24_vals = _parse_float_fields(e24_path.read_text(encoding="utf-8", errors="replace"))
+        sw_cut = e24_vals.get("sw_hard_cutoff_c")
+        tstat = e24_vals.get("series_thermostat_c")
+        tco = e24_vals.get("tco_fuse_c")
+        if sw_cut is None or tstat is None or tco is None:
+            errors.append("src/board/gaggia_e24.zig: missing thermal hierarchy limits")
+        elif not (sw_cut < tstat < tco and sw_cut <= 152.0):
+            errors.append(
+                f"src/board/gaggia_e24.zig: invalid thermal hierarchy sw_hard_cutoff_c={sw_cut} < series_thermostat_c={tstat} < tco_fuse_c={tco}"
+            )
+    if cpu1_path.exists():
+        cpu1_vals = _parse_float_fields(cpu1_path.read_text(encoding="utf-8", errors="replace"))
+        abs_max = cpu1_vals.get("abs_max_boiler_c")
+        steam_max = cpu1_vals.get("max_steam_boiler_c")
+        dry_rate = cpu1_vals.get("dry_fire_rate_c_per_s")
+        if abs_max is None or abs_max >= 155.0:
+            errors.append(f"src/cpu1_main.zig: calibrated abs_max_boiler_c ({abs_max}) must be < 155.0 C thermostat")
+        if steam_max is None or steam_max > 150.0:
+            errors.append(f"src/cpu1_main.zig: calibrated max_steam_boiler_c ({steam_max}) must be <= 150.0 C")
+        if dry_rate is None or dry_rate > 3.0:
+            errors.append(f"src/cpu1_main.zig: calibrated dry_fire_rate_c_per_s ({dry_rate}) must be <= 3.0 C/s for 1.10 kg boiler")
+
+    # Parts manifest parity check (pins for rotary encoder, NAU7802 scale, ESP32-C6, GPT3 B)
+    manifest = root / "parts/manifest.toml"
+    if manifest.exists():
+        m_txt = manifest.read_text(encoding="utf-8", errors="replace")
+        for req_tok in ("P112/GTIOC3B", "P300", "P407", "P601", "1.6 s"):
+            if req_tok not in m_txt:
+                errors.append(f"parts/manifest.toml: missing required hardware parity token {req_tok!r}")
+
     # Docs SRAM & display FB parity
     for rel in ("README.md", "docs/architecture.md"):
         p = root / rel
@@ -136,6 +179,19 @@ def _make_clean_fixture(base: Path) -> None:
         "docs/architecture.md": "# arch\n1,664 KiB\n0x2205_0000\n0x2218_0000\n",
         "docs/architecture.svg": '<svg xmlns="http://www.w3.org/2000/svg"></svg>\n',
         "src/board/linker_contract.zig": "// SPDX-License-Identifier: MIT\n0x2218_0000\n448 * 1024\n",
+        "src/board/gaggia_e24.zig": (
+            "// SPDX-License-Identifier: MIT\n"
+            ".sw_hard_cutoff_c = 152.0,\n"
+            ".series_thermostat_c = 155.0,\n"
+            ".tco_fuse_c = 184.0,\n"
+        ),
+        "src/cpu1_main.zig": (
+            "// SPDX-License-Identifier: MIT\n"
+            ".max_steam_boiler_c = 150.0,\n"
+            ".abs_max_boiler_c = 152.0,\n"
+            ".dry_fire_rate_c_per_s = 2.4,\n"
+        ),
+        "parts/manifest.toml": "P112/GTIOC3B P300 P407 P601 1.6 s\n",
         "src/board/m33/ipc.zig": "// SPDX-License-Identifier: MIT\n0x2218_0000\n",
         "src/apps/ui/schedule.zig": "// SPDX-License-Identifier: MIT\n0x2218_0000\n",
         "src/board/m33/ra8d2_hw.zig": "// SPDX-License-Identifier: MIT\n0x2218_0000\n",
@@ -176,7 +232,22 @@ def run_selftest() -> int:
         errs_ipc = check_repo(bad_ipc)
         assert any("0x2210_0000" in e for e in errs_ipc), "failed to catch stale 0x2210_0000"
 
-        print("check_espresso_hygiene selftest: PASS (4/4 cases)")
+        bad_thermal = tmp / "bad_thermal"
+        _make_clean_fixture(bad_thermal)
+        (bad_thermal / "src/cpu1_main.zig").write_text(
+            "// SPDX-License-Identifier: MIT\n.max_steam_boiler_c = 165.0,\n.abs_max_boiler_c = 175.0,\n.dry_fire_rate_c_per_s = 4.2,\n",
+            encoding="utf-8",
+        )
+        errs_th = check_repo(bad_thermal)
+        assert any("abs_max_boiler_c" in e for e in errs_th), "failed to catch unsafe thermal cutoff"
+
+        bad_manifest = tmp / "bad_manifest"
+        _make_clean_fixture(bad_manifest)
+        (bad_manifest / "parts/manifest.toml").write_text("P112\n", encoding="utf-8")
+        errs_man = check_repo(bad_manifest)
+        assert any("manifest.toml" in e for e in errs_man), "failed to catch manifest parity drift"
+
+        print("check_espresso_hygiene selftest: PASS (6/6 cases)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

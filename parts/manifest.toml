@@ -13,8 +13,8 @@ kind = "custom"
 source = "espresso_plant.zig"
 bus = "gpio+gpt+poeg"
 mpn = "Gaggia Classic E24 (SIN035R) Virtual Plant"
-pins = "BOILER_SSR_CTRL(P101),PUMP_TRIAC_CTRL(P102),SOLENOID_TRIAC_CTRL(P103),SAFETY_RELAY_EN(P104),BLDC_PWM_OUT(P112),BLDC_TACH_IN(P113)"
-notes = "120V/60Hz 1350W 108mL brass boiler, ULKA EX5 pump, Shades 9-bar OPV, 3-way solenoid, 16A safety relay"
+pins = "BOILER_SSR_CTRL(P101),PUMP_TRIAC_CTRL(P102),SOLENOID_TRIAC_CTRL(P103),SAFETY_RELAY_EN(P104),BLDC_PWM_OUT(P112/GTIOC3B),BLDC_TACH_IN(P113)"
+notes = "120V/60Hz 1350W 108mL 1.10kg brass boiler, ULKA EX5 pump, Shades 9-bar OPV, 3-way solenoid, 16A safety relay"
 
 [[part]]
 name = "max31865"
@@ -23,7 +23,7 @@ source = "max31865.zig"
 bus = "spi:spi0"
 mpn = "MAX31865ATP+ (PT1000 Class A RTD)"
 pins = "RTD_SPI_MISO(P700),RTD_SPI_MOSI(P701),RTD_SPI_SCK(P702),RTD_SPI_CS_N(P703),RTD_DRDY_N(P704)"
-notes = "4300 Ohm reference resistor, IEC 60751 Callendar-Van Dusen encoding, open/short/SPI fault injection"
+notes = "4020 Ohm reference resistor, IEC 60751 Callendar-Van Dusen encoding, POR CONFIG=0x00 requiring 0x80->0xC0 init"
 
 [[part]]
 name = "pressure_transducer"
@@ -32,7 +32,7 @@ source = "espresso_plant.zig"
 bus = "adc:adc_b:an000"
 mpn = "0-16 bar Ratiometric Pressure Transducer"
 pins = "PRESSURE_ADC_IN(P000/AN000),VREF_5V_DIV_ADC(P001/AN001),BOARD_NTC_ADC(P002/AN002)"
-notes = "12-bit ratiometric 10%-90% (410..3686 counts) with wire-break/short-Vdd fault injection"
+notes = "0.5-4.5V sensor through 0.667x (10k/20k) divider into 3.3V 12-bit ADC_B (410..3686 counts) with fault injection"
 
 [[part]]
 name = "h11aa1_zcd"
@@ -48,9 +48,9 @@ name = "tps3823_hv_en"
 kind = "custom"
 source = "espresso_plant.zig"
 bus = "gpio+poeg"
-mpn = "TPS3823-33DBVR External Watchdog + POEG HV_EN"
+mpn = "TPS3823-33DBVR External Watchdog + Latched HV_EN Gate + POEG0"
 pins = "WDT_HEARTBEAT_OUT(P106),HV_EN_SENSE_IN(P107),POEG_HV_FAULT_N(P100/GTETRGA)"
-notes = "Hardware <200ms HV_EN kill rail gated on M33 WDI heartbeat strobes and POEG0 shutoff"
+notes = "TI TPS3823-33DBVR (1.6 s typ WDI timeout, 200 ms reset pulse) driving external latched HV_EN AND gate + POEG0"
 
 [[part]]
 name = "switches"
@@ -60,6 +60,33 @@ bus = "gpio"
 mpn = "Gaggia Classic E24 Dry-Contact Rocker Switches"
 pins = "SW_BREW_N(P004),SW_STEAM_N(P005),SW_POWER_N(P006)"
 notes = "Active-low dry-contact inputs with IEC 60335-1 power-on latched Brew rejection support"
+
+[[part]]
+name = "rotary_encoder"
+kind = "custom"
+source = "espresso_plant.zig"
+bus = "gpio"
+mpn = "Side Rotary Quadrature Push-Encoder"
+pins = "ENC_A(P300),ENC_B(P301),ENC_SW_N(P302)"
+notes = "Quadrature A/B detents and active-low push switch for CPU0 UI navigation"
+
+[[part]]
+name = "nau7802_scale"
+kind = "custom"
+source = "espresso_plant.zig"
+bus = "i2c:i2c0"
+mpn = "NAU7802 24-bit Load-Cell ADC (Wired Drip-Tray Scale)"
+pins = "SCALE_I2C_SDA(P407),SCALE_I2C_SCL(P408),SCALE_DRDY(P409)"
+notes = "Optional wired drip-tray load cell over RIIC0 for Brew-by-Weight fallback"
+
+[[part]]
+name = "esp32_c6"
+kind = "custom"
+source = "espresso_plant.zig"
+bus = "spi+gpio"
+mpn = "ESP32-C6 Wi-Fi 6 / BLE 5 Coprocessor"
+pins = "C6_SPI_MISO(P601),C6_SPI_MOSI(P602),C6_SPI_SCK(P603),C6_SPI_CS_N(P604),C6_HANDSHAKE(P605),C6_DATA_READY(P607),C6_RESET_N(P608),C6_BOOT_N(P609),C6_UART_TX(P610)"
+notes = "Wi-Fi HTTP/WS/MQTT/OTA and BLE GATT scale coprocessor interconnect"
 
 [[part]]
 name = "er_tft070_6"

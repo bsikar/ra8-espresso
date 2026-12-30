@@ -4,12 +4,13 @@
 //! Custom `espresso` (`ra8-espresso`) board definition (`ra8.board.CustomPart`)
 //! layering the virtual Gaggia Classic E24 (`SIN035R`) hardware plant onto
 //! Renesas `ra8d2` (Cortex-M85 CPU0 + Cortex-M33 CPU1, ZERO external SDRAM):
-//!   - `SPI0` (`0x4035_C000`): `MAX31865` PT1000 Class A RTD IC
+//!   - `SPI0` (`0x4035_C000`): `MAX31865` PT1000 Class A RTD IC (POR CONFIG = 0x00)
 //!   - `ADC_B` (`0x4033_8000`): ratiometric pressure (`AN000`), 5V/2 ref (`AN001`), NTC (`AN002`)
 //!   - `IRQ0` (`P105`): `H11AA1` 120 Hz zero-cross pin-IRQ edge train via `setPinInputWithIrq`
 //!   - `PORT0` (`P004..P006`): active-low Brew/Steam/Power dry-contact switches
 //!   - `PORT1` (`P100..P107`, `P112`): Heater SSR, Pump TRIAC, Solenoid, 16 A Safety Relay,
-//!     `TPS3823` WDI heartbeat (`P106`), `HV_EN_SENSE_IN` (`P107`), `POEG_HV_FAULT_N` (`P100`)
+//!     `TPS3823` WDI heartbeat (`P106`), `HV_EN_SENSE_IN` (`P107`), `POEG_HV_FAULT_N` (`P100`),
+//!     and optional `BLDC_PWM_OUT` (`P112` / `GPT3 B`)
 //!   - `ER-TFT070-6` (`1024x600` RGB565) live preview surface for `ra8.web` (`--web`)
 
 const std = @import("std");
@@ -35,10 +36,12 @@ pub const controls = [_]cp.ControlDescriptor{
     .{ .cmd = "sw.brew", .label = "Brew Rocker", .kind = .toggle, .group = "Switches", .default_arg = "0" },
     .{ .cmd = "sw.steam", .label = "Steam Rocker", .kind = .toggle, .group = "Switches", .default_arg = "0" },
     .{ .cmd = "fault.rtd", .label = "PT1000 RTD Fault", .kind = .select, .group = "Fault Injection", .default_arg = "none", .options = &.{ "none", "open", "short", "spi_dead", "over_range" } },
+    .{ .cmd = "fault.pressure", .label = "Pressure Sensor Fault", .kind = .select, .group = "Fault Injection", .default_arg = "none", .options = &.{ "none", "wire_break", "short_vdd" } },
     .{ .cmd = "fault.zcd_lost", .label = "Drop 60 Hz Zero-Cross", .kind = .toggle, .group = "Fault Injection", .default_arg = "0" },
     .{ .cmd = "fault.ssr_stuck", .label = "Stuck-ON Heater SSR", .kind = .toggle, .group = "Fault Injection", .default_arg = "0" },
     .{ .cmd = "fault.dry_fire", .label = "Empty Boiler Dry-Fire", .kind = .toggle, .group = "Fault Injection", .default_arg = "0" },
     .{ .cmd = "fault.poeg", .label = "Assert POEG HV Fault", .kind = .toggle, .group = "Fault Injection", .default_arg = "0" },
+    .{ .cmd = "plant.temp_c", .label = "Set Boiler Temp (C)", .kind = .select, .group = "Plant", .default_arg = "93.0", .options = &.{ "24.0", "93.0", "96.0", "148.0", "153.0" } },
     .{ .cmd = "plant.reset", .label = "Reset Plant (93 C)", .kind = .button, .group = "Plant", .default_arg = "" },
     .{ .cmd = "faults.clear", .label = "Clear Injected Faults", .kind = .button, .group = "Fault Injection", .default_arg = "" },
 };
@@ -134,6 +137,7 @@ pub const EspressoState = struct {
         host.pullUpPin(pins.rtd_spi_cs_n.port, pins.rtd_spi_cs_n.pin);
         host.pullUpPin(pins.rtd_drdy_n.port, pins.rtd_drdy_n.pin);
         host.pullUpPin(pins.ac_zerocross_irq.port, pins.ac_zerocross_irq.pin);
+        host.pullUpPin(pins.enc_sw_n.port, pins.enc_sw_n.pin);
 
         // Wire SPI0 -> MAX31865 PT1000 RTD IC.
         try host.attachSpi(0, .{
@@ -168,12 +172,12 @@ pub const EspressoState = struct {
         self.pins_ref = host.pins;
         self.sampleActuatorPins(host.pins, host.now_ns);
 
-        // Read GPT0 POEG output-disable state (HV hardware safety gate) and optional GPT1 BLDC PWM.
+        // Read GPT0 POEG output-disable state (HV hardware safety gate) and GPT3 B BLDC PWM (P112 / GTIOC3B).
         if (host.readPwm(0)) |pwm0| {
             self.virtual.actuators.poeg_shutoff_active = pwm0.output_disabled;
         } else |_| {}
-        if (host.readPwm(1)) |pwm1| {
-            self.virtual.actuators.bldc_duty_permille = if (pwm1.running and !pwm1.output_disabled) pwm1.duty_a_permille else 0;
+        if (host.readPwm(3)) |pwm3| {
+            self.virtual.actuators.bldc_duty_permille = if (pwm3.running and !pwm3.output_disabled) pwm3.duty_b_permille else 0;
         } else |_| {}
 
         const zcd_edge = self.virtual.stepNs(host.delta_ns);
@@ -294,7 +298,7 @@ pub const EspressoState = struct {
                 .code = "TPS3823_HV_EN_KILL",
                 .subsystem = "watchdog",
                 .severity = .fatal,
-                .message = "External TPS3823 dropped HV_EN (<200ms M33 WDI timeout)",
+                .message = "External TPS3823 dropped HV_EN (1.6 s typ M33 WDI timeout)",
                 .timestamp_ns = v.sim_time_ns,
             });
         }
@@ -362,19 +366,16 @@ pub fn buildRegistry() ra8.board.registry.Error!BoardRegistry {
     return reg;
 }
 
-/// Drive a firmware GPIO output pin directly on `ra8-emulator` (sets PDR output + PODR level).
+/// Drive a firmware GPIO output pin directly on `ra8-emulator` (sets PDR output + atomic PCNTR3 level).
 pub fn driveGpioOutput(g: *gpio.Gpio, p: Pin, high: bool) void {
     const base = gpio.win_base + @as(u32, p.port) * gpio.port_stride;
     const mask: u32 = @as(u32, 1) << p.pin;
     const cur = g.readReg(base, 4);
-    var next = cur | mask;
-    const podr_bit: u32 = @as(u32, 1) << (@as(u5, p.pin) + 16);
-    if (high) {
-        next |= podr_bit;
-    } else {
-        next &= ~podr_bit;
+    if ((cur & mask) == 0) {
+        g.applyWrite(base, 4, cur | mask);
     }
-    g.applyWrite(base, 4, next);
+    const pcntr3_val: u32 = if (high) mask else (mask << 16);
+    g.applyWrite(base + gpio.pcntr3, 4, pcntr3_val);
 }
 
 test "espresso CustomPart registers cleanly on ra8d2 with ZERO SDRAM and 1024x600 ER-TFT070-6" {
@@ -384,4 +385,11 @@ test "espresso CustomPart registers cleanly on ra8d2 with ZERO SDRAM and 1024x60
     try std.testing.expectEqual(@as(u16, 1024), custom_part.panel_dims.?.width);
     try std.testing.expectEqual(@as(u16, 600), custom_part.panel_dims.?.height);
     try std.testing.expect(custom_part.external_memory == null);
+    var has_press = false;
+    var has_temp = false;
+    for (controls) |c| {
+        if (std.mem.eql(u8, c.cmd, "fault.pressure")) has_press = true;
+        if (std.mem.eql(u8, c.cmd, "plant.temp_c")) has_temp = true;
+    }
+    try std.testing.expect(has_press and has_temp);
 }

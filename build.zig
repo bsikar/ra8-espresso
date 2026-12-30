@@ -269,7 +269,7 @@ pub fn build(b: *std.Build) void {
 
     // Optional ra8-emulator CustomPart, 7-scenario SIL fault gate, and `--web` preview.
     if (with_emu) {
-        const emu_optimize = if (optimize == .debug) .fast else optimize;
+        const emu_optimize = optimize;
         const ra8_dep = b.lazyDependency("ra8_emulator", .{
             .target = target,
             .optimize = emu_optimize,
@@ -335,11 +335,14 @@ pub fn build(b: *std.Build) void {
             web_step.dependOn(&run_web.step);
 
             const mcp_step = b.step("mcp", "Run ra8-espresso MCP server (stdio)");
-            mcp_step.dependOn(&b.addRunArtifact(web_exe).step);
+            const run_mcp = b.addRunArtifact(web_exe);
+            run_mcp.step.dependOn(fs_step);
+            mcp_step.dependOn(&run_mcp.step);
 
             const mcp_http_step = b.step("mcp-http", "Run ra8-espresso MCP HTTP server (--mcp-http)");
             const run_mcp_http = b.addRunArtifact(web_exe);
             run_mcp_http.addArg("--mcp-http");
+            run_mcp_http.step.dependOn(fs_step);
             mcp_http_step.dependOn(&run_mcp_http.step);
         }
     } else {
