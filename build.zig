@@ -11,7 +11,7 @@ pub fn build(b: *std.Build) void {
     // Optional emulator integration flag.
     const with_emu = b.option(bool, "with-emu", "Enable ra8-emulator integration targets") orelse false;
 
-    const test_step = b.step("test", "Run host unit and E2E tests for espresso-controller");
+    const test_step = b.step("test", "Run host unit and E2E tests for ra8-espresso-controller");
 
     const board_mod = b.addModule("board", .{
         .root_source_file = b.path("src/board/root.zig"),
@@ -315,7 +315,7 @@ pub fn build(b: *std.Build) void {
                 },
             });
 
-            const test_emu = b.step("test-emu", "Run espresso-controller CustomPart + 7-scenario SIL fault-injection gate on compiled RA8D2 ELFs");
+            const test_emu = b.step("test-emu", "Run ra8-espresso-controller CustomPart + 7-scenario SIL fault-injection gate on compiled RA8D2 ELFs");
             const run_parts_tests = b.addRunArtifact(b.addTest(.{ .root_module = parts_mod }));
             const run_emu_tests = b.addRunArtifact(b.addTest(.{ .root_module = emu_root_mod }));
             run_emu_tests.step.dependOn(fs_step);
@@ -323,23 +323,23 @@ pub fn build(b: *std.Build) void {
             test_emu.dependOn(&run_emu_tests.step);
 
             const web_exe = b.addExecutable(.{
-                .name = "espresso-controller-web",
+                .name = "ra8-espresso-controller-web",
                 .root_module = web_mod,
             });
             b.installArtifact(web_exe);
 
-            const web_step = b.step("web", "Serve live 1024x600 ER-TFT070-6 espresso-controller --web preview");
+            const web_step = b.step("web", "Serve live 1024x600 ER-TFT070-6 ra8-espresso-controller --web preview");
             const run_web = b.addRunArtifact(web_exe);
             run_web.addArg("--web");
             run_web.step.dependOn(fs_step);
             web_step.dependOn(&run_web.step);
 
-            const mcp_step = b.step("mcp", "Run espresso-controller MCP server (stdio)");
+            const mcp_step = b.step("mcp", "Run ra8-espresso-controller MCP server (stdio)");
             const run_mcp = b.addRunArtifact(web_exe);
             run_mcp.step.dependOn(fs_step);
             mcp_step.dependOn(&run_mcp.step);
 
-            const mcp_http_step = b.step("mcp-http", "Run espresso-controller MCP HTTP server (--mcp-http)");
+            const mcp_http_step = b.step("mcp-http", "Run ra8-espresso-controller MCP HTTP server (--mcp-http)");
             const run_mcp_http = b.addRunArtifact(web_exe);
             run_mcp_http.addArg("--mcp-http");
             run_mcp_http.step.dependOn(fs_step);

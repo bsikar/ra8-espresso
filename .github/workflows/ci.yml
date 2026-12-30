@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: espresso-controller-${{ github.workflow }}-${{ github.ref }}
+  group: ra8-espresso-controller-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:

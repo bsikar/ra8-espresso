@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! RA8D2 board support and machine profile root module for `espresso-controller`.
+//! RA8D2 board support and machine profile root module for `ra8-espresso-controller`.
 
 pub const memory_map = @import("memory_map.zig");
 pub const linker_contract = @import("linker_contract.zig");

@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Dual-core RA8D2 MRAM, ITCM, DTCM, and 1,664 KiB on-chip SRAM partition contract
-//! for `espresso-controller` (ZERO external SDRAM).
+//! for `ra8-espresso-controller` (ZERO external SDRAM).
 //!
 //! Enforces compile-time non-overlap, alignment, parent-window containment,
 //! symmetric 448 KiB A/B `fw_ota` MRAM slots, dedicated 16 KiB ping-pong MRAM NVS,

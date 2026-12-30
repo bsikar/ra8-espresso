@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Brighton Sikarskie
 //
-// RFC 0002 unified verification contract for bsikar/espresso-controller (RA8D2 dual-core
+// RFC 0002 unified verification contract for bsikar/ra8-espresso-controller (RA8D2 dual-core
 // Cortex-M85 cpu0 OS/UI + Cortex-M33 cpu1 deterministic 60 Hz AC control & safety core).
 .{
     .schema_version = 1,

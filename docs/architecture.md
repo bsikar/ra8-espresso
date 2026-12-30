@@ -1,6 +1,6 @@
-# espresso-controller Architecture
+# ra8-espresso-controller Architecture
 
-`bsikar/espresso-controller` is a dual-core freestanding Zig (`0.17.0`) firmware stack and software simulator targeting the Renesas **RA8D2** for precision espresso control, starting with the **Gaggia Classic E24 (`SIN035R`, `120 V~ / 60 Hz / 1,350 W`)**.
+`bsikar/ra8-espresso-controller` is a dual-core freestanding Zig (`0.17.0`) firmware stack and software simulator targeting the Renesas **RA8D2** for precision espresso control, starting with the **Gaggia Classic E24 (`SIN035R`, `120 V~ / 60 Hz / 1,350 W`)**.
 
 For the visual block diagram, see [`docs/architecture.svg`](architecture.svg).
 

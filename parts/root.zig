@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Standalone virtual hardware models for `bsikar/espresso-controller` (Gaggia Classic E24).
+//! Standalone virtual hardware models for `bsikar/ra8-espresso-controller` (Gaggia Classic E24).
 //! Compiles and tests with zero `ra8-emulator` dependency; `parts/board.zig` wraps
 //! these models as a live `ra8.board.CustomPart`.
 

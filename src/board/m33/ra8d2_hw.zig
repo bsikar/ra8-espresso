@@ -98,7 +98,7 @@ pub const Ra8d2Base = struct {
     pub const mram_cpu1_base: u32 = 0x020F_0000;
 };
 
-/// Locked RA8D2 BGA-289 pin bit indices (`espresso-controller/specs/pinmux.json` & `parts/espresso_plant.zig`).
+/// Locked RA8D2 BGA-289 pin bit indices (`ra8-espresso-controller/specs/pinmux.json` & `parts/espresso_plant.zig`).
 pub const PinBits = struct {
     pub const p0_pressure_adc: u4 = 0; // P000 / AN000
     pub const p0_vref_5v_div: u4 = 1; // P001 / AN001

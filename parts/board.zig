@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Custom `espresso` (`espresso-controller`) board definition (`ra8.board.CustomPart`)
+//! Custom `espresso` (`ra8-espresso-controller`) board definition (`ra8.board.CustomPart`)
 //! layering the virtual Gaggia Classic E24 (`SIN035R`) hardware plant onto
 //! Renesas `ra8d2` (Cortex-M85 CPU0 + Cortex-M33 CPU1, ZERO external SDRAM):
 //!   - `SPI0` (`0x4035_C000`): `MAX31865` PT1000 Class A RTD IC (POR CONFIG = 0x00)
@@ -29,7 +29,7 @@ const adc = ra8.chip.periph.adc;
 const gpio = ra8.chip.periph.gpio;
 
 pub const part_name = "espresso";
-pub const part_aliases = [_][]const u8{ "espresso-controller", "gaggia-e24" };
+pub const part_aliases = [_][]const u8{ "ra8-espresso-controller", "gaggia-e24" };
 
 pub const controls = [_]cp.ControlDescriptor{
     .{ .cmd = "sw.power", .label = "Power Rocker", .kind = .toggle, .group = "Switches", .default_arg = "0" },

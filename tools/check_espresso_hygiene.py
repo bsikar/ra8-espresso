@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Brighton Sikarskie
-"""Repository hygiene and cross-file contract parity gate for bsikar/espresso-controller."""
+"""Repository hygiene and cross-file contract parity gate for bsikar/ra8-espresso-controller."""
 
 from __future__ import annotations
 
@@ -83,7 +83,7 @@ def check_repo(root: Path) -> list[str]:
                 if pat in line:
                     errors.append(f"{rel}:{lineno}: {reason}")
             if BAD_PINMUX_RE.search(line):
-                errors.append(f"{rel}:{lineno}: stale espresso/specs/pinmux.json (use espresso-controller/specs/pinmux.json)")
+                errors.append(f"{rel}:{lineno}: stale espresso/specs/pinmux.json (use ra8-espresso-controller/specs/pinmux.json)")
 
     # Cross-file IPC base parity (0x2218_0000)
     ipc_files = (
