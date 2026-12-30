@@ -2,9 +2,9 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! First-principles physical parameters for the Gaggia Classic E24
-//! (SIN035R, 120 V / 60 Hz / 1,350 W, 108 mL lead-free brass boiler,
-//! stock ULKA EX5 vibratory pump with internal 1N4007 half-wave diode,
-//! and installed Shades 9-bar OPV relief spring).
+//! (SIN035R, 120 V / 60 Hz / 1,350 W -- plus configurable 230 V / 50 Hz EU helper --
+//! 108 mL / 1.10 kg lead-free brass boiler, stock ULKA EX5 vibratory pump with
+//! internal 1N4007 half-wave diode, and installed Shades 9-bar OPV relief spring).
 
 const std = @import("std");
 
@@ -17,7 +17,7 @@ pub const atmospheric_bar: f64 = 1.01325;
 
 /// Complete physical parameter set for the E24 SIN035R plant model.
 pub const PlantParams = struct {
-    // Mains and heater electrical rating (120 V / 60 Hz / 1,350 W)
+    // Mains and heater electrical rating (120 V / 60 Hz / 1,350 W default)
     mains_voltage_rms_v: f64 = 120.0,
     mains_freq_hz: f64 = 60.0,
     heater_power_max_w: f64 = 1350.0,
@@ -57,12 +57,21 @@ pub const PlantParams = struct {
     solenoid_vent_coeff_ml_per_s_sqrtbar: f64 = 18.0,
     hydraulic_compliance_ml_per_bar: f64 = 0.35,
 
-    /// Nominal mains full-cycle period (16.667 ms at 60 Hz).
+    /// Return EU/UK 230 V / 50 Hz plant parameters (20 ms full AC cycle).
+    pub fn forEu230v50hz() PlantParams {
+        return .{
+            .mains_voltage_rms_v = 230.0,
+            .mains_freq_hz = 50.0,
+            .heater_power_max_w = 1350.0,
+        };
+    }
+
+    /// Nominal mains full-cycle period (16.667 ms at 60 Hz, 20.0 ms at 50 Hz).
     pub fn fullCycleSeconds(self: PlantParams) f64 {
         return 1.0 / self.mains_freq_hz;
     }
 
-    /// Nominal mains half-cycle period (8.333 ms at 60 Hz).
+    /// Nominal mains half-cycle period (8.333 ms at 60 Hz, 10.0 ms at 50 Hz).
     pub fn halfCycleSeconds(self: PlantParams) f64 {
         return 0.5 / self.mains_freq_hz;
     }
@@ -89,7 +98,7 @@ pub const PlantParams = struct {
         return flow_ml_per_s * water_density_kg_per_ml * water_cp_j_per_kg_k * delta_t;
     }
 
-    /// ULKA EX5 60 Hz pump flow rate (mL/s) at pressure `pressure_bar` and
+    /// ULKA EX5 pump flow rate (mL/s) at pressure `pressure_bar` and
     /// effective duty `duty in [0, 1]`.
     pub fn ulkaFlowMlPerS(self: PlantParams, pressure_bar: f64, duty: f64) f64 {
         const clamped_duty = std.math.clamp(duty, 0.0, 1.0);
@@ -106,11 +115,17 @@ pub const PlantParams = struct {
         return self.opv_conductance_ml_per_s_bar * (pressure_bar - self.opv_crack_bar);
     }
 
-    /// Saturated water vapor pressure in bar (Antoine fit valid 80..170 degC).
+    /// Saturated water vapor pressure in bar absolute (Antoine fit valid 80..170 degC).
     pub fn saturatedSteamPressureBar(temp_c: f64) f64 {
         if (temp_c <= 0.0) return 0.0061;
         const exponent = 11.78 - (3885.7 / (temp_c + 230.17));
         return @exp(exponent);
+    }
+
+    /// Saturated water vapor gauge pressure in bar above atmospheric (~3.5 bar at 148 C).
+    pub fn saturatedSteamGaugeBar(temp_c: f64) f64 {
+        if (temp_c <= 100.0) return 0.0;
+        return @max(0.0, saturatedSteamPressureBar(temp_c) - atmospheric_bar);
     }
 
     /// Validate physical invariants before simulation.
@@ -130,7 +145,7 @@ pub const PlantParams = struct {
     }
 };
 
-test "E24 SIN035R electrical and inlet enthalpy numbers match ticket spec" {
+test "E24 SIN035R electrical, vapor pressure, 50 Hz helper, and inlet enthalpy numbers match spec" {
     const p = PlantParams{};
     try std.testing.expect(p.validate());
     try std.testing.expectApproxEqAbs(@as(f64, 11.25), p.heaterCurrentRmsA(), 1e-6);
@@ -139,6 +154,13 @@ test "E24 SIN035R electrical and inlet enthalpy numbers match ticket spec" {
     // ~764 W @ 2.5 mL/s for 93 degC boiler / 20 degC inlet
     const pin = p.inletEnthalpyWatts(2.5, 93.0);
     try std.testing.expectApproxEqAbs(@as(f64, 763.945), pin, 0.5);
+    // Saturated steam gauge pressure at 148 C is ~3.5 bar
+    const p_steam_g = PlantParams.saturatedSteamGaugeBar(148.0);
+    try std.testing.expect(p_steam_g >= 3.2 and p_steam_g <= 3.8);
+    // EU 50 Hz helper
+    const eu = PlantParams.forEu230v50hz();
+    try std.testing.expect(eu.validate());
+    try std.testing.expectApproxEqAbs(@as(f64, 0.020), eu.fullCycleSeconds(), 1e-9);
     // ULKA EX5 curve monotonic and realistic around 9 bar
     const q0 = p.ulkaFlowMlPerS(0.0, 1.0);
     const q5 = p.ulkaFlowMlPerS(5.0, 1.0);
