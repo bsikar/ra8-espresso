@@ -21,6 +21,7 @@ pub const EspressoBleScaleManager = struct {
     bbw: bbw_controller.BbwController = .{},
     auto_tares_sent: u32 = 0,
     heartbeats_sent: u32 = 0,
+    handshakes_sent: u32 = 0,
 
     pub fn init(client_cfg: gatt_client.ClientConfig, bbw_cfg: bbw_controller.BbwConfig) EspressoBleScaleManager {
         return .{
@@ -31,6 +32,7 @@ pub const EspressoBleScaleManager = struct {
 
     pub fn attachScale(self: *EspressoBleScaleManager, kind: scale_adapter.ScaleKind, now_ms: u32) void {
         self.adapter.attach(kind, now_ms);
+        self.flushHandshake();
     }
 
     pub fn onBleDisconnect(self: *EspressoBleScaleManager, now_ms: u32) void {
@@ -38,14 +40,38 @@ pub const EspressoBleScaleManager = struct {
         self.adapter.detach();
     }
 
-    /// Start a shot: sends auto-tare over GATT if scale is ready, otherwise arms no-scale fallback.
+    /// Synchronize BBW target yield and optional timed fallback from the active UI/plant profile.
+    pub fn syncFromProfile(self: *EspressoBleScaleManager, target_yield_g_x10: u16, fallback_time_s: u16) void {
+        self.bbw.syncProfileTarget(target_yield_g_x10, fallback_time_s);
+    }
+
+    /// Feed settled post-shot cup weight into the adaptive drip-offset estimator.
+    pub fn recordSettledShotWeight(self: *EspressoBleScaleManager, actual_final_g: f32) f32 {
+        return self.bbw.updateDripOffset(actual_final_g);
+    }
+
+    fn flushHandshake(self: *EspressoBleScaleManager) void {
+        if (!self.client.isReady() or !self.adapter.connected) return;
+        var hs_buf: [24]u8 = undefined;
+        while (self.adapter.pollHandshake(&hs_buf)) |cmd| {
+            if (self.client.writeCharacteristic(self.client.cfg.handles.command_write_handle, cmd, true)) {
+                self.handshakes_sent +%= 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Start a shot: sends reliable auto-tare (ATT Write Request) over GATT if scale is ready,
+    /// otherwise arms no-scale fallback.
     pub fn onShotStart(self: *EspressoBleScaleManager, now_ms: u32) bool {
         const scale_ready = self.client.isReady() and self.adapter.connected;
         var tare_sent = false;
         if (scale_ready) {
+            self.flushHandshake();
             var buf: [16]u8 = undefined;
             if (self.adapter.encodeAutoTare(&buf)) |cmd| {
-                if (self.client.writeCharacteristic(self.client.cfg.handles.command_write_handle, cmd, false)) {
+                if (self.client.writeCharacteristic(self.client.cfg.handles.command_write_handle, cmd, true)) {
                     self.auto_tares_sent +%= 1;
                     tare_sent = true;
                 }
@@ -61,11 +87,12 @@ pub const EspressoBleScaleManager = struct {
         return self.adapter.ingestNotification(ev.slice(), now_ms);
     }
 
-    /// Periodic control tick (e.g. 20-100 Hz): services auto-reconnect, Acaia heartbeat, and BBW stop.
+    /// Periodic control tick (e.g. 20-100 Hz): services auto-reconnect, Acaia handshake/heartbeat, and BBW stop.
     pub fn tick(self: *EspressoBleScaleManager, now_ms: u32) bbw_controller.BbwStepResult {
         _ = self.client.tickReconnect(now_ms);
 
         if (self.client.isReady() and self.adapter.connected) {
+            self.flushHandshake();
             var hb_buf: [16]u8 = undefined;
             if (self.adapter.pollHeartbeat(now_ms, &hb_buf)) |hb_cmd| {
                 if (self.client.writeCharacteristic(self.client.cfg.handles.command_write_handle, hb_cmd, false)) {

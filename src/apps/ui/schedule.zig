@@ -5,6 +5,7 @@
 //! matching `src/board/m33/ipc.zig` byte-for-byte, plus M85-local
 //! BLE scale and OTA display status structures.
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 pub const shared_sram_base: usize = 0x2218_0000;
@@ -19,6 +20,9 @@ pub const MachineMode = enum(u8) {
     steaming = 4,
     backflush = 5,
     fault = 6,
+    cooldown = 7,
+    hot_water = 8,
+    descale = 9,
 
     pub fn fromRaw(raw: u8) MachineMode {
         return switch (raw) {
@@ -28,6 +32,10 @@ pub const MachineMode = enum(u8) {
             3 => .brewing,
             4 => .steaming,
             5 => .backflush,
+            6 => .fault,
+            7 => .cooldown,
+            8 => .hot_water,
+            9 => .descale,
             else => .fault,
         };
     }
@@ -41,6 +49,9 @@ pub const MachineMode = enum(u8) {
             .steaming => "STEAMING",
             .backflush => "BACKFLUSH",
             .fault => "FAULT",
+            .cooldown => "COOLING",
+            .hot_water => "HOT WATER",
+            .descale => "DESCALE",
         };
     }
 };
@@ -55,6 +66,22 @@ pub const CommandType = enum(u8) {
     clear_faults = 6,
     start_backflush = 7,
     stop_shot = 8,
+    start_descale = 9,
+    set_schedule_flags = 10,
+};
+
+pub const ScheduleFlags = struct {
+    pub const vacation: u8 = 1 << 0;
+    pub const skip_next_wake: u8 = 1 << 1;
+};
+
+pub const TelemetryStatusFlags = struct {
+    pub const shot_stop_latched: u8 = 1 << 0;
+    pub const steam_ready: u8 = 1 << 1;
+    pub const heat_soaked: u8 = 1 << 2;
+    pub const vacation_mode: u8 = 1 << 3;
+    pub const skip_next_wake: u8 = 1 << 4;
+    pub const dreamsteam_enabled: u8 = 1 << 5;
 };
 
 pub const AckStatus = enum(u8) {
@@ -63,6 +90,35 @@ pub const AckStatus = enum(u8) {
     rejected_range = 2,
     rejected_interlock = 3,
     unknown_cmd = 4,
+
+    pub fn fromRaw(raw: u8) AckStatus {
+        return switch (raw) {
+            0 => .ok,
+            1 => .rejected_fault,
+            2 => .rejected_range,
+            3 => .rejected_interlock,
+            else => .unknown_cmd,
+        };
+    }
+
+    pub fn userMessage(self: AckStatus) []const u8 {
+        return switch (self) {
+            .ok => "Saved!",
+            .rejected_fault => "Blocked: active safety fault",
+            .rejected_range => "Value out of safe range",
+            .rejected_interlock => "Action blocked: check switch or power cycle",
+            .unknown_cmd => "Unsupported command",
+        };
+    }
+};
+
+pub const FaultRecovery = enum(u8) {
+    none = 0,
+    power_cycle = 1,
+    flip_switch = 2,
+    refill_water = 3,
+    clearable_reset = 4,
+    auto_recover = 5,
 };
 
 pub const FaultFlags = struct {
@@ -82,30 +138,76 @@ pub const FaultFlags = struct {
     pub const poeg_tripped: u32 = 1 << 13;
     pub const wdt_missed: u32 = 1 << 14;
     pub const m85_ui_timeout: u32 = 1 << 15;
+    pub const rtd_detached: u32 = 1 << 16;
+    pub const over_pressure: u32 = 1 << 17;
+    pub const power_on_steam_latched: u32 = 1 << 18;
+    pub const empty_tank: u32 = 1 << 19;
 
-    pub const fatal_mask: u32 = 0x7FFF;
+    /// Matches M33 `hasCriticalFault` (bits 0..3, 5..9, 13..14, 16..17).
+    pub const fatal_mask: u32 = 0x0003_63EF;
+
+    /// Hard-latched faults that require a full physical power cycle.
+    pub const hard_latch_mask: u32 = over_temp | dry_fire_dt_dt | heater_runaway | rtd_detached;
+
+    pub const interlock_mask: u32 = power_on_brew_latched | power_on_steam_latched | shot_timeout;
+
+    pub const known_mask: u32 = 0x000F_FFFF;
 
     pub fn hasFatal(flags: u32) bool {
         return (flags & fatal_mask) != 0;
     }
 
+    pub fn isHardLatched(flags: u32) bool {
+        return (flags & hard_latch_mask) != 0;
+    }
+
+    pub fn activeCount(flags: u32) u32 {
+        return @popCount(flags & known_mask);
+    }
+
+    pub fn recoveryKind(flags: u32) FaultRecovery {
+        if (flags == 0) return .none;
+        if ((flags & hard_latch_mask) != 0) return .power_cycle;
+        if (!hasFatal(flags)) {
+            if ((flags & interlock_mask) != 0) return .flip_switch;
+            if ((flags & empty_tank) != 0) return .refill_water;
+            if (flags == m85_ui_timeout) return .auto_recover;
+        }
+        return .clearable_reset;
+    }
+
+    pub fn recoveryButtonLabel(flags: u32) []const u8 {
+        return switch (recoveryKind(flags)) {
+            .none => "",
+            .power_cycle => "POWER CYCLE",
+            .flip_switch => "FLIP SWITCH",
+            .refill_water => "REFILL/RESET",
+            .clearable_reset => "RESET",
+            .auto_recover => "RECONNECTING",
+        };
+    }
+
     pub fn primarySummary(flags: u32) []const u8 {
-        if ((flags & dry_fire_dt_dt) != 0) return "FAULT: DRY-FIRE THERMAL SLOPE";
-        if ((flags & over_temp) != 0) return "FAULT: BOILER OVER-TEMP";
-        if ((flags & heater_runaway) != 0) return "FAULT: HEATER RUNAWAY";
-        if ((flags & rtd_open) != 0) return "FAULT: RTD SENSOR OPEN";
-        if ((flags & rtd_short) != 0) return "FAULT: RTD SENSOR SHORT";
-        if ((flags & rtd_oor) != 0) return "FAULT: RTD OUT OF RANGE";
-        if ((flags & rtd_spi_fail) != 0) return "FAULT: RTD SPI FAILURE";
-        if ((flags & pressure_fault) != 0) return "FAULT: PRESSURE SENSOR FAULT";
-        if ((flags & zc_missing) != 0) return "FAULT: AC ZERO-CROSS MISSING";
-        if ((flags & zc_freq_oor) != 0) return "FAULT: AC FREQ OUT OF RANGE";
-        if ((flags & poeg_tripped) != 0) return "FAULT: POEG SAFETY INTERLOCK";
-        if ((flags & wdt_missed) != 0) return "FAULT: WATCHDOG TRIPPED";
-        if ((flags & shot_timeout) != 0) return "FAULT: 60S SHOT TIMEOUT";
-        if ((flags & power_on_brew_latched) != 0) return "INTERLOCK: TURN BREW SWITCH OFF";
-        if ((flags & bldc_stall) != 0) return "FAULT: PUMP STALL";
-        if ((flags & m85_ui_timeout) != 0) return "DEGRADED: M33 FALLBACK ACTIVE";
+        if ((flags & dry_fire_dt_dt) != 0) return "Boiler dry: refill tank & power cycle";
+        if ((flags & heater_runaway) != 0) return "Heater overheat: power cycle required";
+        if ((flags & over_temp) != 0) return "Boiler too hot: cool & power cycle";
+        if ((flags & rtd_detached) != 0) return "Temp sensor detached: power cycle";
+        if ((flags & over_pressure) != 0) return "Over-pressure shutoff: check valve";
+        if ((flags & rtd_open) != 0) return "Temp sensor disconnected: check wiring";
+        if ((flags & rtd_short) != 0) return "Temp sensor short: check wiring";
+        if ((flags & rtd_oor) != 0) return "Temp sensor error: out of range";
+        if ((flags & rtd_spi_fail) != 0) return "Temp sensor error: check board cable";
+        if ((flags & poeg_tripped) != 0) return "Safety shutoff triggered: power off";
+        if ((flags & wdt_missed) != 0) return "Controller reset required";
+        if ((flags & zc_missing) != 0) return "AC power signal lost: check outlet";
+        if ((flags & zc_freq_oor) != 0) return "AC line frequency out of range";
+        if ((flags & pressure_fault) != 0) return "Pressure sensor lost: 9-bar safe mode";
+        if ((flags & bldc_stall) != 0) return "Pump stall detected: check water";
+        if ((flags & empty_tank) != 0) return "Water tank empty: refill and prime";
+        if ((flags & shot_timeout) != 0) return "60s shot limit: flip BREW switch OFF";
+        if ((flags & power_on_brew_latched) != 0) return "Flip BREW switch OFF to arm";
+        if ((flags & power_on_steam_latched) != 0) return "Flip STEAM switch OFF to arm";
+        if ((flags & m85_ui_timeout) != 0) return "Backup mode active (safe 93 C)";
         return "OK";
     }
 };
@@ -156,6 +258,47 @@ pub const Telemetry = extern struct {
     rtc_minute: u8 = 30,
     rtc_second: u8 = 0,
     reserved: [4]u8 = .{ 0, 0, 0, 0 },
+
+    pub fn activePhaseRaw(self: Telemetry) u8 {
+        return self.reserved[0];
+    }
+
+    pub fn statusFlags(self: Telemetry) u8 {
+        return self.reserved[1];
+    }
+
+    pub fn soakPct(self: Telemetry) u8 {
+        return @min(self.reserved[2], 100);
+    }
+
+    pub fn backflushCycle(self: Telemetry) u8 {
+        return self.reserved[3];
+    }
+
+    pub fn isShotStopLatched(self: Telemetry) bool {
+        if ((self.reserved[1] & TelemetryStatusFlags.shot_stop_latched) != 0) return true;
+        return MachineMode.fromRaw(self.mode) == .ready and (self.switches_raw & 0b010) != 0;
+    }
+
+    pub fn isSteamReady(self: Telemetry) bool {
+        return (self.reserved[1] & TelemetryStatusFlags.steam_ready) != 0;
+    }
+
+    pub fn isHeatSoaked(self: Telemetry) bool {
+        return (self.reserved[1] & TelemetryStatusFlags.heat_soaked) != 0;
+    }
+
+    pub fn isVacationMode(self: Telemetry) bool {
+        return (self.reserved[1] & TelemetryStatusFlags.vacation_mode) != 0;
+    }
+
+    pub fn isSkipNextWake(self: Telemetry) bool {
+        return (self.reserved[1] & TelemetryStatusFlags.skip_next_wake) != 0;
+    }
+
+    pub fn isDreamSteamEnabled(self: Telemetry) bool {
+        return (self.reserved[1] & TelemetryStatusFlags.dreamsteam_enabled) != 0;
+    }
 };
 
 pub const Command = extern struct {
@@ -205,32 +348,53 @@ comptime {
     std.debug.assert(@offsetOf(Command, "schedule_days") == 36);
 }
 
-/// Lock-free seqlock reader for M33 -> M85 `Telemetry`.
-/// Returns `null` if M33 is actively mutating the block after `max_retries`.
+inline fn memoryBarrier() void {
+    if (builtin.target.os.tag == .freestanding and
+        (builtin.cpu.arch == .thumb or builtin.cpu.arch == .arm))
+    {
+        asm volatile ("dmb sy" ::: .{ .memory = true });
+    } else {
+        asm volatile ("" ::: .{ .memory = true });
+    }
+}
+
 pub fn readTelemetryStable(block: *const SharedBlock, max_retries: u32) ?Telemetry {
-    if (block.header.magic != magic_esp1 or block.header.version != protocol_version) {
+    const magic = @as(*const volatile u32, &block.header.magic).*;
+    const version = @as(*const volatile u16, &block.header.version).*;
+    if (magic != magic_esp1 or version != protocol_version) {
         return null;
     }
     var attempt: u32 = 0;
     while (attempt < max_retries) : (attempt += 1) {
         const s1 = @atomicLoad(u32, &block.telemetry.seq, .acquire);
         if ((s1 & 1) != 0) continue;
-        const snap = block.telemetry;
+        memoryBarrier();
+        const snap = @as(*const volatile Telemetry, &block.telemetry).*;
+        memoryBarrier();
         const s2 = @atomicLoad(u32, &block.telemetry.seq, .acquire);
         if (s1 == s2) return snap;
     }
     return null;
 }
 
-/// Lock-free seqlock writer for M85 -> M33 `Command`.
+pub fn readAck(block: *const SharedBlock) Ack {
+    memoryBarrier();
+    const ack = @as(*const volatile Ack, &block.ack).*;
+    memoryBarrier();
+    return ack;
+}
+
 pub fn writeCommandSeqlock(block: *SharedBlock, next_cmd: Command) void {
     const cur = @atomicLoad(u32, &block.command.seq, .monotonic);
     const odd = (cur & ~@as(u32, 1)) +% 1;
     @atomicStore(u32, &block.command.seq, odd, .release);
+    memoryBarrier();
     var copy = next_cmd;
     copy.seq = odd;
-    block.command = copy;
+    @as(*volatile Command, &block.command).* = copy;
+    memoryBarrier();
     @atomicStore(u32, &block.command.seq, odd +% 1, .release);
+    memoryBarrier();
 }
 
 pub const BleScaleStatus = enum(u8) {
@@ -255,6 +419,14 @@ pub const BleScaleState = struct {
     flow_g_s_x10: i16 = 0,
     battery_pct: u8 = 0,
     auto_tare: bool = true,
+    device_name_buf: [20]u8 = @splat(0),
+    device_name_len: u8 = 0,
+    rssi: i8 = 0,
+
+    pub fn deviceName(self: *const BleScaleState) []const u8 {
+        if (self.device_name_len == 0) return "None";
+        return self.device_name_buf[0..@min(self.device_name_len, self.device_name_buf.len)];
+    }
 };
 
 pub const OtaUiPhase = enum(u8) {
@@ -289,45 +461,58 @@ pub const OtaUiStatus = struct {
     c6_online: bool = true,
 };
 
-// ============================================================================
-// Unit tests
-// ============================================================================
-
 test "ESP1 SharedBlock matches M33 wire sizes and seqlock round-trip" {
     var blk: SharedBlock = .{};
     blk.telemetry.seq = 4;
     blk.telemetry.temp_c_x100 = 9315;
     blk.telemetry.pressure_bar_x1000 = 9000;
-    blk.telemetry.mode = @backingInt(MachineMode.ready);
+    blk.telemetry.mode = @backingInt(MachineMode.cooldown);
+    blk.telemetry.reserved = .{ 2, TelemetryStatusFlags.steam_ready | TelemetryStatusFlags.heat_soaked, 85, 3 };
 
     const snap = readTelemetryStable(&blk, 4).?;
     try std.testing.expectEqual(@as(i32, 9315), snap.temp_c_x100);
     try std.testing.expectEqual(@as(u32, 9000), snap.pressure_bar_x1000);
+    try std.testing.expectEqual(MachineMode.cooldown, MachineMode.fromRaw(snap.mode));
+    try std.testing.expectEqual(@as(u8, 2), snap.activePhaseRaw());
+    try std.testing.expect(snap.isSteamReady());
+    try std.testing.expect(snap.isHeatSoaked());
+    try std.testing.expectEqual(@as(u8, 85), snap.soakPct());
+    try std.testing.expectEqual(@as(u8, 3), snap.backflushCycle());
 
-    // Odd sequence number indicates active writer -> must return null.
     blk.telemetry.seq = 5;
     try std.testing.expect(readTelemetryStable(&blk, 3) == null);
 
-    // Command write advances seqlock to next even number.
     var cmd: Command = .{};
     cmd.cmd_id = 7;
-    cmd.cmd_type = @backingInt(CommandType.select_profile);
-    cmd.profile_id = 2;
+    cmd.cmd_type = @backingInt(CommandType.set_schedule_flags);
+    cmd.requested_mode = ScheduleFlags.vacation;
     writeCommandSeqlock(&blk, cmd);
     try std.testing.expectEqual(@as(u32, 2), blk.command.seq);
     try std.testing.expectEqual(@as(u32, 7), blk.command.cmd_id);
-    try std.testing.expectEqual(@as(u8, 2), blk.command.profile_id);
+    try std.testing.expectEqual(ScheduleFlags.vacation, blk.command.requested_mode);
+
+    blk.ack = .{ .last_cmd_id = 7, .last_status = @backingInt(AckStatus.ok) };
+    const ack = readAck(&blk);
+    try std.testing.expectEqual(@as(u32, 7), ack.last_cmd_id);
+    try std.testing.expectEqual(AckStatus.ok, AckStatus.fromRaw(ack.last_status));
 }
 
-test "FaultFlags prioritizes fatal dry-fire and RTD faults over degraded fallback" {
+test "FaultFlags aligns fatal_mask with M33 and provides plain-English recovery guidance" {
+    try std.testing.expectEqual(@as(u32, 0x0003_63EF), FaultFlags.fatal_mask);
     try std.testing.expect(!FaultFlags.hasFatal(FaultFlags.m85_ui_timeout));
+    try std.testing.expect(!FaultFlags.hasFatal(FaultFlags.shot_timeout));
+    try std.testing.expect(!FaultFlags.hasFatal(FaultFlags.power_on_brew_latched));
+    try std.testing.expect(!FaultFlags.hasFatal(FaultFlags.power_on_steam_latched));
+    try std.testing.expect(!FaultFlags.hasFatal(FaultFlags.empty_tank));
     try std.testing.expect(FaultFlags.hasFatal(FaultFlags.dry_fire_dt_dt));
-    try std.testing.expectEqualStrings(
-        "FAULT: DRY-FIRE THERMAL SLOPE",
-        FaultFlags.primarySummary(FaultFlags.dry_fire_dt_dt | FaultFlags.m85_ui_timeout),
-    );
-    try std.testing.expectEqualStrings(
-        "DEGRADED: M33 FALLBACK ACTIVE",
-        FaultFlags.primarySummary(FaultFlags.m85_ui_timeout),
-    );
+    try std.testing.expect(FaultFlags.hasFatal(FaultFlags.rtd_detached));
+    try std.testing.expect(FaultFlags.hasFatal(FaultFlags.over_pressure));
+
+    try std.testing.expectEqual(FaultRecovery.power_cycle, FaultFlags.recoveryKind(FaultFlags.over_temp));
+    try std.testing.expectEqual(FaultRecovery.power_cycle, FaultFlags.recoveryKind(FaultFlags.rtd_detached));
+    try std.testing.expectEqual(FaultRecovery.flip_switch, FaultFlags.recoveryKind(FaultFlags.power_on_steam_latched));
+    try std.testing.expectEqual(FaultRecovery.refill_water, FaultFlags.recoveryKind(FaultFlags.empty_tank));
+    try std.testing.expectEqual(FaultRecovery.clearable_reset, FaultFlags.recoveryKind(FaultFlags.poeg_tripped));
+    try std.testing.expectEqual(FaultRecovery.auto_recover, FaultFlags.recoveryKind(FaultFlags.m85_ui_timeout));
+    try std.testing.expectEqual(@as(u32, 2), FaultFlags.activeCount(FaultFlags.dry_fire_dt_dt | FaultFlags.m85_ui_timeout));
 }

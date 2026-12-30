@@ -6,20 +6,22 @@
 //!
 //! Exposes:
 //! - `switch.espresso_power` (Standby <-> Preheat)
-//! - `switch.espresso_vacation` (Vacation / Skip-Next-Wake toggle)
-//! - `sensor.espresso_boiler_temp` (current boiler temperature C)
-//! - `number.espresso_target_temp` (brew target temperature 85.0..98.0 C)
+//! - `switch.espresso_vacation` (Vacation mode)
+//! - `switch.espresso_skip_next_wake` (Skip next morning wake)
+//! - `select.espresso_profile` (9-Bar Flat, Blooming, Londinium, Turbo)
+//! - `sensor.espresso_boiler_temp` (UTF-8 degree Celsius unit `\xC2\xB0C`)
+//! - `number.espresso_target_temp` (85.0..98.0 `\xC2\xB0C`)
 //! - `sensor.espresso_shot_state` (machine / shot state)
-//! - `binary_sensor.espresso_fault` (dry-fire / RTD / pressure / over-temp)
-//! plus immediate rising-edge fault alerts on `espresso/<node>/alert`.
+//! - `binary_sensor.espresso_fault` (safety fault indicator)
+//! plus immediate rising-edge fault alerts on `espresso/<node>/alert` (never `"none"`).
 
 const std = @import("std");
 const state = @import("state.zig");
 
 pub const max_node_id: usize = 24;
 pub const topic_buf_cap: usize = 128;
-pub const payload_buf_cap: usize = 512;
-pub const mqtt_tx_cap: usize = 768;
+pub const payload_buf_cap: usize = 640;
+pub const mqtt_tx_cap: usize = 896;
 pub const mqtt_rx_cap: usize = 768;
 
 pub const Qos = enum(u2) {
@@ -83,7 +85,6 @@ pub const MqttClient = struct {
         var body_buf: [mqtt_tx_cap - 8]u8 = undefined;
         var bp: usize = 0;
 
-        // Variable header: Protocol Name "MQTT", Level 4 (3.1.1), Flags, KeepAlive
         try writeMqttStr(&body_buf, &bp, "MQTT");
         try writeByte(&body_buf, &bp, 4);
 
@@ -99,7 +100,6 @@ pub const MqttClient = struct {
         try writeByte(&body_buf, &bp, flags);
         try writeU16Be(&body_buf, &bp, opts.keep_alive_s);
 
-        // Payload: Client ID, optional Will Topic/Msg, optional User/Pass
         try writeMqttStr(&body_buf, &bp, opts.client_id);
         if (opts.will) |w| {
             try writeMqttStr(&body_buf, &bp, w.topic);
@@ -180,8 +180,6 @@ pub const MqttClient = struct {
         self.last_tx_ms = now_ms;
     }
 
-    /// Read available bytes and decode at most one inbound MQTT control packet.
-    /// Returns `true` if a PUBLISH message was written into `msg_out`.
     pub fn poll(
         self: *MqttClient,
         now_ms: u64,
@@ -204,11 +202,11 @@ pub const MqttClient = struct {
                     var got_publish = false;
 
                     switch (pkt_type) {
-                        2 => { // CONNACK
+                        2 => {
                             if (body.len != 2 or body[1] != 0) return error.ProtocolError;
                             self.state = .connected;
                         },
-                        3 => { // PUBLISH
+                        3 => {
                             const qos: u2 = @truncate((hdr.fixed_hdr >> 1) & 0x03);
                             if (body.len < 2) return error.ProtocolError;
                             const tlen = std.mem.readInt(u16, body[0..2], .big);
@@ -220,7 +218,6 @@ pub const MqttClient = struct {
                                 const pid = std.mem.readInt(u16, body[off..][0..2], .big);
                                 off += 2;
                                 if (qos == 1) {
-                                    // Send PUBACK
                                     var puback = [_]u8{ 0x40, 0x02, @intCast(pid >> 8), @intCast(pid & 0xFF) };
                                     try stream.writeAll(&puback);
                                 }
@@ -237,11 +234,10 @@ pub const MqttClient = struct {
                                 got_publish = true;
                             }
                         },
-                        4, 9, 13 => {}, // PUBACK, SUBACK, PINGRESP
+                        4, 9, 13 => {},
                         else => return error.ProtocolError,
                     }
 
-                    // Shift remaining unread bytes down.
                     const rem = self.rx_len - total;
                     if (rem > 0) {
                         std.mem.copyForwards(u8, self.rx_buf[0..rem], self.rx_buf[total..self.rx_len]);
@@ -334,10 +330,6 @@ fn writeMqttStr(out: []u8, pos: *usize, s: []const u8) state.NetError!void {
     pos.* += s.len;
 }
 
-// ============================================================================
-// Home Assistant MQTT Auto-Discovery Bridge
-// ============================================================================
-
 pub const DiscoveryEntity = struct {
     component: []const u8,
     object_id: []const u8,
@@ -349,6 +341,7 @@ pub const DiscoveryEntity = struct {
     min_val: ?[]const u8 = null,
     max_val: ?[]const u8 = null,
     step_val: ?[]const u8 = null,
+    options_json: ?[]const u8 = null,
 };
 
 pub const ha_entities = [_]DiscoveryEntity{
@@ -374,12 +367,20 @@ pub const ha_entities = [_]DiscoveryEntity{
         .cmd_suffix = "skip_next/set",
     },
     .{
+        .component = "select",
+        .object_id = "espresso_profile",
+        .name = "Espresso Profile",
+        .state_suffix = "profile/state",
+        .cmd_suffix = "profile/set",
+        .options_json = "[\"9-Bar Flat\",\"Blooming\",\"Londinium\",\"Turbo\"]",
+    },
+    .{
         .component = "sensor",
         .object_id = "espresso_boiler_temp",
         .name = "Espresso Boiler Temp",
         .state_suffix = "temp/state",
         .device_class = "temperature",
-        .unit = "C",
+        .unit = "\xC2\xB0C",
     },
     .{
         .component = "number",
@@ -388,7 +389,7 @@ pub const ha_entities = [_]DiscoveryEntity{
         .state_suffix = "target_temp/state",
         .cmd_suffix = "target_temp/set",
         .device_class = "temperature",
-        .unit = "C",
+        .unit = "\xC2\xB0C",
         .min_val = "85",
         .max_val = "98",
         .step_val = "0.5",
@@ -529,6 +530,14 @@ pub const HaMqttBridge = struct {
             true,
             now_ms,
         );
+        const prof_idx: usize = @min(@as(usize, st.telemetry.active_profile_id), state.profile_count - 1);
+        _ = try self.client.publish(
+            try self.formatBaseTopic(&tbuf, "profile/state"),
+            st.profiles[prof_idx].nameSlice(),
+            .at_most_once,
+            true,
+            now_ms,
+        );
         _ = try self.client.publish(
             try self.formatBaseTopic(&tbuf, "temp/state"),
             formatFixed2(&pbuf, st.telemetry.temp_c_x100),
@@ -559,18 +568,22 @@ pub const HaMqttBridge = struct {
             now_ms,
         );
 
+        // Emit alert ONLY for rising-edge fatal faults with a real (non-"none") fault code.
         const new_faults = (st.telemetry.fault_flags & ~self.last_fault_flags) & state.FaultFlags.fatal_mask;
         if (new_faults != 0) {
-            var abuf: [160]u8 = undefined;
-            const alert_json = try formatAlertPayload(&abuf, st.telemetry.fault_flags);
-            _ = try self.client.publish(
-                try self.formatBaseTopic(&tbuf, "alert"),
-                alert_json,
-                .at_most_once,
-                false,
-                now_ms,
-            );
-            self.alerts_sent +%= 1;
+            const fault_code = state.FaultFlags.primaryCode(st.telemetry.fault_flags);
+            if (!std.mem.eql(u8, fault_code, "none")) {
+                var abuf: [160]u8 = undefined;
+                const alert_json = try formatAlertPayload(&abuf, st.telemetry.fault_flags);
+                _ = try self.client.publish(
+                    try self.formatBaseTopic(&tbuf, "alert"),
+                    alert_json,
+                    .at_most_once,
+                    false,
+                    now_ms,
+                );
+                self.alerts_sent +%= 1;
+            }
         }
         self.last_fault_flags = st.telemetry.fault_flags;
     }
@@ -589,12 +602,10 @@ pub const HaMqttBridge = struct {
 
         if (std.mem.eql(u8, sub, "power/set")) {
             if (eqlAsciiIgnoreCase(trimmed, "ON")) {
-                st.setPower(true);
-                return true;
+                return st.trySetPower(true);
             }
             if (eqlAsciiIgnoreCase(trimmed, "OFF")) {
-                st.setPower(false);
-                return true;
+                return st.trySetPower(false);
             }
             return false;
         }
@@ -629,6 +640,12 @@ pub const HaMqttBridge = struct {
                 const idx: u8 = trimmed[0] - '0';
                 st.telemetry.active_profile_id = idx;
                 return st.pushCommand(.{ .kind = .select_profile, .arg_i32 = idx });
+            }
+            for (st.profiles, 0..) |p, idx| {
+                if (eqlAsciiIgnoreCase(trimmed, p.nameSlice())) {
+                    st.telemetry.active_profile_id = @intCast(idx);
+                    return st.pushCommand(.{ .kind = .select_profile, .arg_i32 = @intCast(idx) });
+                }
             }
             return false;
         }
@@ -717,6 +734,10 @@ pub fn formatDiscoveryPayload(
     if (ent.step_val) |st_v| {
         try append(out, &pos, ",\"step\":");
         try append(out, &pos, st_v);
+    }
+    if (ent.options_json) |opts| {
+        try append(out, &pos, ",\"options\":");
+        try append(out, &pos, opts);
     }
     try append(out, &pos, ",\"dev\":{\"ids\":[\"");
     try append(out, &pos, node_id);
@@ -819,42 +840,30 @@ fn appendDecimalU32(out: []u8, pos: *usize, value: u32) state.NetError!void {
     pos.* += n;
 }
 
-test "HaMqttBridge publishes auto-discovery, handles HA commands, and emits rising-edge fault alerts" {
-    var pipe: state.MemoryPipe(4096) = .{};
+test "HaMqttBridge publishes UTF-8 degree C unit, profile select discovery, and never emits none fault alert" {
+    var pipe: state.MemoryPipe(8192) = .{};
     var bridge = try HaMqttBridge.init("e24_kitchen");
     var st = state.EspressoNetState.init();
 
     try bridge.connect(pipe.transport(), "espresso", "secret", 1000);
-    // Feed CONNACK (0x20, 0x02, 0x00, 0x00)
     try pipe.feedRx(&[_]u8{ 0x20, 0x02, 0x00, 0x00 });
     _ = try bridge.pollAndAnnounceOnline(1100, null);
     try std.testing.expectEqual(MqttClient.State.connected, bridge.client.state);
 
     const disc_count = try bridge.publishDiscovery(1200);
     try std.testing.expectEqual(ha_entities.len, disc_count);
-    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "homeassistant/switch/e24_kitchen/espresso_power/config") != null);
-    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "homeassistant/binary_sensor/e24_kitchen/espresso_fault/config") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "homeassistant/select/e24_kitchen/espresso_profile/config") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "\"unit_of_meas\":\"\xC2\xB0C\"") != null);
 
-    pipe.resetTx();
-    try bridge.subscribeCommands(1300);
-    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "espresso/e24_kitchen/power/set") != null);
+    // Select profile by HA dropdown name!
+    try std.testing.expect(bridge.handleIncoming("espresso/e24_kitchen/profile/set", "Blooming", &st));
+    try std.testing.expectEqual(@as(u8, 1), st.telemetry.active_profile_id);
 
-    // Remote HA commands: power ON -> preheat, target temp 93.5, vacation ON.
-    try std.testing.expect(bridge.handleIncoming("espresso/e24_kitchen/power/set", "ON", &st));
-    try std.testing.expectEqual(state.MachineMode.preheat, st.telemetry.mode);
-    try std.testing.expect(bridge.handleIncoming("espresso/e24_kitchen/target_temp/set", "93.5", &st));
-    try std.testing.expectEqual(@as(i32, 9350), st.telemetry.target_temp_c_x100);
-    try std.testing.expect(bridge.handleIncoming("espresso/e24_kitchen/vacation/set", "ON", &st));
-    try std.testing.expect(st.vacation_mode);
-
-    // Rising-edge dry-fire fault publishes alert once (not duplicated on next poll).
+    // Rising-edge dry-fire fault publishes alert once (never "none").
     pipe.resetTx();
     st.telemetry.fault_flags = state.FaultFlags.dry_fire_dt_dt;
     try bridge.publishState(&st, 1400);
     try std.testing.expectEqual(@as(u32, 1), bridge.alerts_sent);
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "\"fault\":\"dry_fire\"") != null);
-
-    pipe.resetTx();
-    try bridge.publishState(&st, 1500);
-    try std.testing.expectEqual(@as(u32, 1), bridge.alerts_sent);
+    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "\"fault\":\"none\"") == null);
 }

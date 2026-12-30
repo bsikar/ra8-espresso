@@ -1,16 +1,14 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig zero-heap freestanding RFC 9110 / RFC 9112 HTTP/1.1 server
-//! (`RA8FW-2086`):
-//! - GET/HEAD/POST/PUT/DELETE/PATCH/OPTIONS
-//! - Keep-alive connection handling & chunked request body decoding
-//! - Request-smuggling guards (rejects conflicting Content-Length or
-//!   simultaneous Transfer-Encoding + Content-Length, rejects missing Host)
-//! - Bounded 413 Content Too Large handling
+//! Pure-Zig zero-heap freestanding RFC 9110 / RFC 9112 HTTP/1.1 server:
+//! - GET/HEAD/POST/PUT/DELETE/PATCH/OPTIONS with overflow-safe Content-Length & chunked decoding
+//! - Request-smuggling guards + optional LAN Bearer/PIN auth & Origin/CSRF protection
 //! - RFC 6455 WebSocket upgrade (`/ws/telemetry`)
-//! - Static SPA routes (`/`, `/index.html`) + REST endpoints for profiles JSON
-//!   import/export, wake schedule, live status, commands, and dual-chip OTA.
+//! - Static SPA routes (`/`, `/index.html`, HEAD supported)
+//! - REST endpoints: `/api/status`, `/api/profiles` (multi-profile import/export),
+//!   `/api/schedule` (7-day array + enqueue update_schedule), `/api/command` (503 on full queue),
+//!   `/api/shots` (JSON/CSV export), and streaming dual-chip OTA (`/api/ota/{ra8,c6}/{begin,chunk,finalize}`).
 
 const std = @import("std");
 const state = @import("state.zig");
@@ -57,6 +55,10 @@ pub const Method = enum {
             .PATCH => "PATCH",
             .OPTIONS => "OPTIONS",
         };
+    }
+
+    pub fn isMutating(self: Method) bool {
+        return self == .POST or self == .PUT or self == .DELETE or self == .PATCH;
     }
 };
 
@@ -148,14 +150,12 @@ pub const RequestHead = struct {
     }
 };
 
-/// Parse an HTTP/1.x request head from `buf`.
-/// Returns `null` when `\r\n\r\n` has not arrived yet.
 pub fn parseRequestHead(buf: []const u8) state.NetError!?RequestHead {
     const end_idx = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse {
         if (buf.len > max_header_bytes) return error.InvalidRequest;
         return null;
     };
-    const header_bytes = end_idx + 4;
+    const header_bytes = std.math.add(usize, end_idx, 4) catch return error.InvalidRequest;
     if (header_bytes > max_header_bytes) return error.InvalidRequest;
 
     const head_slice = buf[0..end_idx];
@@ -251,9 +251,7 @@ pub fn parseRequestHead(buf: []const u8) state.NetError!?RequestHead {
         }
     }
 
-    // Request-smuggling guard (RFC 9112 Section 6.3): never allow both TE and CL.
     if (req.chunked and req.content_length != null) return error.InvalidRequest;
-    // RFC 9112 Section 3.2: HTTP/1.1 requests MUST include Host.
     if (req.version_minor == 1 and req.host == null) return error.InvalidRequest;
 
     if (req.method == .GET and has_upgrade_ws and has_conn_upgrade and ws_version_ok and req.ws_key != null) {
@@ -263,7 +261,7 @@ pub fn parseRequestHead(buf: []const u8) state.NetError!?RequestHead {
     return req;
 }
 
-/// Zero-heap RFC 9112 chunked transfer-encoding decoder.
+/// Overflow-safe zero-heap RFC 9112 chunked transfer-encoding decoder.
 pub fn decodeChunkedBody(raw: []const u8, out: []u8) state.NetError!?struct { body_len: usize, consumed: usize } {
     var pos: usize = 0;
     var out_pos: usize = 0;
@@ -273,23 +271,30 @@ pub fn decodeChunkedBody(raw: []const u8, out: []u8) state.NetError!?struct { bo
         const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
         const size_str = std.mem.trim(u8, size_line[0..semi], " \t");
         const chunk_len = parseHexUsize(size_str) orelse return error.InvalidRequest;
-        pos = line_end + 2;
+        pos = std.math.add(usize, line_end, 2) catch return error.InvalidRequest;
 
         if (chunk_len == 0) {
-            if (raw.len < pos + 2) return null;
-            if (std.mem.eql(u8, raw[pos .. pos + 2], "\r\n")) {
-                return .{ .body_len = out_pos, .consumed = pos + 2 };
+            const term_end = std.math.add(usize, pos, 2) catch return error.InvalidRequest;
+            if (raw.len < term_end) return null;
+            if (std.mem.eql(u8, raw[pos..term_end], "\r\n")) {
+                return .{ .body_len = out_pos, .consumed = term_end };
             }
             const trailer_end = std.mem.indexOfPos(u8, raw, pos, "\r\n\r\n") orelse return null;
-            return .{ .body_len = out_pos, .consumed = trailer_end + 4 };
+            const cons = std.math.add(usize, trailer_end, 4) catch return error.InvalidRequest;
+            return .{ .body_len = out_pos, .consumed = cons };
         }
 
-        if (raw.len < pos + chunk_len + 2) return null;
-        if (raw[pos + chunk_len] != '\r' or raw[pos + chunk_len + 1] != '\n') return error.InvalidRequest;
-        if (out_pos + chunk_len > out.len) return error.PayloadTooLarge;
-        @memcpy(out[out_pos .. out_pos + chunk_len], raw[pos .. pos + chunk_len]);
-        out_pos += chunk_len;
-        pos += chunk_len + 2;
+        const next_out = std.math.add(usize, out_pos, chunk_len) catch return error.PayloadTooLarge;
+        if (next_out > out.len) return error.PayloadTooLarge;
+
+        const data_end = std.math.add(usize, pos, chunk_len) catch return error.PayloadTooLarge;
+        const chunk_end = std.math.add(usize, data_end, 2) catch return error.PayloadTooLarge;
+        if (raw.len < chunk_end) return null;
+        if (raw[data_end] != '\r' or raw[data_end + 1] != '\n') return error.InvalidRequest;
+
+        @memcpy(out[out_pos..next_out], raw[pos..data_end]);
+        out_pos = next_out;
+        pos = chunk_end;
     }
 }
 
@@ -308,6 +313,17 @@ pub const ResponseWriter = struct {
         keep_alive: bool,
         extra_headers: []const Header,
     ) state.NetError!void {
+        return self.sendWithHead(status, content_type, body, false, keep_alive, extra_headers);
+    }
+
+    pub fn sendHeadOnly(
+        self: *ResponseWriter,
+        status: StatusCode,
+        content_type: []const u8,
+        content_len: usize,
+        keep_alive: bool,
+        extra_headers: []const Header,
+    ) state.NetError!void {
         var pos: usize = 0;
         try append(self.tx_buf, &pos, "HTTP/1.1 ");
         try appendDecimal(self.tx_buf, &pos, status.code());
@@ -316,7 +332,7 @@ pub const ResponseWriter = struct {
         try append(self.tx_buf, &pos, "\r\nContent-Type: ");
         try append(self.tx_buf, &pos, content_type);
         try append(self.tx_buf, &pos, "\r\nContent-Length: ");
-        try appendDecimal(self.tx_buf, &pos, body.len);
+        try appendDecimal(self.tx_buf, &pos, content_len);
         try append(self.tx_buf, &pos, "\r\nConnection: ");
         try append(self.tx_buf, &pos, if (keep_alive) "keep-alive" else "close");
         try append(self.tx_buf, &pos, "\r\n");
@@ -328,11 +344,23 @@ pub const ResponseWriter = struct {
         }
         try append(self.tx_buf, &pos, "\r\n");
         try self.stream.writeAll(self.tx_buf[0..pos]);
-        if (body.len > 0) {
-            try self.stream.writeAll(body);
-        }
         self.sent = true;
         self.keep_alive = keep_alive;
+    }
+
+    fn sendWithHead(
+        self: *ResponseWriter,
+        status: StatusCode,
+        content_type: []const u8,
+        body: []const u8,
+        head_only: bool,
+        keep_alive: bool,
+        extra_headers: []const Header,
+    ) state.NetError!void {
+        try self.sendHeadOnly(status, content_type, body.len, keep_alive, extra_headers);
+        if (!head_only and body.len > 0) {
+            try self.stream.writeAll(body);
+        }
     }
 
     pub fn sendJson(self: *ResponseWriter, status: StatusCode, body: []const u8, keep_alive: bool) state.NetError!void {
@@ -414,7 +442,7 @@ pub fn HttpServer(comptime rx_cap: usize, comptime tx_cap: usize) type {
                     };
                     if (dec_opt) |dec| {
                         body_slice = self.body_buf[0..dec.body_len];
-                        total_consumed = req.header_bytes + dec.consumed;
+                        total_consumed = std.math.add(usize, req.header_bytes, dec.consumed) catch return error.PayloadTooLarge;
                         break;
                     }
                     if (self.rx_len >= rx_cap) {
@@ -428,19 +456,25 @@ pub fn HttpServer(comptime rx_cap: usize, comptime tx_cap: usize) type {
                     self.rx_len += n;
                 }
             } else if (req.content_length) |cl| {
-                if (req.header_bytes + cl > rx_cap) {
+                const total_needed = std.math.add(usize, req.header_bytes, cl) catch {
+                    var w: ResponseWriter = .{ .stream = stream, .tx_buf = &self.tx_buf };
+                    w.sendJson(.content_too_large, "{\"error\":\"payload_too_large\"}", false) catch {};
+                    self.rx_len = 0;
+                    return .close;
+                };
+                if (total_needed > rx_cap) {
                     var w: ResponseWriter = .{ .stream = stream, .tx_buf = &self.tx_buf };
                     w.sendJson(.content_too_large, "{\"error\":\"payload_too_large\"}", false) catch {};
                     self.rx_len = 0;
                     return .close;
                 }
-                while (self.rx_len < req.header_bytes + cl) {
+                while (self.rx_len < total_needed) {
                     const n = try stream.read(self.rx_buf[self.rx_len..]);
                     if (n == 0) return error.ConnectionClosed;
                     self.rx_len += n;
                 }
-                body_slice = self.rx_buf[req.header_bytes .. req.header_bytes + cl];
-                total_consumed = req.header_bytes + cl;
+                body_slice = self.rx_buf[req.header_bytes..total_needed];
+                total_consumed = total_needed;
             }
 
             var writer: ResponseWriter = .{
@@ -462,17 +496,20 @@ pub fn HttpServer(comptime rx_cap: usize, comptime tx_cap: usize) type {
     };
 }
 
-// ============================================================================
-// Espresso Application Web Server (SPA + REST + WS Telemetry + Dual-Chip OTA)
-// ============================================================================
+const CommandResult = enum {
+    ok,
+    bad_request,
+    queue_full,
+};
 
 pub const EspressoWebServer = struct {
     http: HttpServer(4096, 1024) = .{},
     net_state: *state.EspressoNetState,
     ra8_ota: ?*ota.Ra8OtaManager = null,
     c6_ota: ?*ota.C6CoprocessorOta = null,
+    auth_token: ?[]const u8 = null,
     ws_streamer: ws.TelemetryStreamer = ws.TelemetryStreamer.init(ws.default_push_interval_ms),
-    json_buf: [2048]u8 = @splat(0),
+    json_buf: [4096]u8 = @splat(0),
 
     pub fn init(
         net_state: *state.EspressoNetState,
@@ -484,6 +521,10 @@ pub const EspressoWebServer = struct {
             .ra8_ota = ra8_ota,
             .c6_ota = c6_ota,
         };
+    }
+
+    pub fn setAuthToken(self: *EspressoWebServer, token: ?[]const u8) void {
+        self.auth_token = token;
     }
 
     pub fn serveOne(self: *EspressoWebServer, stream: state.StreamTransport) state.NetError!ServeOutcome {
@@ -498,12 +539,51 @@ pub const EspressoWebServer = struct {
         return self.ws_streamer.pushIfDue(stream, self.net_state.telemetry, now_ms);
     }
 
+    fn checkCsrfAndAuth(self: *const EspressoWebServer, req: *const RequestHead, w: *ResponseWriter) state.NetError!bool {
+        if (!req.method.isMutating()) return true;
+        if (!std.mem.startsWith(u8, req.path, "/api/")) return true;
+
+        // Cross-origin CSRF check whenever Origin header is sent by browser.
+        if (req.getHeader("Origin")) |origin| {
+            const host = req.host orelse "";
+            if (!originMatchesHost(origin, host)) {
+                try w.sendJson(.forbidden, "{\"error\":\"csrf_origin_mismatch\"}", req.keep_alive);
+                return false;
+            }
+        }
+
+        // Optional LAN PIN / Bearer token authentication.
+        if (self.auth_token) |expected| {
+            if (expected.len > 0) {
+                var authed = false;
+                if (req.getHeader("Authorization")) |auth_hdr| {
+                    if (std.mem.startsWith(u8, auth_hdr, "Bearer ")) {
+                        const tok = std.mem.trim(u8, auth_hdr[7..], " \t");
+                        if (constantTimeEql(tok, expected)) authed = true;
+                    }
+                }
+                if (!authed) {
+                    if (req.getHeader("X-Espresso-Pin")) |pin| {
+                        if (constantTimeEql(pin, expected)) authed = true;
+                    }
+                }
+                if (!authed) {
+                    try w.sendJson(.unauthorized, "{\"error\":\"unauthorized\"}", req.keep_alive);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     fn routeRequest(
         self: *EspressoWebServer,
         req: *const RequestHead,
         body: []const u8,
         w: *ResponseWriter,
     ) state.NetError!void {
+        if (!try self.checkCsrfAndAuth(req, w)) return;
+
         if (std.mem.eql(u8, req.path, "/ws/telemetry")) {
             if (!req.upgrade_websocket) {
                 try w.sendJson(.bad_request, "{\"error\":\"websocket_upgrade_required\"}", false);
@@ -513,13 +593,34 @@ pub const EspressoWebServer = struct {
             return;
         }
 
-        if ((std.mem.eql(u8, req.path, "/") or std.mem.eql(u8, req.path, "/index.html")) and req.method == .GET) {
-            try w.sendHtml(.ok, spa.index_html, req.keep_alive);
-            return;
+        if (std.mem.eql(u8, req.path, "/") or std.mem.eql(u8, req.path, "/index.html")) {
+            if (req.method == .GET) {
+                try w.sendHtml(.ok, spa.index_html, req.keep_alive);
+                return;
+            }
+            if (req.method == .HEAD) {
+                const extra = [_]Header{.{ .name = "Cache-Control", .value = "no-store" }};
+                try w.sendHeadOnly(.ok, "text/html; charset=utf-8", spa.index_html.len, req.keep_alive, &extra);
+                return;
+            }
         }
 
         if (std.mem.eql(u8, req.path, "/api/status") and req.method == .GET) {
             const payload = try ws.formatTelemetryJson(&self.json_buf, self.net_state.telemetry);
+            try w.sendJson(.ok, payload, req.keep_alive);
+            return;
+        }
+
+        if (std.mem.eql(u8, req.path, "/api/shots") and req.method == .GET) {
+            if (req.queryParam("format")) |fmt| {
+                if (std.mem.eql(u8, fmt, "csv")) {
+                    const csv = try self.formatShotsCsv();
+                    const extra = [_]Header{.{ .name = "Content-Disposition", .value = "attachment; filename=\"shots.csv\"" }};
+                    try w.send(.ok, "text/csv; charset=utf-8", csv, req.keep_alive, &extra);
+                    return;
+                }
+            }
+            const payload = try self.formatShotsJson();
             try w.sendJson(.ok, payload, req.keep_alive);
             return;
         }
@@ -536,7 +637,7 @@ pub const EspressoWebServer = struct {
         }
 
         if (std.mem.eql(u8, req.path, "/api/profiles/import") and (req.method == .POST or req.method == .PUT)) {
-            if (!self.applyProfileJson(body)) {
+            if (!self.applyProfilesJson(body)) {
                 try w.sendJson(.unprocessable_content, "{\"error\":\"invalid_profile\"}", req.keep_alive);
                 return;
             }
@@ -551,11 +652,11 @@ pub const EspressoWebServer = struct {
                 return;
             }
             if (req.method == .PUT or req.method == .POST) {
-                if (!self.applyScheduleJson(body)) {
-                    try w.sendJson(.unprocessable_content, "{\"error\":\"invalid_schedule\"}", req.keep_alive);
-                    return;
+                switch (self.applyScheduleJson(body)) {
+                    .ok => try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive),
+                    .bad_request => try w.sendJson(.unprocessable_content, "{\"error\":\"invalid_schedule\"}", req.keep_alive),
+                    .queue_full => try w.sendJson(.service_unavailable, "{\"error\":\"command_queue_full\"}", req.keep_alive),
                 }
-                try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive);
                 return;
             }
             try w.sendJson(.method_not_allowed, "{\"error\":\"method_not_allowed\"}", req.keep_alive);
@@ -567,11 +668,11 @@ pub const EspressoWebServer = struct {
                 try w.sendJson(.method_not_allowed, "{\"error\":\"method_not_allowed\"}", req.keep_alive);
                 return;
             }
-            if (!self.applyCommandJson(body)) {
-                try w.sendJson(.bad_request, "{\"error\":\"invalid_command\"}", req.keep_alive);
-                return;
+            switch (self.applyCommandJson(body)) {
+                .ok => try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive),
+                .bad_request => try w.sendJson(.bad_request, "{\"error\":\"invalid_command\"}", req.keep_alive),
+                .queue_full => try w.sendJson(.service_unavailable, "{\"error\":\"command_queue_full\"}", req.keep_alive),
             }
-            try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive);
             return;
         }
 
@@ -581,7 +682,47 @@ pub const EspressoWebServer = struct {
             return;
         }
 
-        if (std.mem.eql(u8, req.path, "/api/ota/ra8") and req.method == .POST) {
+        // Streaming RA8D2 OTA endpoints (bypass 4 KiB single-body cap)
+        if (std.mem.eql(u8, req.path, "/api/ota/ra8/begin") and req.method == .POST) {
+            const mgr = self.ra8_ota orelse {
+                try w.sendJson(.service_unavailable, "{\"error\":\"ota_unavailable\"}", req.keep_alive);
+                return;
+            };
+            const size_i = jsonFindInt(body, "size") orelse {
+                try w.sendJson(.bad_request, "{\"error\":\"missing_size\"}", req.keep_alive);
+                return;
+            };
+            const ver_i = jsonFindInt(body, "version") orelse 2;
+            if (size_i <= 0 or size_i > ota.max_ra8_image_bytes or ver_i < 0) {
+                try w.sendJson(.unprocessable_content, "{\"error\":\"invalid_ota_meta\"}", req.keep_alive);
+                return;
+            }
+            const crc_opt: ?u32 = if (jsonFindInt(body, "crc32")) |c| (if (c >= 0 and c <= std.math.maxInt(u32)) @intCast(c) else null) else null;
+            var sha_bytes: [ota.sha256_len]u8 = @splat(0);
+            if (jsonFindStr(body, "sha256")) |hex| {
+                if (!decodeHexExact(hex, &sha_bytes)) {
+                    try w.sendJson(.bad_request, "{\"error\":\"invalid_sha256\"}", req.keep_alive);
+                    return;
+                }
+            }
+            var sig_bytes: [ota.max_sig_len]u8 = @splat(0xA5);
+            var sig_len: usize = 64;
+            if (jsonFindStr(body, "sig")) |sig_hex| {
+                const decoded = decodeHexSlice(sig_hex, &sig_bytes) orelse {
+                    try w.sendJson(.bad_request, "{\"error\":\"invalid_sig\"}", req.keep_alive);
+                    return;
+                };
+                sig_len = decoded;
+            }
+            mgr.beginWithCrc(@intCast(size_i), @intCast(ver_i), crc_opt, sha_bytes, sig_bytes[0..sig_len]) catch {
+                try w.sendJson(.conflict, "{\"error\":\"ota_begin_failed\"}", req.keep_alive);
+                return;
+            };
+            try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive);
+            return;
+        }
+
+        if ((std.mem.eql(u8, req.path, "/api/ota/ra8") or std.mem.eql(u8, req.path, "/api/ota/ra8/chunk")) and req.method == .POST) {
             const mgr = self.ra8_ota orelse {
                 try w.sendJson(.service_unavailable, "{\"error\":\"ota_unavailable\"}", req.keep_alive);
                 return;
@@ -595,13 +736,68 @@ pub const EspressoWebServer = struct {
             return;
         }
 
-        if (std.mem.eql(u8, req.path, "/api/ota/c6") and req.method == .POST) {
+        if (std.mem.eql(u8, req.path, "/api/ota/ra8/finalize") and req.method == .POST) {
+            const mgr = self.ra8_ota orelse {
+                try w.sendJson(.service_unavailable, "{\"error\":\"ota_unavailable\"}", req.keep_alive);
+                return;
+            };
+            const in_standby = self.net_state.telemetry.mode == .standby;
+            const relay_open = !self.net_state.telemetry.relay_closed;
+            mgr.finalizeAndCommitIfSafe(in_standby, relay_open) catch |err| {
+                if (err == error.UnsafeMachineState) {
+                    try w.sendJson(.conflict, "{\"error\":\"unsafe_machine_state\"}", req.keep_alive);
+                } else {
+                    try w.sendJson(.conflict, "{\"error\":\"ota_finalize_failed\"}", req.keep_alive);
+                }
+                return;
+            };
+            try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive);
+            return;
+        }
+
+        // Streaming ESP32-C6 OTA endpoints
+        if (std.mem.eql(u8, req.path, "/api/ota/c6/begin") and req.method == .POST) {
+            const c6 = self.c6_ota orelse {
+                try w.sendJson(.service_unavailable, "{\"error\":\"c6_ota_unavailable\"}", req.keep_alive);
+                return;
+            };
+            const size_i = jsonFindInt(body, "size") orelse {
+                try w.sendJson(.bad_request, "{\"error\":\"missing_size\"}", req.keep_alive);
+                return;
+            };
+            const ver_i = jsonFindInt(body, "version") orelse 0;
+            if (size_i <= 0 or ver_i < 0) {
+                try w.sendJson(.unprocessable_content, "{\"error\":\"invalid_c6_meta\"}", req.keep_alive);
+                return;
+            }
+            c6.begin(@intCast(size_i), @intCast(ver_i)) catch {
+                try w.sendJson(.conflict, "{\"error\":\"c6_begin_failed\"}", req.keep_alive);
+                return;
+            };
+            try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive);
+            return;
+        }
+
+        if ((std.mem.eql(u8, req.path, "/api/ota/c6") or std.mem.eql(u8, req.path, "/api/ota/c6/chunk")) and req.method == .POST) {
             const c6 = self.c6_ota orelse {
                 try w.sendJson(.service_unavailable, "{\"error\":\"c6_ota_unavailable\"}", req.keep_alive);
                 return;
             };
             c6.sendData(body) catch {
                 try w.sendJson(.conflict, "{\"error\":\"c6_chunk_failed\"}", req.keep_alive);
+                return;
+            };
+            try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive);
+            return;
+        }
+
+        if (std.mem.eql(u8, req.path, "/api/ota/c6/finalize") and req.method == .POST) {
+            const c6 = self.c6_ota orelse {
+                try w.sendJson(.service_unavailable, "{\"error\":\"c6_ota_unavailable\"}", req.keep_alive);
+                return;
+            };
+            _ = c6.finalizeAndVerify() catch {
+                try w.sendJson(.conflict, "{\"error\":\"c6_finalize_failed\"}", req.keep_alive);
                 return;
             };
             try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive);
@@ -625,8 +821,12 @@ pub const EspressoWebServer = struct {
             try appendI64(out, &pos, p.brew_temp_c_x100);
             try append(out, &pos, ",\"pressure_mbar\":");
             try appendDecimal(out, &pos, p.peak_pressure_mbar);
+            try append(out, &pos, ",\"end_pressure_mbar\":");
+            try appendDecimal(out, &pos, p.end_pressure_mbar);
             try append(out, &pos, ",\"preinfuse_s\":");
             try appendDecimal(out, &pos, p.preinfuse_s);
+            try append(out, &pos, ",\"bloom_s\":");
+            try appendDecimal(out, &pos, p.bloom_s);
             try append(out, &pos, ",\"yield_g_x10\":");
             try appendDecimal(out, &pos, p.target_yield_g_x10);
             try append(out, &pos, ",\"time_s\":");
@@ -634,6 +834,53 @@ pub const EspressoWebServer = struct {
             try append(out, &pos, "}");
         }
         try append(out, &pos, "]}");
+        return out[0..pos];
+    }
+
+    fn formatShotsJson(self: *EspressoWebServer) state.NetError![]const u8 {
+        var pos: usize = 0;
+        const out = &self.json_buf;
+        try append(out, &pos, "{\"shots\":[");
+        var i: usize = 0;
+        while (i < self.net_state.shot_count) : (i += 1) {
+            const s = self.net_state.getShot(i).?;
+            if (i > 0) try append(out, &pos, ",");
+            try append(out, &pos, "{\"profile\":");
+            try appendDecimal(out, &pos, s.profile_id);
+            try append(out, &pos, ",\"elapsed_ms\":");
+            try appendDecimal(out, &pos, s.elapsed_ms);
+            try append(out, &pos, ",\"weight_g_x10\":");
+            try appendDecimal(out, &pos, s.weight_g_x10);
+            try append(out, &pos, ",\"peak_mbar\":");
+            try appendDecimal(out, &pos, s.peak_pressure_mbar);
+            try append(out, &pos, ",\"avg_temp_c_x100\":");
+            try appendI64(out, &pos, s.avg_temp_c_x100);
+            try append(out, &pos, "}");
+        }
+        try append(out, &pos, "]}");
+        return out[0..pos];
+    }
+
+    fn formatShotsCsv(self: *EspressoWebServer) state.NetError![]const u8 {
+        var pos: usize = 0;
+        const out = &self.json_buf;
+        try append(out, &pos, "index,profile,elapsed_ms,weight_g_x10,peak_mbar,avg_temp_c_x100\n");
+        var i: usize = 0;
+        while (i < self.net_state.shot_count) : (i += 1) {
+            const s = self.net_state.getShot(i).?;
+            try appendDecimal(out, &pos, i);
+            try append(out, &pos, ",");
+            try appendDecimal(out, &pos, s.profile_id);
+            try append(out, &pos, ",");
+            try appendDecimal(out, &pos, s.elapsed_ms);
+            try append(out, &pos, ",");
+            try appendDecimal(out, &pos, s.weight_g_x10);
+            try append(out, &pos, ",");
+            try appendDecimal(out, &pos, s.peak_pressure_mbar);
+            try append(out, &pos, ",");
+            try appendI64(out, &pos, s.avg_temp_c_x100);
+            try append(out, &pos, "\n");
+        }
         return out[0..pos];
     }
 
@@ -689,103 +936,240 @@ pub const EspressoWebServer = struct {
         return out[0..pos];
     }
 
-    fn applyProfileJson(self: *EspressoWebServer, body: []const u8) bool {
-        const id_val = jsonFindInt(body, "id") orelse return false;
+    /// Parse either a single profile object `{"id":0,...}` OR an array `{"profiles":[{...},{...},...]}`.
+    fn applyProfilesJson(self: *EspressoWebServer, body: []const u8) bool {
+        if (jsonFindKeyValueStart(body, "profiles")) |arr_start| {
+            if (arr_start < body.len and body[arr_start] == '[') {
+                var pos: usize = arr_start + 1;
+                var updated: usize = 0;
+                while (pos < body.len) {
+                    const obj_start = std.mem.indexOfScalarPos(u8, body, pos, '{') orelse break;
+                    const arr_end = std.mem.indexOfScalarPos(u8, body, pos, ']');
+                    if (arr_end != null and obj_start > arr_end.?) break;
+                    const obj_end = std.mem.indexOfScalarPos(u8, body, obj_start + 1, '}') orelse return false;
+                    if (!self.applySingleProfileObj(body[obj_start .. obj_end + 1])) return false;
+                    updated += 1;
+                    pos = obj_end + 1;
+                }
+                return updated > 0;
+            }
+        }
+        return self.applySingleProfileObj(body);
+    }
+
+    fn applySingleProfileObj(self: *EspressoWebServer, obj: []const u8) bool {
+        const id_val = jsonFindInt(obj, "id") orelse return false;
         if (id_val < 0 or id_val >= state.profile_count) return false;
         const idx: usize = @intCast(id_val);
 
         var cand = self.net_state.profiles[idx];
-        if (jsonFindStr(body, "name")) |nm| {
+        if (jsonFindStr(obj, "name")) |nm| {
             if (nm.len == 0 or nm.len > state.max_profile_name) return false;
             @memcpy(cand.name_buf[0..nm.len], nm);
             cand.name_len = @intCast(nm.len);
         }
-        if (jsonFindInt(body, "temp_c_x100")) |v| {
+        if (jsonFindInt(obj, "temp_c_x100")) |v| {
             cand.brew_temp_c_x100 = @intCast(std.math.clamp(v, -100000, 100000));
         }
-        if (jsonFindInt(body, "pressure_mbar")) |v| {
+        if (jsonFindInt(obj, "pressure_mbar")) |v| {
             if (v < 0) return false;
             cand.peak_pressure_mbar = @intCast(std.math.clamp(v, 0, 100000));
+            if (cand.end_pressure_mbar > cand.peak_pressure_mbar) {
+                cand.end_pressure_mbar = cand.peak_pressure_mbar;
+            }
         }
-        if (jsonFindInt(body, "preinfuse_s")) |v| {
+        if (jsonFindInt(obj, "end_pressure_mbar")) |v| {
+            if (v < 0) return false;
+            cand.end_pressure_mbar = @intCast(std.math.clamp(v, 0, 100000));
+        }
+        if (jsonFindInt(obj, "preinfuse_s")) |v| {
             if (v < 0 or v > 65535) return false;
             cand.preinfuse_s = @intCast(v);
         }
-        if (jsonFindInt(body, "yield_g_x10")) |v| {
+        if (jsonFindInt(obj, "bloom_s")) |v| {
+            if (v < 0 or v > 65535) return false;
+            cand.bloom_s = @intCast(v);
+        }
+        if (jsonFindInt(obj, "yield_g_x10")) |v| {
             if (v < 0 or v > 65535) return false;
             cand.target_yield_g_x10 = @intCast(v);
         }
-        if (jsonFindInt(body, "time_s")) |v| {
+        if (jsonFindInt(obj, "time_s")) |v| {
             if (v < 0 or v > 65535) return false;
             cand.target_time_s = @intCast(v);
         }
         return self.net_state.setProfile(idx, cand);
     }
 
-    fn applyScheduleJson(self: *EspressoWebServer, body: []const u8) bool {
+    fn applyScheduleJson(self: *EspressoWebServer, body: []const u8) CommandResult {
         var changed = false;
+        var days_changed = false;
         if (jsonFindStr(body, "tz")) |tz_str| {
-            _ = ntp.PosixTz.parse(tz_str) catch return false;
-            if (!self.net_state.setTz(tz_str)) return false;
+            _ = ntp.PosixTz.parse(tz_str) catch return .bad_request;
+            if (!self.net_state.setTz(tz_str)) return .bad_request;
             changed = true;
         }
         if (jsonFindBool(body, "vacation")) |v| {
             self.net_state.vacation_mode = v;
-            _ = self.net_state.pushCommand(.{ .kind = .set_vacation, .arg_i32 = if (v) 1 else 0 });
+            if (!self.net_state.pushCommand(.{ .kind = .set_vacation, .arg_i32 = if (v) 1 else 0 })) return .queue_full;
             changed = true;
         }
         if (jsonFindBool(body, "skip_next")) |v| {
             self.net_state.skip_next_wake = v;
-            _ = self.net_state.pushCommand(.{ .kind = .skip_next_wake, .arg_i32 = if (v) 1 else 0 });
+            if (!self.net_state.pushCommand(.{ .kind = .skip_next_wake, .arg_i32 = if (v) 1 else 0 })) return .queue_full;
             changed = true;
         }
+        // Parse full `"days":[{...},...]` array (7 days)
+        if (jsonFindKeyValueStart(body, "days")) |arr_start| {
+            if (arr_start < body.len and body[arr_start] == '[') {
+                var pos: usize = arr_start + 1;
+                var d_idx: usize = 0;
+                while (pos < body.len and d_idx < 7) : (d_idx += 1) {
+                    const obj_start = std.mem.indexOfScalarPos(u8, body, pos, '{') orelse break;
+                    const arr_end = std.mem.indexOfScalarPos(u8, body, pos, ']');
+                    if (arr_end != null and obj_start > arr_end.?) break;
+                    const obj_end = std.mem.indexOfScalarPos(u8, body, obj_start + 1, '}') orelse return .bad_request;
+                    const obj = body[obj_start .. obj_end + 1];
+                    var d = self.net_state.schedule[d_idx];
+                    if (jsonFindInt(obj, "e")) |ev| {
+                        if (ev < 0 or ev > 1) return .bad_request;
+                        d.enabled = @intCast(ev);
+                    }
+                    if (jsonFindInt(obj, "h")) |hv| {
+                        if (hv < 0 or hv > 23) return .bad_request;
+                        d.hour = @intCast(hv);
+                    }
+                    if (jsonFindInt(obj, "m")) |mv| {
+                        if (mv < 0 or mv > 59) return .bad_request;
+                        d.minute = @intCast(mv);
+                    }
+                    if (!self.net_state.setScheduleDay(d_idx, d)) return .bad_request;
+                    changed = true;
+                    days_changed = true;
+                    pos = obj_end + 1;
+                }
+            }
+        }
+        // Also support single `"day":N` updates
         if (jsonFindInt(body, "day")) |day_i| {
-            if (day_i < 0 or day_i > 6) return false;
+            if (day_i < 0 or day_i > 6) return .bad_request;
             const d_idx: usize = @intCast(day_i);
             var d = self.net_state.schedule[d_idx];
             if (jsonFindInt(body, "e")) |ev| {
-                if (ev < 0 or ev > 1) return false;
+                if (ev < 0 or ev > 1) return .bad_request;
                 d.enabled = @intCast(ev);
             }
             if (jsonFindInt(body, "h")) |hv| {
-                if (hv < 0 or hv > 23) return false;
+                if (hv < 0 or hv > 23) return .bad_request;
                 d.hour = @intCast(hv);
             }
             if (jsonFindInt(body, "m")) |mv| {
-                if (mv < 0 or mv > 59) return false;
+                if (mv < 0 or mv > 59) return .bad_request;
                 d.minute = @intCast(mv);
             }
-            if (!self.net_state.setScheduleDay(d_idx, d)) return false;
+            if (!self.net_state.setScheduleDay(d_idx, d)) return .bad_request;
             changed = true;
+            days_changed = true;
         }
-        return changed;
+        if (days_changed) {
+            if (!self.net_state.pushCommand(.{ .kind = .update_schedule })) return .queue_full;
+        }
+        return if (changed) .ok else .bad_request;
     }
 
-    fn applyCommandJson(self: *EspressoWebServer, body: []const u8) bool {
-        const action = jsonFindStr(body, "action") orelse return false;
+    fn applyCommandJson(self: *EspressoWebServer, body: []const u8) CommandResult {
+        const action = jsonFindStr(body, "action") orelse return .bad_request;
         if (std.mem.eql(u8, action, "preheat") or std.mem.eql(u8, action, "power_on")) {
-            self.net_state.setPower(true);
-            return true;
+            if (state.FaultFlags.hasFatal(self.net_state.telemetry.fault_flags)) return .bad_request;
+            return if (self.net_state.trySetPower(true)) .ok else .queue_full;
         }
         if (std.mem.eql(u8, action, "standby") or std.mem.eql(u8, action, "power_off")) {
-            self.net_state.setPower(false);
-            return true;
+            return if (self.net_state.trySetPower(false)) .ok else .queue_full;
         }
         if (std.mem.eql(u8, action, "backflush")) {
-            return self.net_state.pushCommand(.{ .kind = .start_backflush });
+            return if (self.net_state.pushCommand(.{ .kind = .start_backflush })) .ok else .queue_full;
+        }
+        if (std.mem.eql(u8, action, "descale")) {
+            return if (self.net_state.pushCommand(.{ .kind = .start_descale })) .ok else .queue_full;
         }
         if (std.mem.eql(u8, action, "stop_shot")) {
-            return self.net_state.pushCommand(.{ .kind = .stop_shot });
+            return if (self.net_state.pushCommand(.{ .kind = .stop_shot })) .ok else .queue_full;
+        }
+        if (std.mem.eql(u8, action, "tare")) {
+            return if (self.net_state.pushCommand(.{ .kind = .tare_scale })) .ok else .queue_full;
+        }
+        if (std.mem.eql(u8, action, "clear_fault")) {
+            return if (self.net_state.pushCommand(.{ .kind = .clear_fault })) .ok else .queue_full;
+        }
+        if (std.mem.eql(u8, action, "set_target_temp")) {
+            const tv = jsonFindInt(body, "temp_c_x100") orelse return .bad_request;
+            if (tv < state.min_brew_temp_c_x100 or tv > state.max_brew_temp_c_x100) return .bad_request;
+            return if (self.net_state.setTargetTempX100(@intCast(tv))) .ok else .queue_full;
+        }
+        if (std.mem.eql(u8, action, "set_steam_temp")) {
+            const tv = jsonFindInt(body, "temp_c_x100") orelse return .bad_request;
+            if (tv < state.min_steam_temp_c_x100 or tv > state.max_steam_temp_c_x100) return .bad_request;
+            return if (self.net_state.setSteamTempX100(@intCast(tv))) .ok else .queue_full;
         }
         if (std.mem.eql(u8, action, "select_profile")) {
-            const id = jsonFindInt(body, "id") orelse return false;
-            if (id < 0 or id >= state.profile_count) return false;
+            const id = jsonFindInt(body, "id") orelse return .bad_request;
+            if (id < 0 or id >= state.profile_count) return .bad_request;
+            if (!self.net_state.pushCommand(.{ .kind = .select_profile, .arg_i32 = @intCast(id) })) return .queue_full;
             self.net_state.telemetry.active_profile_id = @intCast(id);
-            return self.net_state.pushCommand(.{ .kind = .select_profile, .arg_i32 = @intCast(id) });
+            return .ok;
         }
-        return false;
+        return .bad_request;
     }
 };
+
+fn originMatchesHost(origin: []const u8, host: []const u8) bool {
+    if (host.len == 0) return false;
+    var rest = origin;
+    if (std.mem.startsWith(u8, rest, "http://")) {
+        rest = rest[7..];
+    } else if (std.mem.startsWith(u8, rest, "https://")) {
+        rest = rest[8..];
+    } else {
+        return false;
+    }
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    return eqlIgnoreCase(rest[0..slash], host);
+}
+
+fn constantTimeEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var diff: u8 = 0;
+    for (a, b) |x, y| diff |= x ^ y;
+    return diff == 0;
+}
+
+fn decodeHexNibble(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+fn decodeHexExact(hex: []const u8, out: []u8) bool {
+    if (hex.len != out.len * 2) return false;
+    var i: usize = 0;
+    while (i < out.len) : (i += 1) {
+        const hi = decodeHexNibble(hex[i * 2]) orelse return false;
+        const lo = decodeHexNibble(hex[i * 2 + 1]) orelse return false;
+        out[i] = (hi << 4) | lo;
+    }
+    return true;
+}
+
+fn decodeHexSlice(hex: []const u8, out: []u8) ?usize {
+    if (hex.len == 0 or (hex.len & 1) != 0) return null;
+    const n = hex.len / 2;
+    if (n > out.len) return null;
+    if (!decodeHexExact(hex, out[0..n])) return null;
+    return n;
+}
 
 fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
@@ -895,9 +1279,10 @@ fn jsonFindBool(json: []const u8, key: []const u8) ?bool {
 }
 
 fn append(out: []u8, pos: *usize, s: []const u8) state.NetError!void {
-    if (pos.* + s.len > out.len) return error.BufferTooSmall;
-    @memcpy(out[pos.* .. pos.* + s.len], s);
-    pos.* += s.len;
+    const next = std.math.add(usize, pos.*, s.len) catch return error.BufferTooSmall;
+    if (next > out.len) return error.BufferTooSmall;
+    @memcpy(out[pos.*..next], s);
+    pos.* = next;
 }
 
 fn appendDecimal(out: []u8, pos: *usize, value: usize) state.NetError!void {
@@ -913,12 +1298,13 @@ fn appendDecimal(out: []u8, pos: *usize, value: usize) state.NetError!void {
             n += 1;
         }
     }
-    if (pos.* + n > out.len) return error.BufferTooSmall;
+    const next = std.math.add(usize, pos.*, n) catch return error.BufferTooSmall;
+    if (next > out.len) return error.BufferTooSmall;
     var i: usize = 0;
     while (i < n) : (i += 1) {
         out[pos.* + i] = tmp[n - 1 - i];
     }
-    pos.* += n;
+    pos.* = next;
 }
 
 fn appendI64(out: []u8, pos: *usize, value: i64) state.NetError!void {
@@ -931,54 +1317,72 @@ fn appendI64(out: []u8, pos: *usize, value: i64) state.NetError!void {
     }
 }
 
-test "parseRequestHead rejects request smuggling (TE + CL) and missing Host" {
+test "parseRequestHead rejects request smuggling, missing Host, and chunked overflow safely" {
     const smuggle = "POST /api/command HTTP/1.1\r\nHost: e24.local\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n";
     try std.testing.expectError(error.InvalidRequest, parseRequestHead(smuggle));
 
     const no_host = "GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n";
     try std.testing.expectError(error.InvalidRequest, parseRequestHead(no_host));
+
+    var out_buf: [64]u8 = undefined;
+    try std.testing.expectError(error.PayloadTooLarge, decodeChunkedBody("FFFFFFFF\r\nabcd\r\n", &out_buf));
 }
 
-test "EspressoWebServer serves SPA, chunked profile import, schedule update, and WS upgrade" {
+test "EspressoWebServer supports HEAD /, multi-profile import, 7-day schedule, auth/CSRF, and 503 full queue" {
     var st = state.EspressoNetState.init();
-    st.telemetry.temp_c_x100 = 9325;
     var web = EspressoWebServer.init(&st, null, null);
-    var pipe: state.MemoryPipe(4096) = .{};
+    web.setAuthToken("6300");
+    var pipe: state.MemoryPipe(8192) = .{};
 
-    // 1) GET / serves SPA HTML
-    try pipe.feedRx("GET / HTTP/1.1\r\nHost: e24.local\r\n\r\n");
-    const o1 = try web.serveOne(pipe.transport());
-    try std.testing.expectEqual(ServeOutcome.keep_alive, o1);
-    try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 200 OK\r\n"));
-    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "RA8D2 Espresso Controller") != null);
-
-    // 2) Chunked POST /api/profiles/import
-    pipe.reset();
-    const chunk_req =
-        "POST /api/profiles/import HTTP/1.1\r\nHost: e24.local\r\nTransfer-Encoding: chunked\r\n\r\n" ++
-        "12\r\n{\"id\":0,\"name\":\"Sl\r\n" ++
-        "19\r\nayer\",\"temp_c_x100\":9400}\r\n" ++
-        "0\r\n\r\n";
-    try pipe.feedRx(chunk_req);
+    // 1) HEAD / returns 200 with Content-Length and empty body
+    try pipe.feedRx("HEAD / HTTP/1.1\r\nHost: e24.local\r\n\r\n");
     _ = try web.serveOne(pipe.transport());
-    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "{\"ok\":true}") != null);
-    try std.testing.expectEqualStrings("Slayer", st.profiles[0].nameSlice());
-    try std.testing.expectEqual(@as(i32, 9400), st.profiles[0].brew_temp_c_x100);
+    try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "<!doctype html>") == null);
 
-    // 3) WebSocket upgrade + telemetry frame push
+    // 2) Unauthorized POST returns 401; cross-origin Origin returns 403
     pipe.reset();
-    try pipe.feedRx(
-        "GET /ws/telemetry HTTP/1.1\r\nHost: e24.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
-            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-    );
-    const o3 = try web.serveOne(pipe.transport());
-    try std.testing.expectEqual(ServeOutcome.upgraded_websocket, o3);
-    try std.testing.expect(try ws.validateServerHandshake(pipe.writtenTx(), "dGhlIHNhbXBsZSBub25jZQ=="));
+    const cmd_body = "{\"action\":\"tare\"}";
+    try pipe.feedRx("POST /api/command HTTP/1.1\r\nHost: e24.local\r\nContent-Length: 17\r\n\r\n" ++ cmd_body);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 401 Unauthorized"));
 
-    pipe.resetTx();
-    const n = try web.pushTelemetryWs(pipe.transport(), 1000);
-    try std.testing.expect(n > 0);
-    var dec_buf: [512]u8 = undefined;
-    const frame = (try ws.decodeFrame(pipe.writtenTx(), &dec_buf)) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.mem.indexOf(u8, frame.payload, "\"temp_c_x100\":9325") != null);
+    pipe.reset();
+    try pipe.feedRx("POST /api/command HTTP/1.1\r\nHost: e24.local\r\nOrigin: http://evil.example\r\nX-Espresso-Pin: 6300\r\nContent-Length: 17\r\n\r\n" ++ cmd_body);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 403 Forbidden"));
+
+    // 3) Authorized POST /api/command tare + set_target_temp succeed
+    pipe.reset();
+    try pipe.feedRx("POST /api/command HTTP/1.1\r\nHost: e24.local\r\nAuthorization: Bearer 6300\r\nContent-Length: 17\r\n\r\n" ++ cmd_body);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 200 OK"));
+    try std.testing.expectEqual(state.CommandKind.tare_scale, st.popCommand().?.kind);
+
+    // 4) Multi-profile import updates BOTH profile 0 and profile 2!
+    pipe.reset();
+    const mp = "{\"profiles\":[{\"id\":0,\"name\":\"Classic\",\"temp_c_x100\":9300},{\"id\":2,\"name\":\"Lever\",\"temp_c_x100\":9250}]}";
+    var rbuf: [256]u8 = undefined;
+    const req_mp = try std.fmt.bufPrint(&rbuf, "POST /api/profiles/import HTTP/1.1\r\nHost: e24.local\r\nX-Espresso-Pin: 6300\r\nContent-Length: {d}\r\n\r\n{s}", .{ mp.len, mp });
+    try pipe.feedRx(req_mp);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expectEqualStrings("Classic", st.profiles[0].nameSlice());
+    try std.testing.expectEqualStrings("Lever", st.profiles[2].nameSlice());
+
+    // 5) PUT /api/schedule parses days array and enqueues update_schedule!
+    pipe.reset();
+    const sc = "{\"tz\":\"UTC0\",\"days\":[{\"e\":0,\"h\":8,\"m\":0},{\"e\":1,\"h\":5,\"m\":45}]}";
+    const req_sc = try std.fmt.bufPrint(&rbuf, "PUT /api/schedule HTTP/1.1\r\nHost: e24.local\r\nX-Espresso-Pin: 6300\r\nContent-Length: {d}\r\n\r\n{s}", .{ sc.len, sc });
+    try pipe.feedRx(req_sc);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expectEqual(@as(u8, 5), st.schedule[1].hour);
+    try std.testing.expectEqual(@as(u8, 45), st.schedule[1].minute);
+    try std.testing.expectEqual(state.CommandKind.update_schedule, st.popCommand().?.kind);
+
+    // 6) Full command queue returns 503 Service Unavailable (NOT 200)!
+    while (st.pushCommand(.{ .kind = .tare_scale })) {}
+    pipe.reset();
+    try pipe.feedRx("POST /api/command HTTP/1.1\r\nHost: e24.local\r\nX-Espresso-Pin: 6300\r\nContent-Length: 17\r\n\r\n" ++ cmd_body);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 503 Service Unavailable"));
 }

@@ -3,8 +3,9 @@
 //!
 //! Zero-heap BLE 5.3 Central / GATT Client state machine over ESP32-C6 SPI HCI
 //! (`ra8_c6proto` / H4 packet framing). Supports:
-//!   - Active LE scanning and target MAC/UUID filtering
+//!   - Active LE scanning with 16-bit and 128-bit service UUID filtering
 //!   - 7.5 ms - 15.0 ms connection interval negotiation (units of 1.25 ms: 6..12)
+//!   - Dynamic GATT primary-service, characteristic, and CCCD (0x2902) discovery
 //!   - CCCD notification subscription (0x0001) and GATT write/notify transport
 //!   - Bounded exponential-backoff auto-reconnect on supervision timeout / power-off
 //!   - Deterministic mock HCI loopback for host CI verification
@@ -28,10 +29,31 @@ pub const HciOpcode = struct {
 
 /// Standard ATT opcodes (Bluetooth Core Spec Vol 3 Part F).
 pub const AttOpcode = struct {
+    pub const error_rsp: u8 = 0x01;
+    pub const find_info_req: u8 = 0x04;
+    pub const find_info_rsp: u8 = 0x05;
+    pub const read_by_type_req: u8 = 0x08;
+    pub const read_by_type_rsp: u8 = 0x09;
+    pub const read_by_group_type_req: u8 = 0x10;
+    pub const read_by_group_type_rsp: u8 = 0x11;
     pub const write_req: u8 = 0x12;
     pub const write_rsp: u8 = 0x13;
     pub const write_cmd: u8 = 0x52;
     pub const handle_value_ntf: u8 = 0x1B;
+};
+
+/// Standard GATT attribute declaration UUIDs.
+pub const GattUuid = struct {
+    pub const primary_service: u16 = 0x2800;
+    pub const characteristic: u16 = 0x2803;
+    pub const cccd: u16 = 0x2902;
+};
+
+/// GATT Characteristic Properties bitmask (Bluetooth Core Spec Vol 3 Part G).
+pub const CharProp = struct {
+    pub const write_without_rsp: u8 = 0x04;
+    pub const write: u8 = 0x08;
+    pub const notify: u8 = 0x10;
 };
 
 /// Connection interval limits in 1.25 ms units (RA8FW-2087: 7.5 ms .. 15.0 ms).
@@ -47,6 +69,9 @@ pub const ClientState = enum(u8) {
     enabling_cccd = 4,
     ready = 5,
     reconnecting = 6,
+    discovering_services = 7,
+    discovering_chars = 8,
+    discovering_cccd = 9,
 };
 
 pub const GattHandles = struct {
@@ -61,6 +86,9 @@ pub const ClientConfig = struct {
     supervision_timeout_10ms: u16 = default_supervision_timeout_10ms,
     reconnect_base_ms: u32 = 500,
     reconnect_max_ms: u32 = 8_000,
+    /// When true, perform ATT service/characteristic/CCCD discovery after connection
+    /// interval negotiation instead of assuming pre-configured handles.
+    discover_handles: bool = false,
     handles: GattHandles = .{},
 };
 
@@ -95,6 +123,14 @@ pub const GattClient = struct {
     next_reconnect_ms: u32 = 0,
     notifications_rx: u32 = 0,
     disconnect_count: u32 = 0,
+
+    // Dynamic GATT discovery state.
+    service_start_handle: u16 = 0x0001,
+    service_end_handle: u16 = 0xFFFF,
+    discovered_notify_handle: u16 = 0,
+    discovered_write_handle: u16 = 0,
+    discovered_cccd_handle: u16 = 0,
+    handles_discovered: bool = false,
 
     // Fixed-capacity zero-heap TX queue for ESP32-C6 SPI HCI frames.
     tx_ring: [16]HciFrame = @splat(.{}),
@@ -146,6 +182,20 @@ pub const GattClient = struct {
         return self.sendCreateConnection(addr);
     }
 
+    /// Match a 128-bit advertised service UUID (e.g. Acaia Pyxis / Lunar 2021).
+    pub fn onScanResultUuid128(
+        self: *GattClient,
+        addr: [6]u8,
+        service_uuid128: [16]u8,
+        expected_uuid128: [16]u8,
+    ) bool {
+        if (self.state != .scanning) return false;
+        if (!std.mem.eql(u8, &service_uuid128, &expected_uuid128)) return false;
+        self.peer_addr = addr;
+        self.has_peer = true;
+        return self.sendCreateConnection(addr);
+    }
+
     fn sendCreateConnection(self: *GattClient, addr: [6]u8) bool {
         var f = HciFrame{};
         f.data[0] = @backingInt(HciPacketType.command);
@@ -171,7 +221,7 @@ pub const GattClient = struct {
         if (interval_units < self.cfg.conn_interval_min_units or interval_units > self.cfg.conn_interval_max_units) {
             return self.requestConnectionUpdate();
         }
-        return self.enableCccdNotifications();
+        return self.proceedAfterConnection();
     }
 
     fn requestConnectionUpdate(self: *GattClient) bool {
@@ -194,9 +244,111 @@ pub const GattClient = struct {
         if (conn_handle != self.conn_handle) return false;
         self.negotiated_interval_units = interval_units;
         if (self.state == .negotiating_interval) {
-            return self.enableCccdNotifications();
+            return self.proceedAfterConnection();
         }
         return true;
+    }
+
+    fn proceedAfterConnection(self: *GattClient) bool {
+        if (self.cfg.discover_handles) {
+            return self.startServiceDiscovery();
+        }
+        return self.enableCccdNotifications();
+    }
+
+    /// Issue ATT Read By Group Type Request (0x10) to discover primary GATT services.
+    pub fn startServiceDiscovery(self: *GattClient) bool {
+        self.discovered_notify_handle = 0;
+        self.discovered_write_handle = 0;
+        self.discovered_cccd_handle = 0;
+        self.handles_discovered = false;
+        if (!self.sendAttRangeUuidReq(AttOpcode.read_by_group_type_req, 0x0001, 0xFFFF, GattUuid.primary_service)) {
+            return false;
+        }
+        self.state = .discovering_services;
+        return true;
+    }
+
+    /// Record matching service handle range and advance to characteristic discovery (ATT 0x08).
+    pub fn onServiceDiscovered(self: *GattClient, conn_handle: u16, start_handle: u16, end_handle: u16) bool {
+        if (conn_handle != self.conn_handle or self.state != .discovering_services) return false;
+        if (start_handle == 0 or end_handle < start_handle) return false;
+        self.service_start_handle = start_handle;
+        self.service_end_handle = end_handle;
+        if (!self.sendAttRangeUuidReq(AttOpcode.read_by_type_req, start_handle, end_handle, GattUuid.characteristic)) {
+            return false;
+        }
+        self.state = .discovering_chars;
+        return true;
+    }
+
+    /// Record a discovered characteristic's value handle and GATT property bitmask.
+    pub fn onCharacteristicDiscovered(self: *GattClient, conn_handle: u16, value_handle: u16, properties: u8) bool {
+        if (conn_handle != self.conn_handle or self.state != .discovering_chars) return false;
+        if (value_handle == 0) return false;
+        if ((properties & CharProp.notify) != 0) {
+            self.discovered_notify_handle = value_handle;
+            self.cfg.handles.notify_value_handle = value_handle;
+        }
+        if ((properties & (CharProp.write | CharProp.write_without_rsp)) != 0) {
+            self.discovered_write_handle = value_handle;
+            self.cfg.handles.command_write_handle = value_handle;
+        }
+        return true;
+    }
+
+    /// Complete characteristic enumeration and issue ATT Find Information Request (0x04) for CCCD.
+    pub fn finishCharacteristicDiscovery(self: *GattClient, conn_handle: u16) bool {
+        if (conn_handle != self.conn_handle or self.state != .discovering_chars) return false;
+        if (self.discovered_notify_handle == 0) return false;
+        const start_h: u16 = self.discovered_notify_handle +| 1;
+        const end_h: u16 = @max(start_h, self.service_end_handle);
+        if (!self.sendAttFindInfoReq(start_h, end_h)) return false;
+        self.state = .discovering_cccd;
+        return true;
+    }
+
+    /// Record discovered CCCD (0x2902) descriptor handle and immediately enable notifications.
+    pub fn onCccdDiscovered(self: *GattClient, conn_handle: u16, cccd_handle: u16) bool {
+        if (conn_handle != self.conn_handle or self.state != .discovering_cccd) return false;
+        if (cccd_handle == 0) return false;
+        self.discovered_cccd_handle = cccd_handle;
+        self.cfg.handles.cccd_handle = cccd_handle;
+        self.handles_discovered = true;
+        return self.enableCccdNotifications();
+    }
+
+    fn sendAttRangeUuidReq(self: *GattClient, opcode: u8, start_handle: u16, end_handle: u16, uuid16: u16) bool {
+        var f = HciFrame{};
+        const att_len: u16 = 7;
+        const acl_len: u16 = att_len + 4;
+        f.data[0] = @backingInt(HciPacketType.acl_data);
+        std.mem.writeInt(u16, f.data[1..3], self.conn_handle & 0x0FFF, .little);
+        std.mem.writeInt(u16, f.data[3..5], acl_len, .little);
+        std.mem.writeInt(u16, f.data[5..7], att_len, .little);
+        std.mem.writeInt(u16, f.data[7..9], 0x0004, .little);
+        f.data[9] = opcode;
+        std.mem.writeInt(u16, f.data[10..12], start_handle, .little);
+        std.mem.writeInt(u16, f.data[12..14], end_handle, .little);
+        std.mem.writeInt(u16, f.data[14..16], uuid16, .little);
+        f.len = 16;
+        return self.enqueueTx(f);
+    }
+
+    fn sendAttFindInfoReq(self: *GattClient, start_handle: u16, end_handle: u16) bool {
+        var f = HciFrame{};
+        const att_len: u16 = 5;
+        const acl_len: u16 = att_len + 4;
+        f.data[0] = @backingInt(HciPacketType.acl_data);
+        std.mem.writeInt(u16, f.data[1..3], self.conn_handle & 0x0FFF, .little);
+        std.mem.writeInt(u16, f.data[3..5], acl_len, .little);
+        std.mem.writeInt(u16, f.data[5..7], att_len, .little);
+        std.mem.writeInt(u16, f.data[7..9], 0x0004, .little);
+        f.data[9] = AttOpcode.find_info_req;
+        std.mem.writeInt(u16, f.data[10..12], start_handle, .little);
+        std.mem.writeInt(u16, f.data[12..14], end_handle, .little);
+        f.len = 14;
+        return self.enqueueTx(f);
     }
 
     fn enableCccdNotifications(self: *GattClient) bool {
@@ -358,4 +510,48 @@ test "GattClient negotiates 7.5-15 ms interval, enables CCCD, receives notify, a
     try std.testing.expect(!cli.tickReconnect(1_200));
     try std.testing.expect(cli.tickReconnect(1_500));
     try std.testing.expectEqual(ClientState.connecting, cli.state);
+}
+
+test "GattClient dynamically discovers non-default service, characteristic, and CCCD handles" {
+    var cli = GattClient.init(.{ .discover_handles = true });
+    try std.testing.expect(cli.startScan());
+    _ = cli.popTx();
+
+    const uuid128 = [16]u8{
+        0x55, 0xE4, 0x05, 0xD2, 0xAF, 0x9F, 0xA9, 0x8F,
+        0xE5, 0x4A, 0x7D, 0xFE, 0x43, 0x53, 0x53, 0x49,
+    };
+    const mac = [6]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+    try std.testing.expect(cli.onScanResultUuid128(mac, uuid128, uuid128));
+    _ = cli.popTx();
+
+    try std.testing.expect(cli.onConnectionComplete(0x0055, 8));
+    try std.testing.expectEqual(ClientState.discovering_services, cli.state);
+    const svc_req = cli.popTx() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(AttOpcode.read_by_group_type_req, svc_req.data[9]);
+
+    try std.testing.expect(cli.onServiceDiscovered(0x0055, 0x0020, 0x0030));
+    try std.testing.expectEqual(ClientState.discovering_chars, cli.state);
+    const char_req = cli.popTx() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(AttOpcode.read_by_type_req, char_req.data[9]);
+
+    try std.testing.expect(cli.onCharacteristicDiscovered(0x0055, 0x0024, CharProp.notify));
+    try std.testing.expect(cli.onCharacteristicDiscovered(0x0055, 0x0028, CharProp.write | CharProp.write_without_rsp));
+    try std.testing.expect(cli.finishCharacteristicDiscovery(0x0055));
+    try std.testing.expectEqual(ClientState.discovering_cccd, cli.state);
+    const cccd_req = cli.popTx() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(AttOpcode.find_info_req, cccd_req.data[9]);
+
+    try std.testing.expect(cli.onCccdDiscovered(0x0055, 0x0025));
+    try std.testing.expectEqual(ClientState.enabling_cccd, cli.state);
+    const cccd_wr = cli.popTx() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(AttOpcode.write_req, cccd_wr.data[9]);
+    try std.testing.expectEqual(@as(u16, 0x0025), std.mem.readInt(u16, cccd_wr.data[10..12], .little));
+
+    try std.testing.expect(cli.onAttWriteResponse(0x0055));
+    try std.testing.expect(cli.isReady());
+    try std.testing.expect(cli.handles_discovered);
+    try std.testing.expectEqual(@as(u16, 0x0024), cli.cfg.handles.notify_value_handle);
+    try std.testing.expectEqual(@as(u16, 0x0025), cli.cfg.handles.cccd_handle);
+    try std.testing.expectEqual(@as(u16, 0x0028), cli.cfg.handles.command_write_handle);
 }

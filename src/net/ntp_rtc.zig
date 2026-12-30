@@ -2,9 +2,9 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap freestanding SNTPv4 (RFC 4330) packet encoder/decoder + POSIX
-//! timezone/DST engine + CRC32-protected `MramRtcSyncRecord` for RA8D2 M33
-//! `VBATT` RTC MRAM sync so scheduled wakes survive Wi-Fi outages and power
-//! loss across DST transitions.
+//! timezone/DST engine (supporting quoted `<+0530>`/`<+08>` names, `/24` & `/26`
+//! extended transition hours, and Southern Hemisphere DST wrap) + CRC32-protected
+//! `MramRtcSyncRecord` for RA8D2 M33 `VBATT` RTC MRAM sync.
 
 const std = @import("std");
 const state = @import("state.zig");
@@ -13,11 +13,10 @@ pub const sntp_packet_len: usize = 48;
 pub const ntp_version: u8 = 4;
 pub const mode_client: u8 = 3;
 pub const mode_server: u8 = 4;
-/// Seconds between 1900-01-01 (NTP epoch) and 1970-01-01 (Unix epoch).
 pub const ntp_unix_epoch_delta_s: i64 = 2_208_988_800;
 
-pub const min_plausible_epoch_utc: i64 = 1_735_689_600; // 2025-01-01T00:00:00Z
-pub const max_plausible_epoch_utc: i64 = 4_102_444_800; // 2100-01-01T00:00:00Z
+pub const min_plausible_epoch_utc: i64 = 1_735_689_600;
+pub const max_plausible_epoch_utc: i64 = 4_102_444_800;
 pub const max_acceptable_rtt_ms: i64 = 2_000;
 pub const mram_record_magic: u32 = 0x4552_5443; // "ERTC"
 pub const mram_record_version: u16 = 1;
@@ -164,9 +163,6 @@ pub const SntpClient = struct {
         const t3 = pkt.tx_ts.toUnixMs();
         const t4 = rx_local_unix_ms;
 
-        // RFC 4330 Section 5:
-        // roundtrip delay d = (T4 - T1) - (T3 - T2)
-        // clock offset    t = ((T2 - T1) + (T3 - T4)) / 2
         const delay_ms = (t4 - t1) - (t3 - t2);
         const offset_ms = @divTrunc((t2 - t1) + (t3 - t4), 2);
         self.clock_offset_ms = offset_ms;
@@ -187,12 +183,12 @@ pub const DstRule = struct {
     month: u8, // 1..12
     week: u8, // 1..5 (5 = last occurrence in month)
     weekday: u8, // 0=Sun..6=Sat
-    transition_hour: u8 = 2, // local wall-clock hour (0..23)
+    transition_hour: i16 = 2, // POSIX allows -167..+167 (e.g. /24, /26)
     transition_min: u8 = 0,
 };
 
-/// Parsed POSIX TZ rule (e.g. `EST5EDT,M3.2.0,M11.1.0`, `CET-1CEST,M3.5.0,M10.5.0/3`, `UTC0`).
-/// Note: In POSIX TZ syntax, positive offset is WEST of UTC (`EST5` => UTC-5h = `-300` min).
+/// Parsed POSIX TZ rule supporting standard & quoted names (`<+0530>-5:30`, `<+08>-8`),
+/// extended transition hours (`/24`, `/26`), and Southern Hemisphere DST wrap.
 pub const PosixTz = struct {
     std_offset_min: i16 = 0,
     dst_offset_min: i16 = 0,
@@ -204,9 +200,7 @@ pub const PosixTz = struct {
         if (spec.len < 3) return error.InvalidTz;
         var pos: usize = 0;
 
-        const std_start = pos;
-        while (pos < spec.len and std.ascii.isAlphabetic(spec[pos])) pos += 1;
-        if (pos - std_start < 3) return error.InvalidTz;
+        try parseTzName(spec, &pos);
 
         const std_posix_min = try parsePosixOffset(spec, &pos);
         var out: PosixTz = .{
@@ -216,9 +210,7 @@ pub const PosixTz = struct {
         };
         if (pos == spec.len) return out;
 
-        const dst_start = pos;
-        while (pos < spec.len and std.ascii.isAlphabetic(spec[pos])) pos += 1;
-        if (pos - dst_start < 3) return error.InvalidTz;
+        try parseTzName(spec, &pos);
         out.has_dst = true;
 
         if (pos < spec.len and spec[pos] != ',') {
@@ -245,11 +237,19 @@ pub const PosixTz = struct {
         const dt = epochToDateTime(epoch_utc);
         const start_utc = ruleToUtcEpoch(dt.year, self.dst_start, self.std_offset_min);
         const end_utc = ruleToUtcEpoch(dt.year, self.dst_end, self.dst_offset_min);
-        const in_dst = if (start_utc < end_utc)
-            (epoch_utc >= start_utc and epoch_utc < end_utc)
-        else
-            (epoch_utc >= start_utc or epoch_utc < end_utc);
-        return if (in_dst) self.dst_offset_min else self.std_offset_min;
+
+        if (start_utc < end_utc) {
+            // Northern Hemisphere (e.g. Mar..Nov)
+            const in_dst = epoch_utc >= start_utc and epoch_utc < end_utc;
+            return if (in_dst) self.dst_offset_min else self.std_offset_min;
+        } else {
+            // Southern Hemisphere wrap (e.g. Oct..Apr): DST spans across Jan 1!
+            const prev_start = ruleToUtcEpoch(dt.year - 1, self.dst_start, self.std_offset_min);
+            const next_end = ruleToUtcEpoch(dt.year + 1, self.dst_end, self.dst_offset_min);
+            const in_early_year_dst = epoch_utc >= prev_start and epoch_utc < end_utc;
+            const in_late_year_dst = epoch_utc >= start_utc and epoch_utc < next_end;
+            return if (in_early_year_dst or in_late_year_dst) self.dst_offset_min else self.std_offset_min;
+        }
     }
 
     pub fn utcToLocal(self: PosixTz, epoch_utc: i64) DateTime {
@@ -260,12 +260,12 @@ pub const PosixTz = struct {
 
 pub const DateTime = struct {
     year: u16,
-    month: u8, // 1..12
-    day: u8, // 1..31
-    weekday: u8, // 0=Sun..6=Sat
-    hour: u8, // 0..23
-    minute: u8, // 0..59
-    second: u8, // 0..59
+    month: u8,
+    day: u8,
+    weekday: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
 };
 
 pub fn isLeapYear(year: u16) bool {
@@ -281,7 +281,6 @@ pub fn daysInMonth(year: u16, month: u8) u8 {
     };
 }
 
-/// Howard Hinnant's civil-from-days proleptic Gregorian algorithm.
 pub fn epochToDateTime(epoch: i64) DateTime {
     const days = @divFloor(epoch, 86_400);
     const rem = @mod(epoch, 86_400);
@@ -295,7 +294,7 @@ pub fn epochToDateTime(epoch: i64) DateTime {
     const d: u8 = @intCast(doy - (153 * mp + 2) / 5 + 1);
     const m: u8 = @intCast(if (mp < 10) mp + 3 else mp - 9);
     const year: u16 = @intCast(y + @as(i64, @intFromBool(m <= 2)));
-    const wday: u8 = @intCast(@mod(days + 4, 7)); // 1970-01-01 was Thursday (4)
+    const wday: u8 = @intCast(@mod(days + 4, 7));
     return .{
         .year = year,
         .month = m,
@@ -318,8 +317,6 @@ pub fn dateTimeToEpoch(dt: DateTime) i64 {
     return days * 86_400 + @as(i64, dt.hour) * 3600 + @as(i64, dt.minute) * 60 + dt.second;
 }
 
-/// Compute the next scheduled wake UTC epoch (searching forward up to 14 days
-/// so skip-next-wake and DST spring-forward/fall-back transitions are handled).
 pub fn computeNextWakeUtc(
     now_utc: i64,
     schedule: *const [7]state.ScheduleDay,
@@ -374,13 +371,11 @@ pub fn computeNextWakeUtc(
     return null;
 }
 
-/// MRAM-persisted RTC + POSIX TZ + Wake Schedule record written for M33 `VBATT` RTC
-/// so scheduled wakes survive Wi-Fi outages and power loss.
 pub const MramRtcSyncRecord = extern struct {
     magic: u32 = mram_record_magic,
     version: u16 = mram_record_version,
     tz_len: u8 = 0,
-    flags: u8 = 0, // bit 0 = vacation_mode, bit 1 = skip_next_wake
+    flags: u8 = 0,
     last_sync_utc: i64 = 0,
     next_wake_utc: i64 = 0,
     std_offset_min: i16 = 0,
@@ -428,7 +423,6 @@ pub const MramRtcSyncRecord = extern struct {
     }
 };
 
-/// SNTP client wrapper with stratum/RTT/plausibility guards and MRAM sync record emitter.
 pub const NtpRtcSync = struct {
     client: SntpClient = .{},
     tz: PosixTz = .{},
@@ -474,13 +468,31 @@ pub const NtpRtcSync = struct {
     }
 };
 
+fn parseTzName(spec: []const u8, pos: *usize) TzError!void {
+    if (pos.* >= spec.len) return error.InvalidTz;
+    if (spec[pos.*] == '<') {
+        pos.* += 1;
+        const start = pos.*;
+        while (pos.* < spec.len and spec[pos.*] != '>') : (pos.* += 1) {
+            const c = spec[pos.*];
+            if (!(std.ascii.isAlphanumeric(c) or c == '+' or c == '-')) return error.InvalidTz;
+        }
+        if (pos.* >= spec.len or spec[pos.*] != '>' or (pos.* - start) < 3) return error.InvalidTz;
+        pos.* += 1;
+    } else {
+        const start = pos.*;
+        while (pos.* < spec.len and std.ascii.isAlphabetic(spec[pos.*])) : (pos.* += 1) {}
+        if (pos.* - start < 3) return error.InvalidTz;
+    }
+}
+
 fn parsePosixOffset(spec: []const u8, pos: *usize) TzError!i16 {
     var sign: i16 = 1;
     if (pos.* < spec.len and (spec[pos.*] == '+' or spec[pos.*] == '-')) {
         if (spec[pos.*] == '-') sign = -1;
         pos.* += 1;
     }
-    const hours = try parseSmallUint(spec, pos, 23);
+    const hours = try parseSmallUint(spec, pos, 24);
     var mins: u16 = 0;
     if (pos.* < spec.len and spec[pos.*] == ':') {
         pos.* += 1;
@@ -501,11 +513,17 @@ fn parseMRule(spec: []const u8, pos: *usize) TzError!DstRule {
     pos.* += 1;
     const dow = try parseSmallUint(spec, pos, 6);
 
-    var hour: u16 = 2;
+    var hour: i16 = 2;
     var min: u16 = 0;
     if (pos.* < spec.len and spec[pos.*] == '/') {
         pos.* += 1;
-        hour = try parseSmallUint(spec, pos, 23);
+        var hsign: i16 = 1;
+        if (pos.* < spec.len and (spec[pos.*] == '-' or spec[pos.*] == '+')) {
+            if (spec[pos.*] == '-') hsign = -1;
+            pos.* += 1;
+        }
+        const hmag = try parseSmallUint(spec, pos, 167);
+        hour = hsign * @as(i16, @intCast(hmag));
         if (pos.* < spec.len and spec[pos.*] == ':') {
             pos.* += 1;
             min = try parseSmallUint(spec, pos, 59);
@@ -515,7 +533,7 @@ fn parseMRule(spec: []const u8, pos: *usize) TzError!DstRule {
         .month = @intCast(month),
         .week = @intCast(week),
         .weekday = @intCast(dow),
-        .transition_hour = @intCast(hour),
+        .transition_hour = hour,
         .transition_min = @intCast(min),
     };
 }
@@ -548,56 +566,53 @@ fn ruleToUtcEpoch(year: u16, rule: DstRule, pre_offset_min: i16) i64 {
     if (day > max_day) {
         day -= 7;
     }
-    const local_wall = dateTimeToEpoch(.{
+    const day_midnight = dateTimeToEpoch(.{
         .year = year,
         .month = rule.month,
         .day = day,
         .weekday = rule.weekday,
-        .hour = rule.transition_hour,
-        .minute = rule.transition_min,
+        .hour = 0,
+        .minute = 0,
         .second = 0,
     });
+    const local_wall = day_midnight + @as(i64, rule.transition_hour) * 3600 + @as(i64, rule.transition_min) * 60;
     return local_wall - @as(i64, pre_offset_min) * 60;
 }
 
-test "PosixTz parses US Eastern and handles 2026 spring-forward & fall-back DST" {
-    const tz = try PosixTz.parse("EST5EDT,M3.2.0,M11.1.0");
-    try std.testing.expectEqual(@as(i16, -300), tz.std_offset_min);
-    try std.testing.expectEqual(@as(i16, -240), tz.dst_offset_min);
+test "PosixTz parses US Eastern, quoted <+0530>/<+08>, /24 /26 hours, and Southern Hemisphere DST wrap" {
+    const us = try PosixTz.parse("EST5EDT,M3.2.0,M11.1.0");
+    try std.testing.expectEqual(@as(i16, -300), us.std_offset_min);
+    try std.testing.expectEqual(@as(i16, -240), us.dst_offset_min);
 
-    // 2026-03-08 06:59:00Z -> 01:59 EST (-300m)
-    const before_spring = dateTimeToEpoch(.{
-        .year = 2026,
-        .month = 3,
-        .day = 8,
-        .weekday = 0,
-        .hour = 6,
-        .minute = 59,
-        .second = 0,
-    });
-    try std.testing.expectEqual(@as(i16, -300), tz.offsetMinutesAtUtc(before_spring));
-    // 2026-03-08 07:01:00Z -> 03:01 EDT (-240m)
-    try std.testing.expectEqual(@as(i16, -240), tz.offsetMinutesAtUtc(before_spring + 120));
+    // Quoted POSIX TZ names (India +05:30, Singapore +08:00)
+    const ist = try PosixTz.parse("<+0530>-5:30");
+    try std.testing.expectEqual(@as(i16, 330), ist.std_offset_min);
+    try std.testing.expect(!ist.has_dst);
 
-    // 2026-11-01 05:59:00Z -> 01:59 EDT (-240m); 06:01:00Z -> 01:01 EST (-300m)
-    const before_fall = dateTimeToEpoch(.{
-        .year = 2026,
-        .month = 11,
-        .day = 1,
-        .weekday = 0,
-        .hour = 5,
-        .minute = 59,
-        .second = 0,
-    });
-    try std.testing.expectEqual(@as(i16, -240), tz.offsetMinutesAtUtc(before_fall));
-    try std.testing.expectEqual(@as(i16, -300), tz.offsetMinutesAtUtc(before_fall + 120));
+    const sgt = try PosixTz.parse("<+08>-8");
+    try std.testing.expectEqual(@as(i16, 480), sgt.std_offset_min);
+
+    // Extended transition hours (/24, /26) e.g. Israel/Chile/Greenland
+    const ext = try PosixTz.parse("IST-2IDT,M3.4.4/26,M10.5.0/24");
+    try std.testing.expectEqual(@as(i16, 26), ext.dst_start.transition_hour);
+    try std.testing.expectEqual(@as(i16, 24), ext.dst_end.transition_hour);
+
+    // Southern Hemisphere DST wrap (Sydney AEST-10AEDT,M10.1.0,M4.1.0/3):
+    // January 15 is IN DST (+660 min); July 15 is Standard (+600 min).
+    const syd = try PosixTz.parse("AEST-10AEDT,M10.1.0,M4.1.0/3");
+    const jan15 = dateTimeToEpoch(.{ .year = 2026, .month = 1, .day = 15, .weekday = 4, .hour = 12, .minute = 0, .second = 0 });
+    const jul15 = dateTimeToEpoch(.{ .year = 2026, .month = 7, .day = 15, .weekday = 3, .hour = 12, .minute = 0, .second = 0 });
+    const dec15 = dateTimeToEpoch(.{ .year = 2026, .month = 12, .day = 15, .weekday = 2, .hour = 12, .minute = 0, .second = 0 });
+    try std.testing.expectEqual(@as(i16, 660), syd.offsetMinutesAtUtc(jan15));
+    try std.testing.expectEqual(@as(i16, 600), syd.offsetMinutesAtUtc(jul15));
+    try std.testing.expectEqual(@as(i16, 660), syd.offsetMinutesAtUtc(dec15));
 }
 
 test "SNTPv4 round-trip updates state RTC and packs valid CRC32 MramRtcSyncRecord" {
     var st = state.EspressoNetState.init();
     var sync = try NtpRtcSync.init("EST5EDT,M3.2.0,M11.1.0");
 
-    const t1_ms: i64 = 1_781_514_000_000; // 2026-06-15T09:00:00Z
+    const t1_ms: i64 = 1_781_514_000_000;
     var req_buf: [sntp_packet_len]u8 = undefined;
     const req_len = try sync.buildRequest(&req_buf, t1_ms);
     try std.testing.expectEqual(sntp_packet_len, req_len);

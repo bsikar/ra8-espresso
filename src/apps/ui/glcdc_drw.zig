@@ -2,10 +2,10 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Freestanding 2D drawing primitives for the 1024x600 espresso dashboard:
-//! rectangles, borders, progress bars, Bresenham thick polylines for live shot
-//! curves, and an embedded 5x7 ASCII bitmap font with 1x..8x integer scaling.
-//! Accepts an optional hardware DRW (Dave2D) fill hook on RA8D2 silicon while
-//! providing bit-exact software rasterization for host and emulator previews.
+//! rectangles, borders, progress bars, Bresenham thick/dashed polylines for live
+//! shot curves, and an embedded 5x7 ASCII+degree bitmap font with 1x..8x intege
+//! scaling. Accepts an optional hardware DRW (Dave2D) fill hook on RA8D2 silicon
+//! while providing bit-exact software rasterization for host and emulator previews.
 
 const std = @import("std");
 const fb = @import("framebuffer.zig");
@@ -107,6 +107,33 @@ pub fn drawLine(
     thickness: u16,
     color: fb.ColorId,
 ) void {
+    drawLineStyled(mode, surf, x0_in, y0_in, x1_in, y1_in, thickness, color, false);
+}
+
+pub fn drawDashedLine(
+    comptime mode: fb.BufferMode,
+    surf: *fb.Surface(mode),
+    x0_in: i32,
+    y0_in: i32,
+    x1_in: i32,
+    y1_in: i32,
+    thickness: u16,
+    color: fb.ColorId,
+) void {
+    drawLineStyled(mode, surf, x0_in, y0_in, x1_in, y1_in, thickness, color, true);
+}
+
+fn drawLineStyled(
+    comptime mode: fb.BufferMode,
+    surf: *fb.Surface(mode),
+    x0_in: i32,
+    y0_in: i32,
+    x1_in: i32,
+    y1_in: i32,
+    thickness: u16,
+    color: fb.ColorId,
+    dashed: bool,
+) void {
     var x0 = x0_in;
     var y0 = y0_in;
     const dx: i32 = @intCast(@abs(x1_in - x0_in));
@@ -133,14 +160,16 @@ pub fn drawLine(
     var guard: u32 = 0;
     const max_steps: u32 = @intCast(@as(u32, fb.width) + @as(u32, fb.height) + 4);
     while (guard < max_steps) : (guard += 1) {
-        var oy: i32 = 0;
-        while (oy < span) : (oy += 1) {
-            var ox: i32 = 0;
-            while (ox < span) : (ox += 1) {
-                const px = x0 + ox - half;
-                const py = y0 + oy - half;
-                if (px >= 0 and px < fb.width and py >= 0 and py < fb.height) {
-                    surf.putPixel(@intCast(px), @intCast(py), color);
+        if (!dashed or ((guard / 6) & 1) == 0) {
+            var oy: i32 = 0;
+            while (oy < span) : (oy += 1) {
+                var ox: i32 = 0;
+                while (ox < span) : (ox += 1) {
+                    const px = x0 + ox - half;
+                    const py = y0 + oy - half;
+                    if (px >= 0 and px < fb.width and py >= 0 and py < fb.height) {
+                        surf.putPixel(@intCast(px), @intCast(py), color);
+                    }
                 }
             }
         }
@@ -157,7 +186,6 @@ pub fn drawLine(
     }
 }
 
-/// Draw crisp integer-scaled 5x7 ASCII text (uppercase/digits/punctuation).
 pub fn drawText(
     comptime mode: fb.BufferMode,
     surf: *fb.Surface(mode),
@@ -175,7 +203,7 @@ pub fn drawText(
     var cx: u16 = x;
     for (text) |raw_ch| {
         if (cx >= fb.width) break;
-        const glyph = font.glyph5x7(std.ascii.toUpper(raw_ch));
+        const glyph = font.glyph5x7(raw_ch);
         var row: u16 = 0;
         while (row < 7) : (row += 1) {
             const bits = glyph[row];
@@ -201,24 +229,38 @@ pub fn drawText(
     }
 }
 
+pub fn drawTextCentered(
+    comptime mode: fb.BufferMode,
+    surf: *fb.Surface(mode),
+    rect: fb.Rect,
+    scale: u8,
+    color: fb.ColorId,
+    text: []const u8,
+) void {
+    const tw = font.textWidthPx(text.len, scale);
+    const th = font.textHeightPx(scale);
+    const tx = rect.x + (if (rect.w > tw) (rect.w - tw) / 2 else 0);
+    const ty = rect.y + (if (rect.h > th) (rect.h - th) / 2 else 0);
+    drawText(mode, surf, tx, ty, scale, color, text);
+}
+
 pub const textWidthPx = font.textWidthPx;
 
-test "drawText renders scaled 6:30 AM numerals into framebuffer" {
+test "drawText renders scaled 6:30 AM numerals with degree symbol into framebuffer" {
     const S = fb.Surface(.clut8_double);
     const surf = try std.testing.allocator.create(S);
     defer std.testing.allocator.destroy(surf);
     surf.initInPlace();
 
-    drawText(.clut8_double, surf, 40, 80, 6, .text_primary, "93.0C");
+    drawText(.clut8_double, surf, 40, 80, 6, .text_primary, "93.0\x7FC");
     _ = surf.commitOnVsync();
 
-    // Sample inside the drawn text bounding box to confirm lit pixels exist.
     var lit: usize = 0;
     const expected = fb.colorRgb888(.text_primary);
     var y: u16 = 80;
     while (y < 80 + 42) : (y += 1) {
         var x: u16 = 40;
-        while (x < 40 + 180) : (x += 1) {
+        while (x < 40 + 216) : (x += 1) {
             const p = surf.getPixelRgb888(x, y, true);
             if (p.r == expected.r and p.g == expected.g and p.b == expected.b) lit += 1;
         }
@@ -250,4 +292,8 @@ test "drawLine plots diagonal trace and invokes optional DRW accel on fillRect" 
     drawLine(.rgb565_single, surf, 10, 100, 110, 200, 3, .pressure_cyan);
     const mid = surf.getPixelRgb888(60, 150, true);
     try std.testing.expectEqual(fb.colorRgb888(.pressure_cyan).r & 0xF8, mid.r);
+
+    drawDashedLine(.rgb565_single, surf, 10, 220, 110, 220, 2, .accent_crema);
+    const dash_start = surf.getPixelRgb888(12, 220, true);
+    try std.testing.expectEqual(fb.colorRgb888(.accent_crema).r & 0xF8, dash_start.r);
 }

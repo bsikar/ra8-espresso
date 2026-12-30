@@ -2,7 +2,12 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Predictive Brew-by-Weight (BBW) stop controller with unconditional null-safe
-//! fallback to manual/timed stop whenever no scale is connected or disconnects mid-shot.
+//! fallback when no scale is connected or disconnects mid-shot.
+//!
+//! Default no-scale behavior (`NoScaleMode.manual_only`) lets the barista stop
+//! the shot manually on the physical brew switch (guarded by M33's 60 s safety cap)
+//! rather than aborting a pull unexpectedly at 30 s. Opt-in `.timed_fallback` is
+//! available for automated timed stops.
 //!
 //! Predictive stop law (RA8FW-2087):
 //!   W_stop = W_target - clamp(flow_rate * hydraulic_lag_s + residual_drip_g, 0, max_lead_g)
@@ -10,11 +15,19 @@
 const std = @import("std");
 const adapter = @import("scale_adapter.zig");
 
+/// Behavior when no BLE scale is connected or scale disconnects mid-shot.
+pub const NoScaleMode = enum(u8) {
+    /// Default: barista stops manually (no surprise 30 s auto-cutoff).
+    manual_only = 0,
+    /// Opt-in: automatically stop shot after `fallback_shot_time_ms`.
+    timed_fallback = 1,
+};
+
 pub const BbwConfig = struct {
     target_weight_g: f32 = 36.0,
     /// Hydraulic + solenoid + BLE notification latency in seconds.
     hydraulic_lag_s: f32 = 0.45,
-    /// Post-cutoff residual drip from portafilter spouts in grams.
+    /// Post-cutoff residual drip from portafilter spouts in grams (adaptively refined).
     residual_drip_g: f32 = 0.60,
     /// Minimum cup weight before predictive stop may arm (prevents early false trigger).
     min_weight_guard_g: f32 = 5.0,
@@ -22,7 +35,9 @@ pub const BbwConfig = struct {
     min_shot_time_ms: u32 = 4_000,
     /// Upper clamp on predictive lead (grams) to bound noisy flow transients.
     max_prediction_lead_g: f32 = 6.0,
-    /// Unconditional timed fallback duration (ms) when no scale is connected or lost mid-shot.
+    /// Fallback mode when no scale is paired or scale disconnects mid-shot.
+    no_scale_mode: NoScaleMode = .manual_only,
+    /// Opt-in timed fallback duration (ms) when `no_scale_mode == .timed_fallback`.
     fallback_shot_time_ms: u32 = 30_000,
 };
 
@@ -47,8 +62,23 @@ pub const BbwController = struct {
     fallback_latched: bool = false,
     scale_seen_in_shot: bool = false,
 
+    // Adaptive drip-offset tracking from most recent predictive BBW stop.
+    last_stop_weight_g: f32 = 0.0,
+    last_stop_flow_g_per_s: f32 = 0.0,
+    has_last_bbw_stop: bool = false,
+
     pub fn init(cfg: BbwConfig) BbwController {
         return .{ .cfg = cfg };
+    }
+
+    /// Synchronize BBW target yield (in 0.1 g units) and optional timed fallback from the active profile.
+    pub fn syncProfileTarget(self: *BbwController, target_yield_g_x10: u16, fallback_time_s: u16) void {
+        const yield_g = @as(f32, @floatFromInt(target_yield_g_x10)) / 10.0;
+        self.cfg.target_weight_g = std.math.clamp(yield_g, 10.0, 200.0);
+        if (fallback_time_s > 0) {
+            const clamped_s: u32 = std.math.clamp(@as(u32, fallback_time_s), 10, 60);
+            self.cfg.fallback_shot_time_ms = clamped_s * 1_000;
+        }
     }
 
     pub fn startShot(self: *BbwController, now_ms: u32, scale_connected: bool) void {
@@ -56,10 +86,26 @@ pub const BbwController = struct {
         self.shot_start_ms = now_ms;
         self.scale_seen_in_shot = scale_connected;
         self.fallback_latched = !scale_connected;
+        self.has_last_bbw_stop = false;
     }
 
     pub fn endShot(self: *BbwController) void {
         self.shot_active = false;
+    }
+
+    /// Refine `residual_drip_g` after a BBW stop using the settled cup weight (bounded EMA).
+    pub fn updateDripOffset(self: *BbwController, actual_final_g: f32) f32 {
+        if (!self.has_last_bbw_stop) return self.cfg.residual_drip_g;
+        const observed_drip = actual_final_g - self.last_stop_weight_g - (self.last_stop_flow_g_per_s * self.cfg.hydraulic_lag_s);
+        const clamped_obs = std.math.clamp(observed_drip, 0.1, 2.5);
+        const alpha: f32 = 0.25;
+        self.cfg.residual_drip_g = std.math.clamp(
+            alpha * clamped_obs + (1.0 - alpha) * self.cfg.residual_drip_g,
+            0.1,
+            2.5,
+        );
+        self.has_last_bbw_stop = false;
+        return self.cfg.residual_drip_g;
     }
 
     /// Compute predictive stop threshold W_stop = W_target - (flow_rate * lag + drip).
@@ -74,7 +120,7 @@ pub const BbwController = struct {
     }
 
     /// Evaluate one shot tick. Passing `reading == null` unconditionally activates
-    /// null-safe timed/manual fallback with zero panics or bogus weight triggers.
+    /// null-safe manual/timed fallback with zero panics or bogus weight triggers.
     pub fn step(self: *BbwController, now_ms: u32, reading: ?adapter.ScaleReading) BbwStepResult {
         if (!self.shot_active) return .{};
         const elapsed_ms = now_ms -% self.shot_start_ms;
@@ -93,6 +139,9 @@ pub const BbwController = struct {
                     r.weight_g >= stop_thresh)
                 {
                     self.shot_active = false;
+                    self.last_stop_weight_g = r.weight_g;
+                    self.last_stop_flow_g_per_s = std.math.clamp(r.flow_g_per_s, 0.0, 12.0);
+                    self.has_last_bbw_stop = true;
                     return .{
                         .should_stop = true,
                         .reason = .bbw_predictive_target,
@@ -114,7 +163,7 @@ pub const BbwController = struct {
             self.fallback_latched = true;
         }
 
-        if (elapsed_ms >= self.cfg.fallback_shot_time_ms) {
+        if (self.cfg.no_scale_mode == .timed_fallback and elapsed_ms >= self.cfg.fallback_shot_time_ms) {
             self.shot_active = false;
             return .{
                 .should_stop = true,
@@ -130,7 +179,7 @@ pub const BbwController = struct {
     }
 };
 
-test "BbwController computes W_stop = W_target - (flow * lag + drip) and falls back safely without scale" {
+test "BbwController computes W_stop, defaults to manual-only without scale, supports timed fallback and adaptive drip" {
     var bbw = BbwController.init(.{
         .target_weight_g = 36.0,
         .hydraulic_lag_s = 0.5,
@@ -140,7 +189,15 @@ test "BbwController computes W_stop = W_target - (flow * lag + drip) and falls b
     // At 2.0 g/s: lead = 2.0 * 0.5 + 0.5 = 1.5 g -> W_stop = 34.5 g.
     try std.testing.expectApproxEqAbs(@as(f32, 34.5), bbw.computeStopThreshold(2.0), 0.01);
 
-    // No-scale fallback: never triggers bogus weight stop, stops cleanly at 28 s.
+    // Default manual-only no-scale mode: never surprises barista with a 28 s cutoff.
+    bbw.startShot(1_000, false);
+    const late = bbw.step(40_000, null);
+    try std.testing.expect(!late.should_stop);
+    try std.testing.expect(late.fallback_active);
+    bbw.endShot();
+
+    // Opt-in timed fallback stops cleanly at 28 s.
+    bbw.cfg.no_scale_mode = .timed_fallback;
     bbw.startShot(1_000, false);
     const mid = bbw.step(15_000, null);
     try std.testing.expect(!mid.should_stop);
@@ -150,4 +207,20 @@ test "BbwController computes W_stop = W_target - (flow * lag + drip) and falls b
     try std.testing.expect(end.should_stop);
     try std.testing.expectEqual(StopReason.fallback_timed, end.reason);
     try std.testing.expect(end.fallback_active);
+
+    // Profile target sync & adaptive drip offset learning.
+    bbw.syncProfileTarget(420, 35);
+    try std.testing.expectApproxEqAbs(@as(f32, 42.0), bbw.cfg.target_weight_g, 0.01);
+    try std.testing.expectEqual(@as(u32, 35_000), bbw.cfg.fallback_shot_time_ms);
+
+    bbw.startShot(100_000, true);
+    const stop_res = bbw.step(110_000, .{
+        .weight_g = 40.6,
+        .flow_g_per_s = 2.0,
+        .timestamp_ms = 110_000,
+    });
+    try std.testing.expect(stop_res.should_stop);
+    // Suppose actual settled weight was 43.1 g -> observed drip = 43.1 - 40.6 - 1.0 = 1.5 g.
+    const updated_drip = bbw.updateDripOffset(43.1);
+    try std.testing.expect(updated_drip > 0.70 and updated_drip < 0.85);
 }

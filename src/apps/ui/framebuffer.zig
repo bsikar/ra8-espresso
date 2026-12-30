@@ -3,8 +3,8 @@
 //!
 //! On-chip 1,664 KiB SRAM framebuffer manager for the 7.0" ER-TFT070-6 (1024x600)
 //! GLCDC panel with zero external SDRAM. Supports both:
-//! - `.clut8_double`: double-buffered 8-bit GLCDC CLUT (2 x 614,400 B = 1.23 MB)
-//! - `.rgb565_single`: single-buffered RGB565 (1,228,800 B = 1.23 MB) + VSYNC
+//! - `.clut8_double`: double-buffered 8-bit GLCDC CLUT (2 x 614,400 B = 1,228,800 B)
+//! - `.rgb565_single`: single-buffered RGB565 (1,228,800 B) + VSYNC
 //!   dirty-rectangle coalescing.
 
 const std = @import("std");
@@ -13,24 +13,23 @@ pub const width: u16 = 1024;
 pub const height: u16 = 600;
 pub const pixel_count: usize = @as(usize, width) * @as(usize, height);
 
-/// RA8D2 contiguous on-chip system SRAM capacity (1,664 KiB = SRAM0 1024 KiB + SRAM1 640 KiB, zero SDRAM).
 pub const ra8d2_sram_total_bytes: usize = 1664 * 1024;
-/// Reserved SRAM budget for M33 safety core (64 KiB) + shared IPC (64 KiB) + M85 OS/net/UI state (256 KiB; M85 stack lives in DTCM).
-pub const non_fb_sram_budget_bytes: usize = 384 * 1024;
+/// Exact non-FB SRAM budget matching linker_contract.zig:
+/// SRAM_CPU0_OS (320 KiB) + SRAM_IPC (64 KiB) + SRAM_CPU1 (64 KiB) = 448 KiB.
+pub const non_fb_sram_budget_bytes: usize = 448 * 1024;
 
 pub const clut8_single_bytes: usize = pixel_count;
 pub const clut8_double_bytes: usize = pixel_count * 2;
-pub const clut_table_bytes: usize = 256 * 4; // GLCDC 256 x ARGB8888 CLUT hardware table
+pub const clut_table_bytes: usize = 256 * 4;
 pub const rgb565_single_bytes: usize = pixel_count * 2;
 
 comptime {
     std.debug.assert(clut8_double_bytes == 1_228_800);
     std.debug.assert(rgb565_single_bytes == 1_228_800);
-    std.debug.assert(clut8_double_bytes + clut_table_bytes + non_fb_sram_budget_bytes < ra8d2_sram_total_bytes);
-    std.debug.assert(rgb565_single_bytes + non_fb_sram_budget_bytes < ra8d2_sram_total_bytes);
+    std.debug.assert(clut8_double_bytes + clut_table_bytes + non_fb_sram_budget_bytes <= ra8d2_sram_total_bytes);
+    std.debug.assert(rgb565_single_bytes + non_fb_sram_budget_bytes <= ra8d2_sram_total_bytes);
 }
 
-/// ER-TFT070-6 1024x600 Parallel RGB GLCDC timing (matches ra8_display_pal_lcd).
 pub const GlcdcTiming = extern struct {
     h_active: u16 = 1024,
     h_front: u16 = 160,
@@ -72,7 +71,6 @@ pub const BufferMode = enum(u8) {
     }
 };
 
-/// 6:30 AM dark-kitchen high-contrast semantic color indices (CLUT8 palette).
 pub const ColorId = enum(u8) {
     bg = 0,
     panel = 1,
@@ -97,6 +95,9 @@ pub const ColorId = enum(u8) {
     ble_blue = 20,
     black = 21,
     white = 22,
+    ok_bg = 23,
+    warn_bg = 24,
+    dim_text = 25,
 };
 
 pub const Rgb888 = struct {
@@ -121,40 +122,39 @@ pub const Rgb888 = struct {
 
 pub fn colorRgb888(id: ColorId) Rgb888 {
     return switch (id) {
-        .bg => .{ .r = 0x10, .g = 0x12, .b = 0x16 },
-        .panel => .{ .r = 0x1A, .g = 0x1E, .b = 0x26 },
-        .panel_alt => .{ .r = 0x24, .g = 0x2A, .b = 0x35 },
-        .border => .{ .r = 0x38, .g = 0x41, .b = 0x52 },
-        .text_primary => .{ .r = 0xF5, .g = 0xF7, .b = 0xFA },
-        .text_muted => .{ .r = 0x98, .g = 0xA2, .b = 0xB3 },
-        .accent_crema => .{ .r = 0xE8, .g = 0x9B, .b = 0x48 },
-        .accent_crema_dim => .{ .r = 0x7A, .g = 0x4F, .b = 0x22 },
+        .bg => .{ .r = 0x0E, .g = 0x11, .b = 0x16 },
+        .panel => .{ .r = 0x18, .g = 0x1D, .b = 0x26 },
+        .panel_alt => .{ .r = 0x24, .g = 0x2B, .b = 0x38 },
+        .border => .{ .r = 0x42, .g = 0x4D, .b = 0x62 },
+        .text_primary => .{ .r = 0xF8, .g = 0xFA, .b = 0xFC },
+        .text_muted => .{ .r = 0xB0, .g = 0xBC, .b = 0xCF },
+        .accent_crema => .{ .r = 0xF5, .g = 0xB0, .b = 0x56 },
+        .accent_crema_dim => .{ .r = 0x54, .g = 0x32, .b = 0x0E },
         .pressure_cyan => .{ .r = 0x38, .g = 0xBD, .b = 0xF8 },
         .flow_emerald => .{ .r = 0x34, .g = 0xD3, .b = 0x99 },
-        .weight_gold => .{ .r = 0xFB, .g = 0xBF, .b = 0x24 },
+        .weight_gold => .{ .r = 0xFC, .g = 0xD3, .b = 0x4D },
         .temp_coral => .{ .r = 0xFB, .g = 0x71, .b = 0x85 },
-        .ok_green => .{ .r = 0x22, .g = 0xC5, .b = 0x5E },
-        .warn_amber => .{ .r = 0xF5, .g = 0x9E, .b = 0x0B },
-        .fault_red => .{ .r = 0xEF, .g = 0x44, .b = 0x44 },
-        .fault_bg => .{ .r = 0x5C, .g = 0x14, .b = 0x14 },
+        .ok_green => .{ .r = 0x4A, .g = 0xDE, .b = 0x80 },
+        .warn_amber => .{ .r = 0xFB, .g = 0xBF, .b = 0x24 },
+        .fault_red => .{ .r = 0xFC, .g = 0xA5, .b = 0xA5 },
+        .fault_bg => .{ .r = 0x5C, .g = 0x0E, .b = 0x0E },
         .focus_ring => .{ .r = 0xFF, .g = 0xD1, .b = 0x66 },
-        .grid_line => .{ .r = 0x2C, .g = 0x33, .b = 0x42 },
-        .btn_active => .{ .r = 0x2E, .g = 0x4A, .b = 0x68 },
-        .btn_danger => .{ .r = 0xB9, .g = 0x1C, .b = 0x1C },
-        .ble_blue => .{ .r = 0x60, .g = 0xA5, .b = 0xFA },
+        .grid_line => .{ .r = 0x30, .g = 0x38, .b = 0x48 },
+        .btn_active => .{ .r = 0x1E, .g = 0x46, .b = 0x6E },
+        .btn_danger => .{ .r = 0x99, .g = 0x1B, .b = 0x1B },
+        .ble_blue => .{ .r = 0x7D, .g = 0xB9, .b = 0xFC },
         .black => .{ .r = 0x00, .g = 0x00, .b = 0x00 },
         .white => .{ .r = 0xFF, .g = 0xFF, .b = 0xFF },
+        .ok_bg => .{ .r = 0x14, .g = 0x48, .b = 0x29 },
+        .warn_bg => .{ .r = 0x54, .g = 0x34, .b = 0x08 },
+        .dim_text => .{ .r = 0x5E, .g = 0x67, .b = 0x75 },
     };
 }
 
-/// Build the 256-entry GLCDC ARGB8888 CLUT hardware lookup table.
 pub fn buildGlcdcClut() [256]u32 {
     var table: [256]u32 = @splat(0xFF00_0000);
-    const max_cid: usize = @backingInt(ColorId.white) + 1;
-    var i: usize = 0;
-    while (i < max_cid) : (i += 1) {
-        const cid: ColorId = @fromBackingInt(@intCast(i));
-        table[i] = colorRgb888(cid).toGlcdcClutEntry();
+    for (std.enums.values(ColorId)) |cid| {
+        table[@backingInt(cid)] = colorRgb888(cid).toGlcdcClutEntry();
     }
     return table;
 }
@@ -214,7 +214,6 @@ pub const Rect = struct {
     }
 };
 
-/// Bounded dirty-rectangle coalescer for VSYNC partial redraws and D-cache clean.
 pub const DirtyRects = struct {
     pub const max_rects: usize = 16;
 
@@ -238,7 +237,6 @@ pub const DirtyRects = struct {
         const r = raw.clampToScreen();
         if (r.isEmpty()) return;
 
-        // Merge with an overlapping or adjacent rectangle if present.
         for (self.rects[0..self.count]) |*existing| {
             if (existing.overlaps(r)) {
                 existing.* = existing.unionWith(r);
@@ -249,7 +247,6 @@ pub const DirtyRects = struct {
             self.rects[self.count] = r;
             self.count += 1;
         } else {
-            // Coalesce into bounding union to remain strictly bounded.
             var u = r;
             for (self.rects[0..self.count]) |existing| {
                 u = u.unionWith(existing);
@@ -273,8 +270,6 @@ pub const DirtyRects = struct {
     }
 };
 
-/// Parameterized 1024x600 on-chip SRAM surface supporting either CLUT8
-/// double-buffering or RGB565 single-buffering with VSYNC dirty-rect commit.
 pub fn Surface(comptime mode: BufferMode) type {
     return struct {
         const Self = @This();
@@ -381,8 +376,6 @@ pub fn Surface(comptime mode: BufferMode) type {
             }
         }
 
-        /// Commit frame on VSYNC: swaps front/back buffers in `.clut8_double`
-        /// mode or records the flushed dirty-rect pixel count in `.rgb565_single`.
         pub fn commitOnVsync(self: *Self) u32 {
             const px = self.dirty.totalDirtyPixels();
             self.last_commit_pixels = px;
@@ -397,7 +390,6 @@ pub fn Surface(comptime mode: BufferMode) type {
             return px;
         }
 
-        /// Deterministic FNV-1a 32-bit CRC over the displayed front buffer.
         pub fn frontCrc32(self: *const Self) u32 {
             var h: u32 = 2166136261;
             switch (mode) {
@@ -417,7 +409,6 @@ pub fn Surface(comptime mode: BufferMode) type {
             return h;
         }
 
-        /// Export one scanline as packed RGB888 bytes for `--web` preview / snapshots.
         pub fn exportScanlineRgb888(self: *const Self, y: u16, out: *[width * 3]u8) void {
             var x: u16 = 0;
             while (x < width) : (x += 1) {
@@ -431,18 +422,15 @@ pub fn Surface(comptime mode: BufferMode) type {
     };
 }
 
-// ============================================================================
-// Unit tests
-// ============================================================================
-
-test "ER-TFT070-6 timing and 1,664 KiB on-chip SRAM budget leave comfortable headroom" {
+test "ER-TFT070-6 timing and 1,664 KiB on-chip SRAM budget align with 448 KiB non-FB budget" {
     try std.testing.expectEqual(@as(u32, 1348), er_tft070_6_timing.hTotal());
     try std.testing.expectEqual(@as(u32, 638), er_tft070_6_timing.vTotal());
     const pclk = er_tft070_6_timing.pixelClockHz(60);
     try std.testing.expect(pclk >= 50_000_000 and pclk <= 52_000_000);
 
-    try std.testing.expect(BufferMode.clut8_double.sramHeadroomBytes() > 64 * 1024);
-    try std.testing.expect(BufferMode.rgb565_single.sramHeadroomBytes() > 64 * 1024);
+    try std.testing.expectEqual(@as(usize, 448 * 1024), non_fb_sram_budget_bytes);
+    try std.testing.expect(BufferMode.clut8_double.sramHeadroomBytes() >= 15 * 1024);
+    try std.testing.expect(BufferMode.rgb565_single.sramHeadroomBytes() >= 16 * 1024);
 }
 
 test "DirtyRects merges overlapping regions and caps overflow safely" {
@@ -454,7 +442,6 @@ test "DirtyRects merges overlapping regions and caps overflow safely" {
     try std.testing.expectEqual(@as(u16, 60), d.slice()[0].w);
     try std.testing.expectEqual(@as(u16, 50), d.slice()[0].h);
 
-    // Flood beyond max_rects coalesces cleanly to 1 bounding rect.
     var i: u16 = 0;
     while (i < 20) : (i += 1) {
         d.mark(.{ .x = i * 48, .y = 200, .w = 20, .h = 20 });
@@ -470,7 +457,6 @@ test "CLUT8 double-buffered surface swaps cleanly on VSYNC without tearing front
 
     const crc_before = surf.frontCrc32();
     surf.fillRectRaw(.{ .x = 100, .y = 100, .w = 80, .h = 40 }, .accent_crema);
-    // Front buffer is untouched until VSYNC swap!
     try std.testing.expectEqual(crc_before, surf.frontCrc32());
 
     const dirty_px = surf.commitOnVsync();
