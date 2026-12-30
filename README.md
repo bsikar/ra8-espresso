@@ -6,7 +6,7 @@
 [![EIL: ra8-emulator](https://img.shields.io/badge/EIL-ra8--emulator-blueviolet)](https://github.com/bsikar/ra8-emulator)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Pure-Zig dual-core **Renesas RA8D2** firmware and software simulator for the **Gaggia Classic E24 (`SIN035R`)** espresso machine. Fits strictly in on-chip memory (`1,664 KiB` SRAM with display framebuffer at `0x2205_0000`, `1 MiB` MRAM, zero external SDRAM). Companion schematics, `ngspice` benches, and enclosure CAD live in [`bsikar/ra8-hardware`](https://github.com/bsikar/ra8-hardware/tree/main/ra8-espresso).
+Dual-core Zig **Renesas RA8D2** firmware and software simulator for the **Gaggia Classic E24 (`SIN035R`)** espresso machine. Fits strictly in on-chip memory (`1,664 KiB` SRAM with display framebuffer at `0x2205_0000`, `1 MiB` MRAM, zero external SDRAM). Companion schematics, `ngspice` benches, and enclosure CAD live in [`bsikar/ra8-hardware`](https://github.com/bsikar/ra8-hardware/tree/main/ra8-espresso).
 
 > **Safety notice:** Experimental, uncertified firmware targeting `120 V~ / 60 Hz` North American machines only (not `230 V / 50 Hz`). Espresso boilers involve lethal mains voltage, pressurized steam, and scald hazards -- preserve chassis PE grounding and independent hardware thermal cutoffs (`155 C` bimetal thermostat, `184 C` TCO fuse). See [`docs/safety_invariants.md`](docs/safety_invariants.md).
 

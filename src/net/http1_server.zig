@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig zero-heap freestanding RFC 9110 / RFC 9112 HTTP/1.1 server:
+//! Zig zero-heap freestanding RFC 9110 / RFC 9112 HTTP/1.1 server:
 //! - GET/HEAD/POST/PUT/DELETE/PATCH/OPTIONS with overflow-safe Content-Length & chunked decoding
 //! - Request-smuggling guards + optional LAN Bearer/PIN auth & Origin/CSRF protection
 //! - RFC 6455 WebSocket upgrade (`/ws/telemetry`)

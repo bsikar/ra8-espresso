@@ -24,7 +24,7 @@
 
   <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
     <text x="24" y="30" fill="#1b1f24" font-size="14" font-weight="bold">ra8-espresso -- Dual-Core RA8D2 Firmware &amp; Gaggia Classic E24 Virtual Twin</text>
-    <text x="24" y="48" fill="#57606a" font-size="9">Pure-Zig 0.17.0 | 1,664 KiB on-chip SRAM + 1 MiB MRAM (zero external SDRAM) | parts/ + emu/ on ra8-emulator</text>
+    <text x="24" y="48" fill="#57606a" font-size="9">Zig 0.17.0 | 1,664 KiB on-chip SRAM + 1 MiB MRAM (zero external SDRAM) | parts/ + emu/ on ra8-emulator</text>
 
     <!-- ================= Renesas RA8D2 Dual-Core Firmware ================= -->
     <rect x="20" y="64" width="826" height="390" rx="8" fill="none" stroke="#1b1f24" stroke-width="1.4"/>

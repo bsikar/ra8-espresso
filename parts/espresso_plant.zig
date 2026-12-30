@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig virtual Gaggia Classic E24 (`SIN035R`) hardware plant wrapper
+//! Zig virtual Gaggia Classic E24 (`SIN035R`) hardware plant wrapper
 //! over `src/plant/espresso_plant_core.zig`.
 //!
 //! Models the physical electrical/thermal/hydraulic plant + external safety
