@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Public entry point for `ra8-espresso` networking & dual-chip OTA (`RA8FW-2086`):
+//! Public entry point for `espresso-controller` networking & dual-chip OTA (`RA8FW-2086`):
 //! - Zero-heap freestanding HTTP/1.1 server + REST + SPA (`http1_server.zig`, `spa_assets.zig`)
 //! - RFC 6455 WebSocket 10-20 Hz shot telemetry (`ws_telemetry.zig`)
 //! - Home Assistant MQTT auto-discovery & alerts (`mqtt_ha.zig`)

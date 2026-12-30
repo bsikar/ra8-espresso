@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Live dual-core E2E boot harness for `bsikar/ra8-espresso` on `ra8-emulator`
+//! Live dual-core E2E boot harness for `bsikar/espresso-controller` on `ra8-emulator`
 //! (`ra8d2` + custom `espresso` `CustomPart` via `ra8.session.openWithRegistry`).
 //!
 //! Boots the REAL compiled freestanding RA8D2 ELFs:
@@ -58,7 +58,7 @@ pub fn hasNoSdramSegments(img: elf_mod.Image) bool {
     var idx: u16 = 0;
     while (idx < img.segmentCount()) : (idx += 1) {
         const seg = img.loadSegment(idx) orelse continue;
-        // RA8 external SDRAM window starts at 0x6800_0000 (forbidden on ra8-espresso).
+        // RA8 external SDRAM window starts at 0x6800_0000 (forbidden on espresso-controller).
         if (seg.paddr >= 0x6800_0000 and seg.paddr < 0x8000_0000) return false;
     }
     return true;

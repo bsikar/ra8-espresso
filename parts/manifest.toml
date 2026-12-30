@@ -1,6 +1,6 @@
-# Declarative RA8D2 hardware manifest for bsikar/ra8-espresso (Gaggia Classic E24 SIN035R).
+# Declarative RA8D2 hardware manifest for bsikar/espresso-controller (Gaggia Classic E24 SIN035R).
 # Parsed by ra8-emulator src/board/parts_manifest.zig via `--parts-dir parts`.
-# Authoritative 289-BGA pinout locked to bsikar/ra8-hardware ra8-espresso/specs/pinmux.json (ZERO SDRAM).
+# Authoritative 289-BGA pinout locked to bsikar/ra8-hardware espresso-controller/specs/pinmux.json (ZERO SDRAM).
 
 [board]
 name = "espresso"

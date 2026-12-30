@@ -1,12 +1,12 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Custom `ra8-espresso` `--web` preview & MCP runner reusing `ra8-emulator`'s
+//! Custom `espresso-controller` `--web` preview & MCP runner reusing `ra8-emulator`'s
 //! `ra8.web.serveWithRegistry` and `ra8.mcp` servers.
 //!
 //! Usage:
 //!   zig build web -Dwith-emu=true
-//!   ./zig-out/bin/ra8-espresso-web --web --port 8080
+//!   ./zig-out/bin/espresso-controller-web --web --port 8080
 //!   zig build mcp -Dwith-emu=true
 //!   zig build mcp-http -Dwith-emu=true
 //!

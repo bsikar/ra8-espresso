@@ -1,4 +1,4 @@
-# Safety Invariants (`ra8-espresso`)
+# Safety Invariants (`espresso-controller`)
 
 > **DANGER -- LETHAL MAINS VOLTAGE, FIRE, AND PRESSURIZED STEAM SCALD HAZARD:**
 > Retrofitting a Gaggia Classic E24 exposes operators to lethal `120 VAC` / `230 VAC` mains voltage, `1,350 W` resistive heating loads, and pressurized boiling water / steam (`150 C`, `9+ bar`, up to `15 bar` pump stall).

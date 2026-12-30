@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! RA8D2 CPU0 (Cortex-M85) freestanding boot & 1024x600 GLCDC+DRW UI entry
-//! for `ra8-espresso`. Strictly zero external SDRAM: the double-buffered 8-bit
+//! for `espresso-controller`. Strictly zero external SDRAM: the double-buffered 8-bit
 //! CLUT surface (1,228,800 B) lives in `.display_fb` inside on-chip
 //! `SRAM_DISPLAY_FB` (1,216 KiB @ 0x2205_0000).
 //!

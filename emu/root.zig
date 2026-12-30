@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Test root for `ra8-espresso` software-in-the-loop (SIL) verification on
+//! Test root for `espresso-controller` software-in-the-loop (SIL) verification on
 //! `ra8-emulator` (`zig build test-emu -Dwith-emu=true`).
 
 pub const e2e_boot = @import("e2e_boot.zig");

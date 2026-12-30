@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! RA8D2 on-chip memory map for `ra8-espresso`:
+//! RA8D2 on-chip memory map for `espresso-controller`:
 //! - ZERO external SDRAM (`has_external_sdram = false`, `external_sdram_bytes = 0`)
 //! - 1,664 KiB contiguous on-chip system SRAM (`0x2200_0000..0x221A_0000`, SRAM0 1024 KiB +
 //!   SRAM1 640 KiB per R01UH1065EJ) partitioned across CPU0 M85 OS, NOINIT crashlog,

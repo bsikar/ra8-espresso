@@ -1,11 +1,11 @@
-# Bring-Up & Debug Guide (`ra8-espresso`)
+# Bring-Up & Debug Guide (`espresso-controller`)
 
 > **WARNING -- LETHAL MAINS VOLTAGE (`120/230 VAC`), PRESSURIZED STEAM SCALD (`150 C / 9+ bar`), & NON-CERTIFICATION:**
 > This project is experimental, uncertified DIY firmware with **NO UL, CE, CSA, ETL, or IEC 60335-1 certification**. Working inside an espresso machine involves lethal AC mains voltage and high-pressure boiling water/steam. Verify Protective Earth (`PE`) chassis/boiler bonding continuity before energizing, keep the physical `155 C` series thermostat and `184 C` TCO fuse intact, always power through a `GFCI`/`RCD`, and note that defaults target North American **`120 V / 60 Hz`** (`230 V / 50 Hz` requires re-engineered mains clearances, 250 VAC components, 50 Hz ULKA pump, `AcConfig.forMainsHz(50)`, and `Max31865Config.filter_50hz = true`).
 
 This guide covers virtual debugging with `ra8-emulator` and the staged safety sequence for future physical hardware bring-up.
 
-> **Procurement Gate:** Physical hardware purchasing remains locked (`purchasing_authorized: false`) in `bsikar/ra8-hardware` (`ra8-espresso/docs/bringup_and_validation_plan.md`). Complete all virtual checks before ordering or energizing mains hardware.
+> **Procurement Gate:** Physical hardware purchasing remains locked (`purchasing_authorized: false`) in `bsikar/ra8-hardware` (`espresso-controller/docs/bringup_and_validation_plan.md`). Complete all virtual checks before ordering or energizing mains hardware.
 
 ## 1. Virtual Bring-Up & Interactive Debugging (`--web` / `--mcp`)
 

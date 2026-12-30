@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Brighton Sikarskie
-"""Repository hygiene and cross-file contract parity gate for bsikar/ra8-espresso."""
+"""Repository hygiene and cross-file contract parity gate for bsikar/espresso-controller."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ STALE_PATTERNS = (
     ("2 MB", "stale 2 MB SRAM reference (real RA8D2 SRAM is 1,664 KiB)"),
     ("docs/reference/ra8d2-hardware-user-manual.pdf", "stale missing local PDF reference"),
 )
-BAD_PINMUX_RE = re.compile(r"(?<!ra8-)espresso/specs/pinmux\.json")
+BAD_PINMUX_RE = re.compile(r"(?:^|[\s(\`\'\"])espresso/specs/pinmux\.json")
 FLOAT_FIELD_RE = re.compile(r"\.([a-z0-9_]+)\s*=\s*([0-9]+(?:\.[0-9]+)?)")
 SELF_NAME = "check_espresso_hygiene.py"
 
@@ -83,7 +83,7 @@ def check_repo(root: Path) -> list[str]:
                 if pat in line:
                     errors.append(f"{rel}:{lineno}: {reason}")
             if BAD_PINMUX_RE.search(line):
-                errors.append(f"{rel}:{lineno}: stale espresso/specs/pinmux.json (use ra8-espresso/specs/pinmux.json)")
+                errors.append(f"{rel}:{lineno}: stale espresso/specs/pinmux.json (use espresso-controller/specs/pinmux.json)")
 
     # Cross-file IPC base parity (0x2218_0000)
     ipc_files = (
