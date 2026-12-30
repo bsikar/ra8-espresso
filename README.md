@@ -14,13 +14,6 @@ Pure-Zig dual-core **Renesas RA8D2** firmware and software simulator for the **G
 
 <img src="docs/architecture.svg" alt="ra8-espresso dual-core RA8D2 architecture: Cortex-M85 UI, network/OTA, and BLE scale stack; shared-SRAM IPC; Cortex-M33 60 Hz AC control and safety interlocks; Gaggia Classic E24 virtual twin in parts/ and emu/" width="100%">
 
-| Path | Role |
-| :--- | :--- |
-| `src/main.zig`, `src/cpu1_main.zig` | Cortex-M85 UI/IPC entry point (`cpu0`) and Cortex-M33 real-time AC control/safety core (`cpu1`) |
-| [`src/board/`](src/board/README.md) | RA8D2 memory map, linker scripts, `gaggia_e24` machine constants, and `m33/` safety/control drivers |
-| `src/apps/ui/`, `src/net/`, `src/ble/` | `1024x600` `ER-TFT070-6` dashboard, ESP32-C6 HTTP/WS/MQTT/OTA modules, and BLE scale Brew-by-Weight |
-| `src/plant/`, [`parts/`](parts/README.md), [`emu/`](emu/README.md) | Gaggia E24 physics model, virtual IC models, compiled-ELF E2E/fault-soak suites, `--web` UI, and MCP server |
-| `tests/`, `tools/`, `verify.zon` | Host unit/E2E suites, hygiene/parity gate (`tools/check_espresso_hygiene.py`), and EIL verification contract |
 
 See [`docs/architecture.md`](docs/architecture.md) for the memory map and hardware spec, [`docs/safety_invariants.md`](docs/safety_invariants.md) for thermal and electrical safety layers, and [`docs/bringup_and_debug.md`](docs/bringup_and_debug.md) for bring-up and debugging.
 
@@ -45,6 +38,8 @@ zig build web -Dwith-emu=true
 zig build mcp -Dwith-emu=true
 zig build mcp-http -Dwith-emu=true
 ```
+
+Part of the [RA8 ecosystem](https://github.com/search?q=user%3Absikar+topic%3Ara8&type=repositories).
 
 ## License
 
