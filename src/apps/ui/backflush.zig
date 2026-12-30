@@ -1,10 +1,9 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! 1-click Auto-Backflush state machine for the Gaggia Classic E24:
-//! 5 deterministic cycles of 10 s pressurize (pump ON, 3-way solenoid OPEN)
-//! followed by 5 s 3-way solenoid vent (pump OFF, solenoid CLOSED), with
-//! safe abort and progress telemetry for the 1024x600 dashboard.
+//! Guided Auto-Backflush (5 cycles of 10 s pressurize + 5 s 3-way solenoid vent)
+//! and low-temperature Descale (55-60 C soak & rinse) state machines for the
+//! Gaggia Classic E24 1024x600 dashboard.
 
 const std = @import("std");
 
@@ -18,7 +17,7 @@ pub const Phase = enum(u8) {
     pub fn label(self: Phase) []const u8 {
         return switch (self) {
             .idle => "IDLE",
-            .pressurizing => "PRESSURIZE",
+            .pressurizing => "PRESSURIZING",
             .venting => "VENTING",
             .complete => "COMPLETE",
             .aborted => "ABORTED",
@@ -75,7 +74,36 @@ pub const BackflushController = struct {
         return @intCast(@min(pct, 100));
     }
 
-    /// Advance backflush controller by `dt_ms` and return actuator states.
+    pub fn syncFromTelemetry(
+        self: *BackflushController,
+        m33_active: bool,
+        m33_cycle: u8,
+        elapsed_ms: u32,
+        solenoid_open: bool,
+    ) void {
+        if (!m33_active) {
+            if (self.isActive()) {
+                self.phase = if (self.current_cycle >= self.cfg.total_cycles) .complete else .idle;
+            }
+            return;
+        }
+        const cycle_ms = self.cfg.pressurize_ms + self.cfg.vent_ms;
+        self.total_elapsed_ms = @min(elapsed_ms, self.totalDurationMs());
+        const derived_cycle: u8 = if (m33_cycle >= 1 and m33_cycle <= self.cfg.total_cycles)
+            m33_cycle
+        else if (cycle_ms > 0)
+            @intCast(@min(self.cfg.total_cycles, @as(u32, 1) + (elapsed_ms / cycle_ms)))
+        else
+            1;
+        self.current_cycle = derived_cycle;
+        const within_cycle = if (cycle_ms > 0) elapsed_ms % cycle_ms else 0;
+        self.phase = if (solenoid_open or within_cycle < self.cfg.pressurize_ms) .pressurizing else .venting;
+        self.phase_elapsed_ms = if (self.phase == .pressurizing)
+            within_cycle
+        else
+            within_cycle -| self.cfg.pressurize_ms;
+    }
+
     pub fn tick(self: *BackflushController, dt_ms: u32) struct { pump_on: bool, solenoid_open: bool } {
         if (!self.isActive()) {
             return .{ .pump_on = false, .solenoid_open = false };
@@ -103,6 +131,69 @@ pub const BackflushController = struct {
     }
 };
 
+pub const DescalePhase = enum(u8) {
+    idle = 0,
+    heating_soak_temp = 1,
+    soaking = 2,
+    rinsing = 3,
+    complete = 4,
+    aborted = 5,
+
+    pub fn label(self: DescalePhase) []const u8 {
+        return switch (self) {
+            .idle => "IDLE",
+            .heating_soak_temp => "WARMING TO 58C",
+            .soaking => "SOAKING (58C)",
+            .rinsing => "FLUSHING / RINSE",
+            .complete => "DESCALE DONE",
+            .aborted => "ABORTED",
+        };
+    }
+};
+
+pub const DescaleController = struct {
+    pub const target_temp_c_x100: i32 = 5800;
+    pub const soak_duration_ms: u32 = 15 * 60 * 1000;
+    pub const rinse_duration_ms: u32 = 3 * 60 * 1000;
+
+    phase: DescalePhase = .idle,
+    elapsed_ms: u32 = 0,
+
+    pub fn start(self: *DescaleController) void {
+        self.phase = .heating_soak_temp;
+        self.elapsed_ms = 0;
+    }
+
+    pub fn abort(self: *DescaleController) void {
+        if (self.isActive()) self.phase = .aborted;
+    }
+
+    pub fn isActive(self: DescaleController) bool {
+        return self.phase == .heating_soak_temp or self.phase == .soaking or self.phase == .rinsing;
+    }
+
+    pub fn progressPercent(self: DescaleController) u8 {
+        if (self.phase == .complete) return 100;
+        const tot = soak_duration_ms + rinse_duration_ms;
+        return @intCast(@min(@as(u64, 100), (@as(u64, self.elapsed_ms) * 100) / tot));
+    }
+
+    pub fn syncFromTelemetry(self: *DescaleController, m33_descale_active: bool, temp_c_x100: i32, elapsed_ms: u32) void {
+        if (!m33_descale_active) {
+            if (self.isActive()) self.phase = .complete;
+            return;
+        }
+        self.elapsed_ms = elapsed_ms;
+        if (temp_c_x100 < 5400 and elapsed_ms < 60_000) {
+            self.phase = .heating_soak_temp;
+        } else if (elapsed_ms < soak_duration_ms) {
+            self.phase = .soaking;
+        } else {
+            self.phase = .rinsing;
+        }
+    }
+};
+
 test "Auto-Backflush completes 5 cycles of pressurize + vent and supports safe abort" {
     var bf = BackflushController{};
     bf.start();
@@ -122,4 +213,19 @@ test "Auto-Backflush completes 5 cycles of pressurize + vent and supports safe a
     try std.testing.expectEqual(Phase.aborted, bf.phase);
     const out = bf.tick(1000);
     try std.testing.expect(!out.pump_on and !out.solenoid_open);
+}
+
+test "BackflushController and DescaleController sync cleanly from M33 telemetry" {
+    var bf = BackflushController{};
+    bf.syncFromTelemetry(true, 3, 41_000, false);
+    try std.testing.expectEqual(@as(u8, 3), bf.current_cycle);
+    try std.testing.expectEqual(Phase.venting, bf.phase);
+    try std.testing.expect(bf.progressPercent() >= 50);
+
+    var ds = DescaleController{};
+    ds.start();
+    ds.syncFromTelemetry(true, 5800, 120_000);
+    try std.testing.expectEqual(DescalePhase.soaking, ds.phase);
+    ds.syncFromTelemetry(true, 5800, DescaleController.soak_duration_ms + 30_000);
+    try std.testing.expectEqual(DescalePhase.rinsing, ds.phase);
 }

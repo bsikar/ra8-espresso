@@ -2,8 +2,8 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap shared machine/network state model, bounded command queue,
-//! profile/schedule validation, and freestanding `StreamTransport` interface
-//! for `ra8-espresso` networking (`RA8FW-2086`, aligned with M33 `ESP1` IPC).
+//! canonical 4-profile & schedule validation, 20-shot history ring buffer,
+//! and freestanding `StreamTransport` interface aligned with M33 `ESP1` IPC.
 
 const std = @import("std");
 
@@ -11,9 +11,12 @@ pub const profile_count: usize = 4;
 pub const max_profile_name: usize = 24;
 pub const max_tz_len: usize = 48;
 pub const max_cmd_queue: usize = 16;
+pub const max_shot_history: usize = 20;
 
 pub const min_brew_temp_c_x100: i32 = 8500;
 pub const max_brew_temp_c_x100: i32 = 9800;
+pub const min_steam_temp_c_x100: i32 = 13500;
+pub const max_steam_temp_c_x100: i32 = 15000;
 pub const max_pressure_bar_x1000: u32 = 12000;
 
 pub const NetError = error{
@@ -30,8 +33,6 @@ pub const NetError = error{
     IoError,
 };
 
-/// Minimal freestanding byte-stream transport (backed by ESP32-C6 SPI/TCP
-/// socket on RA8D2 or `MemoryPipe` in host/E2E tests).
 pub const StreamTransport = struct {
     ctx: *anyopaque,
     readFn: *const fn (ctx: *anyopaque, buf: []u8) NetError!usize,
@@ -55,7 +56,6 @@ pub const StreamTransport = struct {
     }
 };
 
-/// Zero-heap bounded bidirectional byte pipe for deterministic host & E2E tests.
 pub fn MemoryPipe(comptime cap: usize) type {
     return struct {
         const Self = @This();
@@ -123,6 +123,9 @@ pub const MachineMode = enum(u8) {
     steaming = 4,
     backflush = 5,
     fault = 6,
+    cooldown = 7,
+    hot_water = 8,
+    descale = 9,
 
     pub fn asStr(self: MachineMode) []const u8 {
         return switch (self) {
@@ -133,6 +136,9 @@ pub const MachineMode = enum(u8) {
             .steaming => "steaming",
             .backflush => "backflush",
             .fault => "fault",
+            .cooldown => "cooldown",
+            .hot_water => "hot_water",
+            .descale => "descale",
         };
     }
 
@@ -158,8 +164,13 @@ pub const FaultFlags = struct {
     pub const poeg_tripped: u32 = 1 << 13;
     pub const wdt_missed: u32 = 1 << 14;
     pub const m85_ui_timeout: u32 = 1 << 15;
+    pub const rtd_detached: u32 = 1 << 16;
+    pub const over_pressure: u32 = 1 << 17;
+    pub const power_on_steam_latched: u32 = 1 << 18;
+    pub const empty_tank: u32 = 1 << 19;
 
-    pub const fatal_mask: u32 = 0x7FFF;
+    /// Aligned with M33 `hasCriticalFault` (bits 0..3, 5..9, 13..14, 16..17).
+    pub const fatal_mask: u32 = 0x0003_63EF;
 
     pub fn hasFatal(flags: u32) bool {
         return (flags & fatal_mask) != 0;
@@ -169,21 +180,27 @@ pub const FaultFlags = struct {
         if ((flags & dry_fire_dt_dt) != 0) return "dry_fire";
         if ((flags & over_temp) != 0) return "over_temp";
         if ((flags & heater_runaway) != 0) return "heater_runaway";
+        if ((flags & rtd_detached) != 0) return "rtd_detached";
+        if ((flags & over_pressure) != 0) return "over_pressure";
         if ((flags & rtd_open) != 0) return "rtd_open";
         if ((flags & rtd_short) != 0) return "rtd_short";
         if ((flags & rtd_oor) != 0) return "rtd_oor";
         if ((flags & rtd_spi_fail) != 0) return "rtd_spi_fail";
-        if ((flags & pressure_fault) != 0) return "pressure_fault";
         if ((flags & zc_missing) != 0) return "zc_missing";
+        if ((flags & zc_freq_oor) != 0) return "zc_freq_oor";
         if ((flags & poeg_tripped) != 0) return "poeg_tripped";
         if ((flags & wdt_missed) != 0) return "wdt_missed";
+        if ((flags & pressure_fault) != 0) return "pressure_fault";
+        if ((flags & bldc_stall) != 0) return "bldc_stall";
+        if ((flags & empty_tank) != 0) return "empty_tank";
         if ((flags & shot_timeout) != 0) return "shot_timeout";
+        if ((flags & power_on_brew_latched) != 0) return "power_on_brew_latched";
+        if ((flags & power_on_steam_latched) != 0) return "power_on_steam_latched";
         if ((flags & m85_ui_timeout) != 0) return "m85_ui_timeout";
         return "none";
     }
 };
 
-/// Matches `ESP1` IPC `ScheduleDay` byte-for-byte.
 pub const ScheduleDay = extern struct {
     enabled: u8 = 0,
     hour: u8 = 6,
@@ -204,9 +221,11 @@ pub const ProfileSpec = struct {
     name_len: u8 = 0,
     brew_temp_c_x100: i32 = 9300,
     peak_pressure_mbar: u32 = 9000,
+    end_pressure_mbar: u32 = 9000,
     preinfuse_s: u16 = 4,
+    bloom_s: u16 = 0,
     target_yield_g_x10: u16 = 360,
-    target_time_s: u16 = 28,
+    target_time_s: u16 = 30,
 
     pub fn init(
         name: []const u8,
@@ -216,10 +235,34 @@ pub const ProfileSpec = struct {
         target_yield_g_x10: u16,
         target_time_s: u16,
     ) ProfileSpec {
+        return initFull(
+            name,
+            brew_temp_c_x100,
+            peak_pressure_mbar,
+            peak_pressure_mbar,
+            preinfuse_s,
+            0,
+            target_yield_g_x10,
+            target_time_s,
+        );
+    }
+
+    pub fn initFull(
+        name: []const u8,
+        brew_temp_c_x100: i32,
+        peak_pressure_mbar: u32,
+        end_pressure_mbar: u32,
+        preinfuse_s: u16,
+        bloom_s: u16,
+        target_yield_g_x10: u16,
+        target_time_s: u16,
+    ) ProfileSpec {
         var p: ProfileSpec = .{
             .brew_temp_c_x100 = brew_temp_c_x100,
             .peak_pressure_mbar = peak_pressure_mbar,
+            .end_pressure_mbar = end_pressure_mbar,
             .preinfuse_s = preinfuse_s,
+            .bloom_s = bloom_s,
             .target_yield_g_x10 = target_yield_g_x10,
             .target_time_s = target_time_s,
         };
@@ -241,24 +284,36 @@ pub const ProfileSpec = struct {
         if (self.brew_temp_c_x100 < min_brew_temp_c_x100 or
             self.brew_temp_c_x100 > max_brew_temp_c_x100) return false;
         if (self.peak_pressure_mbar > max_pressure_bar_x1000) return false;
-        if (self.preinfuse_s > 30) return false;
+        if (self.end_pressure_mbar > self.peak_pressure_mbar) return false;
+        if (self.preinfuse_s > 30 or self.bloom_s > 30) return false;
         if (self.target_yield_g_x10 < 100 or self.target_yield_g_x10 > 1200) return false;
         if (self.target_time_s < 8 or self.target_time_s > 90) return false;
         return true;
     }
 };
 
+pub const ShotRecord = struct {
+    profile_id: u8 = 0,
+    elapsed_ms: u32 = 0,
+    weight_g_x10: u16 = 0,
+    peak_pressure_mbar: u32 = 0,
+    avg_temp_c_x100: i32 = 9300,
+    epoch_utc: i64 = 0,
+};
+
 pub const TelemetrySnapshot = struct {
     mode: MachineMode = .standby,
     temp_c_x100: i32 = 2400,
     target_temp_c_x100: i32 = 9300,
+    steam_temp_c_x100: i32 = 14800,
     pressure_bar_x1000: u32 = 0,
     flow_ml_s_x100: u32 = 0,
     weight_g_x10: i32 = 0,
     shot_elapsed_ms: u32 = 0,
     active_profile_id: u8 = 0,
     fault_flags: u32 = 0,
-    rtc_epoch_utc: i64 = 1_767_225_600, // 2026-01-01T00:00:00Z
+    relay_closed: bool = false,
+    rtc_epoch_utc: i64 = 1_767_225_600,
 };
 
 pub const CommandKind = enum(u8) {
@@ -270,6 +325,10 @@ pub const CommandKind = enum(u8) {
     start_backflush,
     stop_shot,
     clear_fault,
+    update_schedule,
+    tare_scale,
+    start_descale,
+    set_steam_temp,
 };
 
 pub const Command = struct {
@@ -289,6 +348,10 @@ pub const EspressoNetState = struct {
     cmd_queue: [max_cmd_queue]Command = undefined,
     cmd_head: usize = 0,
     cmd_count: usize = 0,
+
+    shots: [max_shot_history]ShotRecord = @splat(.{}),
+    shot_head: usize = 0,
+    shot_count: usize = 0,
 
     pub fn init() EspressoNetState {
         var st: EspressoNetState = .{};
@@ -327,6 +390,22 @@ pub const EspressoNetState = struct {
         return cmd;
     }
 
+    pub fn recordShot(self: *EspressoNetState, rec: ShotRecord) void {
+        if (self.shot_count < max_shot_history) {
+            const idx = (self.shot_head + self.shot_count) % max_shot_history;
+            self.shots[idx] = rec;
+            self.shot_count += 1;
+        } else {
+            self.shots[self.shot_head] = rec;
+            self.shot_head = (self.shot_head + 1) % max_shot_history;
+        }
+    }
+
+    pub fn getShot(self: *const EspressoNetState, idx: usize) ?ShotRecord {
+        if (idx >= self.shot_count) return null;
+        return self.shots[(self.shot_head + idx) % max_shot_history];
+    }
+
     pub fn setProfile(self: *EspressoNetState, index: usize, spec: ProfileSpec) bool {
         if (index >= profile_count or !spec.isValid()) return false;
         self.profiles[index] = spec;
@@ -341,55 +420,86 @@ pub const EspressoNetState = struct {
 
     pub fn setTargetTempX100(self: *EspressoNetState, temp_x100: i32) bool {
         if (temp_x100 < min_brew_temp_c_x100 or temp_x100 > max_brew_temp_c_x100) return false;
+        if (!self.pushCommand(.{ .kind = .set_target_temp, .arg_i32 = temp_x100 })) return false;
         self.telemetry.target_temp_c_x100 = temp_x100;
-        _ = self.pushCommand(.{ .kind = .set_target_temp, .arg_i32 = temp_x100 });
+        return true;
+    }
+
+    pub fn setSteamTempX100(self: *EspressoNetState, temp_x100: i32) bool {
+        if (temp_x100 < min_steam_temp_c_x100 or temp_x100 > max_steam_temp_c_x100) return false;
+        if (!self.pushCommand(.{ .kind = .set_steam_temp, .arg_i32 = temp_x100 })) return false;
+        self.telemetry.steam_temp_c_x100 = temp_x100;
+        return true;
+    }
+
+    /// Always allows powering OFF (`on == false`) even during fatal faults!
+    pub fn trySetPower(self: *EspressoNetState, on: bool) bool {
+        if (on and FaultFlags.hasFatal(self.telemetry.fault_flags)) return false;
+        if (!self.pushCommand(.{ .kind = .set_power, .arg_i32 = if (on) 1 else 0 })) return false;
+        self.telemetry.mode = if (on) .preheat else .standby;
         return true;
     }
 
     pub fn setPower(self: *EspressoNetState, on: bool) void {
-        if (FaultFlags.hasFatal(self.telemetry.fault_flags)) return;
-        self.telemetry.mode = if (on) .preheat else .standby;
-        _ = self.pushCommand(.{ .kind = .set_power, .arg_i32 = if (on) 1 else 0 });
+        _ = self.trySetPower(on);
     }
 };
 
+/// Canonical 4 profiles (identical across M33, UI, and Web API).
 pub fn defaultProfiles() [profile_count]ProfileSpec {
     return .{
-        ProfileSpec.init("9-Bar Flat", 9300, 9000, 4, 360, 28),
-        ProfileSpec.init("Blooming", 9300, 9000, 10, 420, 34),
-        ProfileSpec.init("Londinium", 9300, 8500, 6, 400, 32),
-        ProfileSpec.init("Turbo", 9200, 6000, 2, 480, 16),
+        ProfileSpec.initFull("9-Bar Flat", 9300, 9000, 9000, 4, 0, 360, 30),
+        ProfileSpec.initFull("Blooming", 9350, 8500, 6000, 4, 8, 420, 36),
+        ProfileSpec.initFull("Londinium", 9300, 9000, 5000, 5, 0, 380, 32),
+        ProfileSpec.initFull("Turbo", 9150, 6000, 5500, 2, 0, 480, 18),
     };
 }
 
 pub fn defaultSchedule() [7]ScheduleDay {
     return .{
-        .{ .enabled = 0, .hour = 7, .minute = 30 }, // Sun
-        .{ .enabled = 1, .hour = 6, .minute = 30 }, // Mon
-        .{ .enabled = 1, .hour = 6, .minute = 30 }, // Tue
-        .{ .enabled = 1, .hour = 6, .minute = 30 }, // Wed
-        .{ .enabled = 1, .hour = 6, .minute = 30 }, // Thu
-        .{ .enabled = 1, .hour = 6, .minute = 30 }, // Fri
-        .{ .enabled = 0, .hour = 7, .minute = 30 }, // Sat
+        .{ .enabled = 0, .hour = 7, .minute = 30 },
+        .{ .enabled = 1, .hour = 6, .minute = 30 },
+        .{ .enabled = 1, .hour = 6, .minute = 30 },
+        .{ .enabled = 1, .hour = 6, .minute = 30 },
+        .{ .enabled = 1, .hour = 6, .minute = 30 },
+        .{ .enabled = 1, .hour = 6, .minute = 30 },
+        .{ .enabled = 0, .hour = 7, .minute = 30 },
     };
 }
 
-test "EspressoNetState validates profiles, temp bounds, and FIFO command queue" {
+test "EspressoNetState validates canonical profiles, allows power-off during fault, and records shot history" {
     var st = EspressoNetState.init();
     try std.testing.expectEqualStrings("EST5EDT,M3.2.0,M11.1.0", st.tzSlice());
+    try std.testing.expectEqual(@as(i32, 9350), st.profiles[1].brew_temp_c_x100);
+    try std.testing.expectEqual(@as(u16, 8), st.profiles[1].bloom_s);
+    try std.testing.expectEqual(@as(u32, 5000), st.profiles[2].end_pressure_mbar);
+    try std.testing.expectEqual(@as(i32, 9150), st.profiles[3].brew_temp_c_x100);
+
     try std.testing.expect(!st.setTargetTempX100(7000));
     try std.testing.expect(!st.setTargetTempX100(10500));
     try std.testing.expect(st.setTargetTempX100(9350));
     st.setPower(true);
     try std.testing.expectEqual(MachineMode.preheat, st.telemetry.mode);
 
-    const c1 = st.popCommand() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(CommandKind.set_target_temp, c1.kind);
-    try std.testing.expectEqual(@as(i32, 9350), c1.arg_i32);
-    const c2 = st.popCommand() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(CommandKind.set_power, c2.kind);
-    try std.testing.expectEqual(@as(i32, 1), c2.arg_i32);
-    try std.testing.expectEqual(@as(?Command, null), st.popCommand());
+    // Fatal fault blocks power ON, but MUST still allow power OFF (standby)!
+    st.telemetry.fault_flags = FaultFlags.dry_fire_dt_dt;
+    try std.testing.expect(!st.trySetPower(true));
+    try std.testing.expect(st.trySetPower(false));
+    try std.testing.expectEqual(MachineMode.standby, st.telemetry.mode);
+
+    // Every fault flag produces a non-"none" code.
+    try std.testing.expectEqualStrings("zc_freq_oor", FaultFlags.primaryCode(FaultFlags.zc_freq_oor));
+    try std.testing.expectEqualStrings("power_on_brew_latched", FaultFlags.primaryCode(FaultFlags.power_on_brew_latched));
+    try std.testing.expectEqualStrings("power_on_steam_latched", FaultFlags.primaryCode(FaultFlags.power_on_steam_latched));
+    try std.testing.expectEqualStrings("empty_tank", FaultFlags.primaryCode(FaultFlags.empty_tank));
+
+    // Shot history ring buffer wraps cleanly at max_shot_history.
+    var i: usize = 0;
+    while (i < 24) : (i += 1) {
+        st.recordShot(.{ .profile_id = 1, .elapsed_ms = @intCast(25_000 + i * 100), .weight_g_x10 = 420 });
+    }
+    try std.testing.expectEqual(max_shot_history, st.shot_count);
+    try std.testing.expectEqual(@as(u32, 25_400), st.getShot(0).?.elapsed_ms);
 }
 
 test "MemoryPipe round-trips bytes with zero heap allocation" {

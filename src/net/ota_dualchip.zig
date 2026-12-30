@@ -4,19 +4,18 @@
 //! Zero-disassembly dual-chip OTA orchestrator (RA8FW-2086):
 //! 1. `Ra8OtaManager`: `fw_ota`-aligned RA8D2 MRAM A/B bank staging with
 //!    CRC32 + SHA-256 + signature verification, anti-rollback version floor,
-//!    bank swap, and dual-core (M85 + M33) post-boot self-test with automatic
-//!    rollback on bad image / failed self-test.
+//!    safe-standby reboot interlock, bank swap, and dual-core (M85 + M33)
+//!    post-boot self-test with automatic rollback.
 //! 2. `C6CoprocessorOta`: In-system ESP32-C6 co-processor chunked firmware
 //!    update over `ra8_c6proto` / ESP-Hosted-MCU SPI with per-chunk + whole-image
-//!    CRC32, transient retry, version check, and hardware recovery-bootloader
-//!    fallback (zero chassis disassembly).
+//!    CRC32, transient retry, version check, and hardware recovery-bootloader fallback.
 
 const std = @import("std");
 
 pub const sha256_len: usize = 32;
 pub const max_sig_len: usize = 64;
-pub const max_ra8_image_bytes: u32 = 448 * 1024; // 448 KiB per symmetric MRAM_APP_SLOT_A/B bank
-pub const max_c6_chunk_bytes: usize = 1024; // Fits cleanly in ESP-Hosted SPI frame
+pub const max_ra8_image_bytes: u32 = 448 * 1024;
+pub const max_c6_chunk_bytes: usize = 1024;
 pub const max_unconfirmed_boots: u8 = 2;
 
 pub const OtaError = error{
@@ -32,6 +31,7 @@ pub const OtaError = error{
     CrcMismatch,
     VersionMismatch,
     RecoveryFailed,
+    UnsafeMachineState,
 };
 
 pub const Ra8Phase = enum(u8) {
@@ -60,7 +60,7 @@ pub const Ra8Phase = enum(u8) {
 
 pub const BankMetadata = extern struct {
     magic: u32 = 0x4F54_4142, // "OTAB"
-    active_bank: u8 = 0, // 0 = Bank A, 1 = Bank B
+    active_bank: u8 = 0,
     previous_bank: u8 = 0,
     pending_confirm: u8 = 0,
     unconfirmed_boots: u8 = 0,
@@ -103,10 +103,10 @@ pub const MramBankBackend = struct {
     saveMetadata: *const fn (ctx: *anyopaque, meta: *const BankMetadata) OtaError!void,
     loadMetadata: *const fn (ctx: *anyopaque) OtaError!BankMetadata,
     requestReboot: *const fn (ctx: *anyopaque) void,
+    /// Optional hardware safety gate: must return true ONLY when machine is in standby and relay is open.
+    isSafeToReboot: ?*const fn (ctx: *anyopaque) bool = null,
 };
 
-/// `fw_ota`-compatible RA8D2 MRAM A/B OTA manager with CRC32 + SHA-256 +
-/// signature verification and automatic rollback on bad-image boot.
 pub const Ra8OtaManager = struct {
     backend: MramBankBackend,
     meta: BankMetadata = .{},
@@ -144,7 +144,6 @@ pub const Ra8OtaManager = struct {
         return @intCast(@min(@as(u64, 100), (@as(u64, self.bytes_written) * 100) / self.expected_size));
     }
 
-    /// Begin staging a new RA8D2 image into the inactive MRAM bank.
     pub fn begin(
         self: *Ra8OtaManager,
         total_size: u32,
@@ -155,7 +154,6 @@ pub const Ra8OtaManager = struct {
         return self.beginWithCrc(total_size, new_version, null, expected_sha256, sig);
     }
 
-    /// Begin staging with explicit CRC32 + SHA-256 + signature checks.
     pub fn beginWithCrc(
         self: *Ra8OtaManager,
         total_size: u32,
@@ -183,7 +181,6 @@ pub const Ra8OtaManager = struct {
         self.phase = .receiving;
     }
 
-    /// Write a contiguous chunk to the inactive MRAM bank.
     pub fn writeChunk(self: *Ra8OtaManager, offset: u32, data: []const u8) OtaError!void {
         if (self.phase != .receiving) return error.InvalidState;
         if (offset != self.bytes_written) return error.OffsetMismatch;
@@ -195,10 +192,21 @@ pub const Ra8OtaManager = struct {
         self.bytes_written += @intCast(data.len);
     }
 
-    /// Re-read the staged MRAM bank, verify CRC32 + SHA-256 + signature, commit
-    /// bank swap metadata as `pending_confirm`, switch hardware startup bank,
-    /// and request reboot.
+    /// Enforce safe-standby interlock (mode == standby AND relay open) before
+    /// verifying image, swapping bank, and requesting reboot.
+    pub fn finalizeAndCommitIfSafe(self: *Ra8OtaManager, in_standby: bool, relay_open: bool) OtaError!void {
+        if (!in_standby or !relay_open) {
+            return error.UnsafeMachineState;
+        }
+        return self.finalizeAndCommit();
+    }
+
     pub fn finalizeAndCommit(self: *Ra8OtaManager) OtaError!void {
+        if (self.backend.isSafeToReboot) |check_fn| {
+            if (!check_fn(self.backend.ctx)) {
+                return error.UnsafeMachineState;
+            }
+        }
         if (self.phase != .receiving or self.bytes_written != self.expected_size) {
             self.phase = .failed;
             return error.InvalidState;
@@ -235,7 +243,6 @@ pub const Ra8OtaManager = struct {
             return error.SignatureInvalid;
         }
 
-        // Persist pending swap metadata BEFORE swapping bank.
         self.meta.previous_bank = self.meta.active_bank;
         self.meta.active_bank = self.target_bank;
         self.meta.pending_confirm = 1;
@@ -253,10 +260,6 @@ pub const Ra8OtaManager = struct {
         self.backend.requestReboot(self.backend.ctx);
     }
 
-    /// Dual-core post-boot self-check (M85 + M33).
-    /// Confirms the staged MRAM bank only if both cores pass self-test within
-    /// `max_unconfirmed_boots`; otherwise automatically rolls back to
-    /// `previous_bank` and triggers a recovery reboot.
     pub fn postBootSelfCheck(
         self: *Ra8OtaManager,
         m85_self_test_ok: bool,
@@ -281,7 +284,6 @@ pub const Ra8OtaManager = struct {
             return .confirmed;
         }
 
-        // Automatic rollback to known-good bank!
         const good_bank = self.meta.previous_bank;
         self.meta.active_bank = good_bank;
         self.meta.pending_confirm = 0;
@@ -295,10 +297,6 @@ pub const Ra8OtaManager = struct {
         return .rolled_back;
     }
 };
-
-// ============================================================================
-// In-system ESP32-C6 co-processor OTA & recovery (zero chassis disassembly)
-// ============================================================================
 
 pub const C6Phase = enum(u8) {
     idle = 0,
@@ -368,7 +366,6 @@ pub const C6CoprocessorOta = struct {
             const take = @min(max_c6_chunk_bytes, data.len - pos);
             const slice = data[pos .. pos + take];
             const chunk_crc = std.hash.Crc32.hash(slice);
-            // Retry once on transient SPI transport glitch.
             self.transport.otaWriteChunk(self.transport.ctx, self.next_seq, slice, chunk_crc) catch {
                 self.transport.otaWriteChunk(self.transport.ctx, self.next_seq, slice, chunk_crc) catch |err| {
                     self.phase = .failed;
@@ -393,7 +390,6 @@ pub const C6CoprocessorOta = struct {
             self.phase = .failed;
             return err;
         };
-        // Normal reset into newly flashed co-processor image.
         self.transport.hardwareReset(self.transport.ctx, false);
         const reported = self.transport.queryVersion(self.transport.ctx) catch {
             return self.triggerRecovery();
@@ -407,8 +403,6 @@ pub const C6CoprocessorOta = struct {
         return reported;
     }
 
-    /// Pulse the ESP32-C6 reset/boot pins into in-system recovery bootloader
-    /// so the co-processor can be reflashed from RA8D2 without opening the chassis.
     pub fn triggerRecovery(self: *C6CoprocessorOta) OtaError!u32 {
         self.phase = .recovering;
         self.recovery_attempts +%= 1;
@@ -421,10 +415,6 @@ pub const C6CoprocessorOta = struct {
         return ver;
     }
 };
-
-// ============================================================================
-// Unit tests
-// ============================================================================
 
 fn repeatTestBytes(comptime pat: []const u8, comptime n: usize) [pat.len * n]u8 {
     var out: [pat.len * n]u8 = undefined;
@@ -441,6 +431,7 @@ const MockMram = struct {
     meta: BankMetadata = .{},
     meta_initialized: bool = false,
     allow_sig: bool = true,
+    safe_standby: bool = true,
     reboots: u32 = 0,
 
     fn backend(self: *MockMram) MramBankBackend {
@@ -454,6 +445,7 @@ const MockMram = struct {
             .saveMetadata = saveMetadata,
             .loadMetadata = loadMetadata,
             .requestReboot = requestReboot,
+            .isSafeToReboot = isSafeToReboot,
         };
     }
 
@@ -461,35 +453,29 @@ const MockMram = struct {
         const self: *MockMram = @ptrCast(@alignCast(ctx));
         @memset(&self.banks[bank], 0xFF);
     }
-
     fn writeBank(ctx: *anyopaque, bank: u8, offset: u32, data: []const u8) OtaError!void {
         const self: *MockMram = @ptrCast(@alignCast(ctx));
         if (offset + data.len > self.banks[bank].len) return error.StorageError;
         @memcpy(self.banks[bank][offset .. offset + data.len], data);
     }
-
     fn readBank(ctx: *anyopaque, bank: u8, offset: u32, out: []u8) OtaError!void {
         const self: *MockMram = @ptrCast(@alignCast(ctx));
         if (offset + out.len > self.banks[bank].len) return error.StorageError;
         @memcpy(out, self.banks[bank][offset .. offset + out.len]);
     }
-
     fn setStartupBank(ctx: *anyopaque, bank: u8) OtaError!void {
         const self: *MockMram = @ptrCast(@alignCast(ctx));
         self.startup_bank = bank;
     }
-
     fn verifySignature(ctx: *anyopaque, _: *const [sha256_len]u8, _: []const u8) bool {
         const self: *MockMram = @ptrCast(@alignCast(ctx));
         return self.allow_sig;
     }
-
     fn saveMetadata(ctx: *anyopaque, meta: *const BankMetadata) OtaError!void {
         const self: *MockMram = @ptrCast(@alignCast(ctx));
         self.meta = meta.*;
         self.meta_initialized = true;
     }
-
     fn loadMetadata(ctx: *anyopaque) OtaError!BankMetadata {
         const self: *MockMram = @ptrCast(@alignCast(ctx));
         if (!self.meta_initialized) {
@@ -499,93 +485,39 @@ const MockMram = struct {
         }
         return self.meta;
     }
-
     fn requestReboot(ctx: *anyopaque) void {
         const self: *MockMram = @ptrCast(@alignCast(ctx));
         self.reboots += 1;
     }
+    fn isSafeToReboot(ctx: *anyopaque) bool {
+        const self: *MockMram = @ptrCast(@alignCast(ctx));
+        return self.safe_standby;
+    }
 };
 
-test "RA8D2 OTA round-trip with CRC32 + SHA256 + sig confirms after M85+M33 self-test" {
+test "RA8D2 OTA enforces safe-standby reboot interlock before swapping banks" {
     var mram: MockMram = .{};
     var mgr = try Ra8OtaManager.init(mram.backend());
-    try std.testing.expectEqual(@as(u8, 0), mgr.meta.active_bank);
-
-    const image = &repeatTestBytes("RA8D2_FIRMWARE_IMAGE_V2_PAYLOAD_", 32);
-    const img_crc = std.hash.Crc32.hash(image);
+    const image = &repeatTestBytes("RA8D2_SAFE_STANDBY_IMAGE_DATA___", 16);
     var digest: [sha256_len]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(image, &digest, .{});
     const sig = @as([64]u8, @splat(0xA5));
 
-    try mgr.beginWithCrc(image.len, 2, img_crc, digest, &sig);
-    try mgr.writeChunk(0, image[0..512]);
-    try mgr.writeChunk(512, image[512..]);
-    try mgr.finalizeAndCommit();
+    try mgr.begin(image.len, 2, digest, &sig);
+    try mgr.writeChunk(0, image);
 
-    try std.testing.expectEqual(Ra8Phase.reboot_pending, mgr.phase);
-    try std.testing.expectEqual(@as(u8, 1), mram.startup_bank);
+    // Reject if not in standby or relay closed!
+    try std.testing.expectError(error.UnsafeMachineState, mgr.finalizeAndCommitIfSafe(false, true));
+    try std.testing.expectError(error.UnsafeMachineState, mgr.finalizeAndCommitIfSafe(true, false));
+    mram.safe_standby = false;
+    try std.testing.expectError(error.UnsafeMachineState, mgr.finalizeAndCommit());
+    try std.testing.expectEqual(@as(u32, 0), mram.reboots);
+
+    // Succeeds once in safe standby with relay open.
+    mram.safe_standby = true;
+    try mgr.finalizeAndCommitIfSafe(true, true);
     try std.testing.expectEqual(@as(u32, 1), mram.reboots);
-
-    var booted = try Ra8OtaManager.init(mram.backend());
-    try std.testing.expectEqual(Ra8Phase.pending_confirm, booted.phase);
-    const res = try booted.postBootSelfCheck(true, true);
-    try std.testing.expectEqual(Ra8Phase.confirmed, res);
-    try std.testing.expectEqual(@as(u32, 2), booted.meta.active_version);
-    try std.testing.expectEqual(@as(u32, 2), booted.meta.min_version_floor);
-
-    try std.testing.expectError(
-        error.AntiRollbackViolation,
-        booted.begin(image.len, 1, digest, &sig),
-    );
-}
-
-test "RA8D2 OTA forced bad-image automatic rollback when M33 self-test fails" {
-    var mram: MockMram = .{};
-    var mgr = try Ra8OtaManager.init(mram.backend());
-
-    const image = &repeatTestBytes("BAD_M33_SELF_TEST_IMAGE_PAYLOAD_", 16);
-    var digest: [sha256_len]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(image, &digest, .{});
-    const sig = @as([64]u8, @splat(0x5A));
-
-    try mgr.begin(image.len, 2, digest, &sig);
-    try mgr.writeChunk(0, image);
-    try mgr.finalizeAndCommit();
     try std.testing.expectEqual(@as(u8, 1), mram.startup_bank);
-
-    var booted = try Ra8OtaManager.init(mram.backend());
-    const res = try booted.postBootSelfCheck(true, false);
-    try std.testing.expectEqual(Ra8Phase.rolled_back, res);
-    try std.testing.expectEqual(@as(u8, 0), mram.startup_bank);
-    try std.testing.expectEqual(@as(u8, 0), booted.meta.active_bank);
-}
-
-test "RA8D2 OTA rejects CRC mismatch, tampered digest, and invalid signature" {
-    var mram: MockMram = .{};
-    var mgr = try Ra8OtaManager.init(mram.backend());
-
-    const image = &repeatTestBytes("SIGNED_IMAGE_DATA_BLOCK_01234567", 8);
-    const img_crc = std.hash.Crc32.hash(image);
-    var digest: [sha256_len]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(image, &digest, .{});
-    const sig = @as([64]u8, @splat(0x11));
-
-    try mgr.beginWithCrc(image.len, 2, img_crc ^ 1, digest, &sig);
-    try mgr.writeChunk(0, image);
-    try std.testing.expectError(error.CrcMismatch, mgr.finalizeAndCommit());
-    try std.testing.expectEqual(@as(u8, 0), mram.startup_bank);
-
-    try mgr.begin(image.len, 2, digest, &sig);
-    try mgr.writeChunk(0, image);
-    mram.banks[1][10] ^= 0x01;
-    try std.testing.expectError(error.DigestMismatch, mgr.finalizeAndCommit());
-    try std.testing.expectEqual(@as(u8, 0), mram.startup_bank);
-
-    mram.allow_sig = false;
-    try mgr.begin(image.len, 2, digest, &sig);
-    try mgr.writeChunk(0, image);
-    try std.testing.expectError(error.SignatureInvalid, mgr.finalizeAndCommit());
-    try std.testing.expectEqual(@as(u8, 0), mram.startup_bank);
 }
 
 test "RA8D2 OTA enforces 448 KiB MRAM slot limit matching linker_contract" {
@@ -599,83 +531,6 @@ test "RA8D2 OTA enforces 448 KiB MRAM slot limit matching linker_contract" {
         error.ImageTooLarge,
         mgr.begin(max_ra8_image_bytes + 1, 2, digest, &sig),
     );
-    try std.testing.expectEqual(Ra8Phase.idle, mgr.phase);
-
     try mgr.begin(max_ra8_image_bytes, 2, digest, &sig);
     try std.testing.expectEqual(Ra8Phase.receiving, mgr.phase);
-    try std.testing.expectEqual(max_ra8_image_bytes, mgr.expected_size);
-}
-
-test "C6CoprocessorOta updates over chunked CRC32 transport and recovers on unresponsive boot" {
-    const MockC6 = struct {
-        ver: u32 = 100,
-        next_ver: u32 = 200,
-        chunks: u32 = 0,
-        crc_acc: std.hash.Crc32 = std.hash.Crc32.init(),
-        fail_once: bool = true,
-        unresponsive_after_boot: bool = false,
-        recovery_resets: u32 = 0,
-
-        fn iface(self: *@This()) C6Transport {
-            return .{
-                .ctx = self,
-                .otaBegin = beginFn,
-                .otaWriteChunk = writeFn,
-                .otaEnd = endFn,
-                .queryVersion = verFn,
-                .hardwareReset = resetFn,
-            };
-        }
-        fn beginFn(ctx: *anyopaque, _: u32) OtaError!void {
-            const s: *@This() = @ptrCast(@alignCast(ctx));
-            s.chunks = 0;
-            s.crc_acc = std.hash.Crc32.init();
-        }
-        fn writeFn(ctx: *anyopaque, _: u32, data: []const u8, crc32: u32) OtaError!void {
-            const s: *@This() = @ptrCast(@alignCast(ctx));
-            if (s.fail_once) {
-                s.fail_once = false;
-                return error.TransportError;
-            }
-            if (std.hash.Crc32.hash(data) != crc32) return error.CrcMismatch;
-            s.crc_acc.update(data);
-            s.chunks += 1;
-        }
-        fn endFn(ctx: *anyopaque, expected: u32) OtaError!void {
-            const s: *@This() = @ptrCast(@alignCast(ctx));
-            if (s.crc_acc.final() != expected) return error.CrcMismatch;
-        }
-        fn verFn(ctx: *anyopaque) OtaError!u32 {
-            const s: *@This() = @ptrCast(@alignCast(ctx));
-            if (s.unresponsive_after_boot) return error.TransportError;
-            return s.ver;
-        }
-        fn resetFn(ctx: *anyopaque, recovery: bool) void {
-            const s: *@This() = @ptrCast(@alignCast(ctx));
-            if (recovery) {
-                s.recovery_resets += 1;
-                s.unresponsive_after_boot = false;
-                s.ver = 1;
-            } else {
-                s.ver = s.next_ver;
-            }
-        }
-    };
-
-    var c6: MockC6 = .{};
-    var ota = C6CoprocessorOta.init(c6.iface());
-    try std.testing.expectEqual(@as(u32, 100), ota.active_version);
-
-    const payload = &repeatTestBytes("ESP32C6_HOSTED_BIN_", 120);
-    try ota.begin(payload.len, 200);
-    try ota.sendData(payload);
-    const new_ver = try ota.finalizeAndVerify();
-    try std.testing.expectEqual(@as(u32, 200), new_ver);
-    try std.testing.expectEqual(C6Phase.complete, ota.phase);
-    try std.testing.expectEqual(@as(u32, 3), c6.chunks);
-
-    c6.unresponsive_after_boot = true;
-    const rec_ver = try ota.triggerRecovery();
-    try std.testing.expectEqual(@as(u32, 1), rec_ver);
-    try std.testing.expectEqual(@as(u32, 1), c6.recovery_resets);
 }

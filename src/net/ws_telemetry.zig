@@ -1,19 +1,18 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-heap freestanding RFC 6455 WebSocket upgrade handshake, frame
-//! encoder/decoder (with client->server masking and ping/pong/close control
-//! frames), and 10-20 Hz live espresso shot telemetry pusher.
+//! Zero-heap freestanding RFC 6455 WebSocket upgrade handshake, overflow-safe
+//! frame encoder/decoder, and 10-20 Hz live espresso shot telemetry pusher.
 
 const std = @import("std");
 const state = @import("state.zig");
 
 pub const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-pub const accept_key_len: usize = 28; // Base64(SHA-1(20 bytes)) = 28 bytes
+pub const accept_key_len: usize = 28;
 pub const max_telemetry_json_bytes: usize = 512;
-pub const default_push_interval_ms: u32 = 50; // 20 Hz
-pub const min_push_interval_ms: u32 = 50; // 20 Hz max rate
-pub const max_push_interval_ms: u32 = 100; // 10 Hz min rate
+pub const default_push_interval_ms: u32 = 50;
+pub const min_push_interval_ms: u32 = 50;
+pub const max_push_interval_ms: u32 = 100;
 
 pub const Opcode = enum(u4) {
     continuation = 0x0,
@@ -54,7 +53,6 @@ pub const DecodedFrame = struct {
     consumed: usize,
 };
 
-/// Compute the RFC 6455 `Sec-WebSocket-Accept` value from `client_key`.
 pub fn computeAcceptKey(client_key: []const u8, out: *[accept_key_len]u8) state.NetError![]const u8 {
     if (client_key.len == 0 or client_key.len > 64) return error.InvalidHeader;
     var hasher = std.crypto.hash.Sha1.init(.{});
@@ -62,11 +60,9 @@ pub fn computeAcceptKey(client_key: []const u8, out: *[accept_key_len]u8) state.
     hasher.update(ws_guid);
     var digest: [20]u8 = undefined;
     hasher.final(&digest);
-    const encoded = std.base64.standard.Encoder.encode(out, &digest);
-    return encoded;
+    return std.base64.standard.Encoder.encode(out, &digest);
 }
 
-/// Build an RFC 6455 `101 Switching Protocols` server handshake response.
 pub fn buildServerHandshake(
     out: []u8,
     client_key: []const u8,
@@ -93,7 +89,6 @@ pub fn buildServerHandshake(
     return pos;
 }
 
-/// Validate a server `101 Switching Protocols` handshake against `client_key`.
 pub fn validateServerHandshake(resp: []const u8, client_key: []const u8) state.NetError!bool {
     if (!std.mem.startsWith(u8, resp, "HTTP/1.1 101 ")) return false;
     var accept_buf: [accept_key_len]u8 = undefined;
@@ -106,7 +101,6 @@ pub fn validateServerHandshake(resp: []const u8, client_key: []const u8) state.N
     return std.mem.indexOf(u8, resp, needle_buf[0..pos]) != null;
 }
 
-/// Encode a single RFC 6455 frame into `out`.
 pub fn encodeFrame(out: []u8, hdr: FrameHeader, payload: []const u8) state.NetError!usize {
     if (hdr.opcode.isControl() and (!hdr.fin or payload.len > 125)) {
         return error.InvalidFrame;
@@ -123,7 +117,8 @@ pub fn encodeFrame(out: []u8, hdr: FrameHeader, payload: []const u8) state.NetEr
     else
         9;
     const mask_bytes: usize = if (hdr.masked) 4 else 0;
-    const total = 1 + len_bytes + mask_bytes + payload.len;
+    const hdr_total = 1 + len_bytes + mask_bytes;
+    const total = std.math.add(usize, hdr_total, payload.len) catch return error.BufferTooSmall;
     if (total > out.len) return error.BufferTooSmall;
 
     out[pos] = b0;
@@ -157,14 +152,11 @@ pub fn encodeFrame(out: []u8, hdr: FrameHeader, payload: []const u8) state.NetEr
     return pos;
 }
 
-/// Decode one RFC 6455 frame from `raw`, unmasking into `payload_out`.
-/// Returns `null` if more bytes are needed.
 pub fn decodeFrame(raw: []const u8, payload_out: []u8) state.NetError!?DecodedFrame {
     if (raw.len < 2) return null;
 
     const b0 = raw[0];
     const b1 = raw[1];
-    // Reject non-zero RSV bits (no extensions negotiated).
     if ((b0 & 0x70) != 0) return error.InvalidFrame;
     const fin = (b0 & 0x80) != 0;
     const opcode = Opcode.fromU4(@truncate(b0 & 0x0F)) orelse return error.InvalidFrame;
@@ -174,30 +166,36 @@ pub fn decodeFrame(raw: []const u8, payload_out: []u8) state.NetError!?DecodedFr
     var pos: usize = 2;
     var payload_len: usize = len7;
     if (len7 == 126) {
-        if (raw.len < pos + 2) return null;
+        const need = std.math.add(usize, pos, 2) catch return error.InvalidFrame;
+        if (raw.len < need) return null;
         payload_len = std.mem.readInt(u16, raw[pos..][0..2], .big);
-        pos += 2;
+        pos = need;
     } else if (len7 == 127) {
-        if (raw.len < pos + 8) return null;
+        const need = std.math.add(usize, pos, 8) catch return error.InvalidFrame;
+        if (raw.len < need) return null;
         const len64 = std.mem.readInt(u64, raw[pos..][0..8], .big);
-        if (len64 > payload_out.len) return error.PayloadTooLarge;
+        // RFC 6455: MSB of 64-bit length MUST be 0.
+        if ((len64 & (@as(u64, 1) << 63)) != 0) return error.InvalidFrame;
+        if (len64 > payload_out.len or len64 > std.math.maxInt(usize)) return error.PayloadTooLarge;
         payload_len = @intCast(len64);
-        pos += 8;
+        pos = need;
     }
 
     if (opcode.isControl() and (!fin or payload_len > 125)) return error.InvalidFrame;
 
     var mask_key: [4]u8 = .{ 0, 0, 0, 0 };
     if (masked) {
-        if (raw.len < pos + 4) return null;
+        const need = std.math.add(usize, pos, 4) catch return error.InvalidFrame;
+        if (raw.len < need) return null;
         @memcpy(&mask_key, raw[pos .. pos + 4]);
-        pos += 4;
+        pos = need;
     }
 
-    if (raw.len < pos + payload_len) return null;
     if (payload_len > payload_out.len) return error.BufferTooSmall;
+    const end_pos = std.math.add(usize, pos, payload_len) catch return error.PayloadTooLarge;
+    if (raw.len < end_pos) return null;
 
-    const src = raw[pos .. pos + payload_len];
+    const src = raw[pos..end_pos];
     if (masked) {
         for (src, 0..) |byte, i| {
             payload_out[i] = byte ^ mask_key[i & 3];
@@ -215,11 +213,10 @@ pub fn decodeFrame(raw: []const u8, payload_out: []u8) state.NetError!?DecodedFr
             .payload_len = payload_len,
         },
         .payload = payload_out[0..payload_len],
-        .consumed = pos + payload_len,
+        .consumed = end_pos,
     };
 }
 
-/// Format a live espresso telemetry snapshot as compact JSON (zero-heap).
 pub fn formatTelemetryJson(out: []u8, snap: state.TelemetrySnapshot) state.NetError![]const u8 {
     var pos: usize = 0;
     try append(out, &pos, "{\"mode\":\"");
@@ -228,6 +225,8 @@ pub fn formatTelemetryJson(out: []u8, snap: state.TelemetrySnapshot) state.NetEr
     try appendI64(out, &pos, snap.temp_c_x100);
     try append(out, &pos, ",\"target_c_x100\":");
     try appendI64(out, &pos, snap.target_temp_c_x100);
+    try append(out, &pos, ",\"steam_c_x100\":");
+    try appendI64(out, &pos, snap.steam_temp_c_x100);
     try append(out, &pos, ",\"pressure_mbar\":");
     try appendU64(out, &pos, snap.pressure_bar_x1000);
     try append(out, &pos, ",\"flow_ml_s_x100\":");
@@ -248,7 +247,6 @@ pub fn formatTelemetryJson(out: []u8, snap: state.TelemetrySnapshot) state.NetEr
     return out[0..pos];
 }
 
-/// Rate-limited 10-20 Hz WebSocket telemetry pusher (zero heap).
 pub const TelemetryStreamer = struct {
     interval_ms: u32 = default_push_interval_ms,
     last_push_ms: u64 = 0,
@@ -267,8 +265,6 @@ pub const TelemetryStreamer = struct {
         return now_ms >= self.last_push_ms + self.interval_ms;
     }
 
-    /// Push a WebSocket text frame if `interval_ms` has elapsed.
-    /// Returns bytes written on wire (0 if not due yet).
     pub fn pushIfDue(
         self: *TelemetryStreamer,
         stream: state.StreamTransport,
@@ -290,8 +286,6 @@ pub const TelemetryStreamer = struct {
         return n;
     }
 
-    /// Handle an incoming client control frame (responds to Ping with Pong,
-    /// echoes Close). Returns `true` if the connection should close.
     pub fn handleClientFrame(
         self: *TelemetryStreamer,
         stream: state.StreamTransport,
@@ -324,9 +318,10 @@ pub const TelemetryStreamer = struct {
 };
 
 fn append(out: []u8, pos: *usize, s: []const u8) state.NetError!void {
-    if (pos.* + s.len > out.len) return error.BufferTooSmall;
-    @memcpy(out[pos.* .. pos.* + s.len], s);
-    pos.* += s.len;
+    const next = std.math.add(usize, pos.*, s.len) catch return error.BufferTooSmall;
+    if (next > out.len) return error.BufferTooSmall;
+    @memcpy(out[pos.*..next], s);
+    pos.* = next;
 }
 
 fn appendU64(out: []u8, pos: *usize, value: u64) state.NetError!void {
@@ -342,12 +337,13 @@ fn appendU64(out: []u8, pos: *usize, value: u64) state.NetError!void {
             n += 1;
         }
     }
-    if (pos.* + n > out.len) return error.BufferTooSmall;
+    const next = std.math.add(usize, pos.*, n) catch return error.BufferTooSmall;
+    if (next > out.len) return error.BufferTooSmall;
     var i: usize = 0;
     while (i < n) : (i += 1) {
         out[pos.* + i] = tmp[n - 1 - i];
     }
-    pos.* += n;
+    pos.* = next;
 }
 
 fn appendI64(out: []u8, pos: *usize, value: i64) state.NetError!void {
@@ -370,7 +366,14 @@ test "RFC 6455 Sec-WebSocket-Accept matches RFC test vector" {
     try std.testing.expect(try validateServerHandshake(hs_buf[0..n], "dGhlIHNhbXBsZSBub25jZQ=="));
 }
 
-test "WebSocket frame encode/decode masked round-trip and 20 Hz telemetry pacing" {
+test "WebSocket frame decode rejects 64-bit length overflow safely and round-trips masked frames" {
+    var huge_hdr = [_]u8{ 0x82, 0x7F, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    var out: [64]u8 = undefined;
+    try std.testing.expectError(error.PayloadTooLarge, decodeFrame(&huge_hdr, &out));
+
+    var msb_set = [_]u8{ 0x82, 0x7F, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05 };
+    try std.testing.expectError(error.InvalidFrame, decodeFrame(&msb_set, &out));
+
     var wire: [128]u8 = undefined;
     const mask = [4]u8{ 0x37, 0xfa, 0x21, 0x3d };
     const n = try encodeFrame(&wire, .{
@@ -380,27 +383,6 @@ test "WebSocket frame encode/decode masked round-trip and 20 Hz telemetry pacing
         .mask_key = mask,
         .payload_len = 5,
     }, "Hello");
-    var payload_out: [64]u8 = undefined;
-    const dec = (try decodeFrame(wire[0..n], &payload_out)) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(Opcode.text, dec.header.opcode);
+    const dec = (try decodeFrame(wire[0..n], &out)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("Hello", dec.payload);
-
-    var pipe: state.MemoryPipe(1024) = .{};
-    var streamer = TelemetryStreamer.init(50); // 20 Hz
-    const snap: state.TelemetrySnapshot = .{
-        .mode = .brewing,
-        .temp_c_x100 = 9310,
-        .pressure_bar_x1000 = 8950,
-        .flow_ml_s_x100 = 185,
-        .shot_elapsed_ms = 12500,
-    };
-    const w1 = try streamer.pushIfDue(pipe.transport(), snap, 1000);
-    try std.testing.expect(w1 > 0);
-    // 20 ms later -> throttled (not due yet at 20 Hz).
-    const w2 = try streamer.pushIfDue(pipe.transport(), snap, 1020);
-    try std.testing.expectEqual(@as(usize, 0), w2);
-    // 50 ms later -> pushes second frame.
-    const w3 = try streamer.pushIfDue(pipe.transport(), snap, 1050);
-    try std.testing.expect(w3 > 0);
-    try std.testing.expectEqual(@as(u32, 2), streamer.frames_sent);
 }

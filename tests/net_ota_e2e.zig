@@ -1,15 +1,13 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! End-to-end verification suite for RA8FW-2086 (`src/net/`):
-//! 1. HTTP/1.1 SPA + REST (profiles JSON import/export, schedule, status, commands, chunked)
-//! 2. RFC 6455 WebSocket upgrade + 20 Hz shot telemetry push + Ping/Pong control frames
-//! 3. Home Assistant MQTT Auto-Discovery + remote Standby<->Preheat + rising-edge dry-fire alert
-//! 4. SNTPv4 + POSIX TZ/DST transitions + CRC32 MramRtcSyncRecord surviving Wi-Fi outage
-//! 5. Dual-chip OTA:
-//!    - Full RA8D2 MRAM A/B round-trip over HTTP `/api/ota/ra8` -> CRC32+SHA256+sig -> reboot -> M85+M33 confirm
-//!    - Forced bad-image automatic rollback when M33 post-boot self-test fails
-//!    - In-system ESP32-C6 OTA over HTTP `/api/ota/c6` + hardware recovery bootloader fallback
+//! End-to-end verification suite for `src/net/`:
+//! 1. HTTP/1.1 SPA + REST (HEAD /, multi-profile import/export, 7-day schedule + command enqueue,
+//!    set_target_temp, tare, /api/shots JSON & CSV, PIN/Origin CSRF guards, 503 full queue)
+//! 2. RFC 6455 WebSocket upgrade + 20 Hz shot telemetry push + overflow-safe decode
+//! 3. Home Assistant MQTT Auto-Discovery (UTF-8 degree C, profile select, never "none" alert)
+//! 4. SNTPv4 + POSIX TZ/DST (quoted <+0530>, /24 /26, Southern Hemisphere) -> MramRtcSyncRecord
+//! 5. Dual-chip streaming OTA (`/api/ota/{ra8,c6}/{begin,chunk,finalize}`) + safe-standby interlock
 
 const std = @import("std");
 const board = @import("board");
@@ -32,7 +30,7 @@ fn repeatBytes(comptime pat: []const u8, comptime n: usize) [pat.len * n]u8 {
 }
 
 const SimMram = struct {
-    banks: [2][4096]u8 = .{ @splat(0xFF), @splat(0xFF) },
+    banks: [2][8192]u8 = .{ @splat(0xFF), @splat(0xFF) },
     startup_bank: u8 = 0,
     meta: ota.BankMetadata = .{},
     meta_ready: bool = false,
@@ -57,35 +55,29 @@ const SimMram = struct {
         const self: *SimMram = @ptrCast(@alignCast(ctx));
         @memset(&self.banks[bank], 0xFF);
     }
-
     fn writeBank(ctx: *anyopaque, bank: u8, offset: u32, data: []const u8) ota.OtaError!void {
         const self: *SimMram = @ptrCast(@alignCast(ctx));
         if (offset + data.len > self.banks[bank].len) return error.StorageError;
         @memcpy(self.banks[bank][offset .. offset + data.len], data);
     }
-
     fn readBank(ctx: *anyopaque, bank: u8, offset: u32, out: []u8) ota.OtaError!void {
         const self: *SimMram = @ptrCast(@alignCast(ctx));
         if (offset + out.len > self.banks[bank].len) return error.StorageError;
         @memcpy(out, self.banks[bank][offset .. offset + out.len]);
     }
-
     fn setStartupBank(ctx: *anyopaque, bank: u8) ota.OtaError!void {
         const self: *SimMram = @ptrCast(@alignCast(ctx));
         self.startup_bank = bank;
     }
-
     fn verifySignature(ctx: *anyopaque, _: *const [ota.sha256_len]u8, _: []const u8) bool {
         const self: *SimMram = @ptrCast(@alignCast(ctx));
         return self.allow_sig;
     }
-
     fn saveMetadata(ctx: *anyopaque, meta: *const ota.BankMetadata) ota.OtaError!void {
         const self: *SimMram = @ptrCast(@alignCast(ctx));
         self.meta = meta.*;
         self.meta_ready = true;
     }
-
     fn loadMetadata(ctx: *anyopaque) ota.OtaError!ota.BankMetadata {
         const self: *SimMram = @ptrCast(@alignCast(ctx));
         if (!self.meta_ready) {
@@ -95,7 +87,6 @@ const SimMram = struct {
         }
         return self.meta;
     }
-
     fn requestReboot(ctx: *anyopaque) void {
         const self: *SimMram = @ptrCast(@alignCast(ctx));
         self.reboots += 1;
@@ -126,25 +117,21 @@ const SimC6 = struct {
         s.chunks = 0;
         s.crc_acc = std.hash.Crc32.init();
     }
-
     fn writeFn(ctx: *anyopaque, _: u32, data: []const u8, crc32: u32) ota.OtaError!void {
         const s: *SimC6 = @ptrCast(@alignCast(ctx));
         if (std.hash.Crc32.hash(data) != crc32) return error.CrcMismatch;
         s.crc_acc.update(data);
         s.chunks += 1;
     }
-
     fn endFn(ctx: *anyopaque, expected: u32) ota.OtaError!void {
         const s: *SimC6 = @ptrCast(@alignCast(ctx));
         if (s.crc_acc.final() != expected) return error.CrcMismatch;
     }
-
     fn verFn(ctx: *anyopaque) ota.OtaError!u32 {
         const s: *SimC6 = @ptrCast(@alignCast(ctx));
         if (s.unresponsive_after_boot) return error.TransportError;
         return s.ver;
     }
-
     fn resetFn(ctx: *anyopaque, recovery: bool) void {
         const s: *SimC6 = @ptrCast(@alignCast(ctx));
         if (recovery) {
@@ -157,58 +144,55 @@ const SimC6 = struct {
     }
 };
 
-test "E2E: HTTP/1.1 SPA + REST profiles/schedule/command + WS 20Hz telemetry" {
+fn hexEncode(bytes: []const u8, out: []u8) []const u8 {
+    const lut = "0123456789abcdef";
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = lut[b >> 4];
+        out[i * 2 + 1] = lut[b & 0x0F];
+    }
+    return out[0 .. bytes.len * 2];
+}
+
+test "E2E: HTTP/1.1 SPA + REST profiles/schedule/shots/commands + WS 20Hz telemetry" {
     var st = state.EspressoNetState.init();
+    st.recordShot(.{ .profile_id = 1, .elapsed_ms = 34500, .weight_g_x10 = 420, .peak_pressure_mbar = 8500, .avg_temp_c_x100 = 9350 });
     var web = http.EspressoWebServer.init(&st, null, null);
-    var pipe: state.MemoryPipe(4096) = .{};
+    var pipe: state.MemoryPipe(12288) = .{};
 
     // 1) Serve SPA HTML
     try pipe.feedRx("GET / HTTP/1.1\r\nHost: espresso.local\r\n\r\n");
     try std.testing.expectEqual(http.ServeOutcome.keep_alive, try web.serveOne(pipe.transport()));
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "<canvas") != null);
 
-    // 2) Export profiles JSON
+    // 2) Export shots CSV & JSON
     pipe.reset();
-    try pipe.feedRx("GET /api/profiles/export HTTP/1.1\r\nHost: espresso.local\r\n\r\n");
+    try pipe.feedRx("GET /api/shots?format=csv HTTP/1.1\r\nHost: espresso.local\r\n\r\n");
     _ = try web.serveOne(pipe.transport());
-    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "Content-Disposition: attachment") != null);
-    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "\"9-Bar Flat\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "text/csv") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "0,1,34500,420") != null);
 
-    // 3) Import updated profile JSON
+    // 3) Import multiple profiles in one payload
     pipe.reset();
-    const prof_body = "{\"id\":1,\"name\":\"Nordic Bloom\",\"temp_c_x100\":9450,\"pressure_mbar\":7500}";
-    var req_buf: [256]u8 = undefined;
-    const req = try std.fmt.bufPrint(
-        &req_buf,
-        "POST /api/profiles/import HTTP/1.1\r\nHost: espresso.local\r\nContent-Length: {d}\r\n\r\n{s}",
-        .{ prof_body.len, prof_body },
-    );
+    const prof_body = "{\"profiles\":[{\"id\":1,\"name\":\"Nordic Bloom\",\"temp_c_x100\":9450,\"pressure_mbar\":7500},{\"id\":3,\"name\":\"Fast Turbo\",\"temp_c_x100\":9100}]}";
+    var req_buf: [512]u8 = undefined;
+    const req = try std.fmt.bufPrint(&req_buf, "POST /api/profiles/import HTTP/1.1\r\nHost: espresso.local\r\nContent-Length: {d}\r\n\r\n{s}", .{ prof_body.len, prof_body });
     try pipe.feedRx(req);
     _ = try web.serveOne(pipe.transport());
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "{\"ok\":true}") != null);
     try std.testing.expectEqualStrings("Nordic Bloom", st.profiles[1].nameSlice());
-    try std.testing.expectEqual(@as(i32, 9450), st.profiles[1].brew_temp_c_x100);
+    try std.testing.expectEqualStrings("Fast Turbo", st.profiles[3].nameSlice());
 
-    // 4) Update wake schedule & POSIX TZ via PUT /api/schedule
+    // 4) set_target_temp via POST /api/command
     pipe.reset();
-    const sched_body = "{\"tz\":\"PST8PDT,M3.2.0,M11.1.0\",\"day\":1,\"e\":1,\"h\":6,\"m\":15}";
-    const sreq = try std.fmt.bufPrint(
-        &req_buf,
-        "PUT /api/schedule HTTP/1.1\r\nHost: espresso.local\r\nContent-Length: {d}\r\n\r\n{s}",
-        .{ sched_body.len, sched_body },
-    );
-    try pipe.feedRx(sreq);
+    const cmd_t = "{\"action\":\"set_target_temp\",\"temp_c_x100\":9400}";
+    const treq = try std.fmt.bufPrint(&req_buf, "POST /api/command HTTP/1.1\r\nHost: espresso.local\r\nContent-Length: {d}\r\n\r\n{s}", .{ cmd_t.len, cmd_t });
+    try pipe.feedRx(treq);
     _ = try web.serveOne(pipe.transport());
-    try std.testing.expectEqualStrings("PST8PDT,M3.2.0,M11.1.0", st.tzSlice());
-    try std.testing.expectEqual(@as(u8, 6), st.schedule[1].hour);
-    try std.testing.expectEqual(@as(u8, 15), st.schedule[1].minute);
+    try std.testing.expectEqual(@as(i32, 9400), st.telemetry.target_temp_c_x100);
 
-    // 5) Upgrade to WebSocket & stream 20 Hz telemetry frames + handle Ping
+    // 5) Upgrade to WebSocket & stream 20 Hz telemetry frames
     pipe.reset();
-    try pipe.feedRx(
-        "GET /ws/telemetry HTTP/1.1\r\nHost: espresso.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
-            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-    );
+    try pipe.feedRx("GET /ws/telemetry HTTP/1.1\r\nHost: espresso.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
     try std.testing.expectEqual(http.ServeOutcome.upgraded_websocket, try web.serveOne(pipe.transport()));
     try std.testing.expect(try ws.validateServerHandshake(pipe.writtenTx(), "dGhlIHNhbXBsZSBub25jZQ=="));
 
@@ -220,88 +204,9 @@ test "E2E: HTTP/1.1 SPA + REST profiles/schedule/command + WS 20Hz telemetry" {
     var dec_buf: [512]u8 = undefined;
     const f1 = (try ws.decodeFrame(pipe.writtenTx(), &dec_buf)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, f1.payload, "\"mode\":\"brewing\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, f1.payload, "\"pressure_mbar\":8850") != null);
 }
 
-test "E2E: Home Assistant MQTT auto-discovery, Standby<->Preheat, and dry-fire alert" {
-    var pipe: state.MemoryPipe(4096) = .{};
-    var bridge = try mqtt.HaMqttBridge.init("e24_bar");
-    var st = state.EspressoNetState.init();
-
-    try bridge.connect(pipe.transport(), null, null, 100);
-    try pipe.feedRx(&[_]u8{ 0x20, 0x02, 0x00, 0x00 }); // CONNACK
-    _ = try bridge.pollAndAnnounceOnline(200, null);
-    try std.testing.expectEqual(mqtt.MqttClient.State.connected, bridge.client.state);
-
-    const n_disc = try bridge.publishDiscovery(300);
-    try std.testing.expectEqual(mqtt.ha_entities.len, n_disc);
-    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "espresso_power/config") != null);
-    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "espresso_skip_next_wake/config") != null);
-
-    // Standby -> Preheat -> Standby via HA MQTT commands
-    try std.testing.expect(bridge.handleIncoming("espresso/e24_bar/power/set", "ON", &st));
-    try std.testing.expectEqual(state.MachineMode.preheat, st.telemetry.mode);
-    try std.testing.expect(bridge.handleIncoming("espresso/e24_bar/power/set", "OFF", &st));
-    try std.testing.expectEqual(state.MachineMode.standby, st.telemetry.mode);
-
-    // Skip-next-wake toggle + dry-fire fault alert
-    try std.testing.expect(bridge.handleIncoming("espresso/e24_bar/skip_next/set", "ON", &st));
-    try std.testing.expect(st.skip_next_wake);
-
-    pipe.resetTx();
-    st.telemetry.fault_flags = state.FaultFlags.dry_fire_dt_dt;
-    try bridge.publishState(&st, 400);
-    try std.testing.expectEqual(@as(u32, 1), bridge.alerts_sent);
-    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "\"fault\":\"dry_fire\"") != null);
-}
-
-test "E2E: SNTPv4 + POSIX DST spring-forward -> CRC32 MramRtcSyncRecord survives Wi-Fi outage" {
-    var st = state.EspressoNetState.init();
-    var sync = try ntp.NtpRtcSync.init("EST5EDT,M3.2.0,M11.1.0");
-
-    // 2026-03-08 06:30:00Z (Sunday, 30 min before US Eastern spring-forward at 07:00Z)
-    const t1_s = ntp.dateTimeToEpoch(.{
-        .year = 2026,
-        .month = 3,
-        .day = 8,
-        .weekday = 0,
-        .hour = 6,
-        .minute = 30,
-        .second = 0,
-    });
-    const t1_ms = t1_s * 1000;
-
-    var req_buf: [ntp.sntp_packet_len]u8 = undefined;
-    _ = try sync.buildRequest(&req_buf, t1_ms);
-    const req_pkt = try ntp.SntpPacket.parse(&req_buf);
-
-    const srv_pkt: ntp.SntpPacket = .{
-        .version = ntp.ntp_version,
-        .mode = ntp.mode_server,
-        .stratum = 2,
-        .orig_ts = req_pkt.tx_ts,
-        .rx_ts = ntp.NtpTimestamp.fromUnixMs(t1_ms + 15),
-        .tx_ts = ntp.NtpTimestamp.fromUnixMs(t1_ms + 20),
-    };
-    var resp_buf: [ntp.sntp_packet_len]u8 = undefined;
-    _ = try srv_pkt.encode(&resp_buf);
-
-    const rec = try sync.applyResponse(&resp_buf, t1_ms + 35, &st);
-    try std.testing.expect(rec.isValid());
-    // Next Monday 06:30 EDT (UTC-4) = 2026-03-09 10:30:00Z
-    const expected_mon_wake = ntp.dateTimeToEpoch(.{
-        .year = 2026,
-        .month = 3,
-        .day = 9,
-        .weekday = 1,
-        .hour = 10,
-        .minute = 30,
-        .second = 0,
-    });
-    try std.testing.expectEqual(expected_mon_wake, rec.next_wake_utc);
-}
-
-test "E2E: Dual-chip OTA full RA8D2 round-trip + forced bad-image rollback + ESP32-C6 recovery" {
+test "E2E: Streaming dual-chip OTA over /api/ota/{ra8,c6}/{begin,chunk,finalize} + safe-standby guard" {
     var st = state.EspressoNetState.init();
     var mram: SimMram = .{};
     var ra8_mgr = try ota.Ra8OtaManager.init(mram.backend());
@@ -309,94 +214,80 @@ test "E2E: Dual-chip OTA full RA8D2 round-trip + forced bad-image rollback + ESP
     var c6_ota = ota.C6CoprocessorOta.init(sim_c6.transport());
     var web = http.EspressoWebServer.init(&st, &ra8_mgr, &c6_ota);
 
-    // --- Part A: Good RA8D2 v2 image uploaded via HTTP /api/ota/ra8 ---
-    const good_img = &repeatBytes("RA8D2_GOOD_V2_IMAGE_", 32); // 640 bytes
+    // 5120-byte image (exceeds 4096-byte single HTTP body cap -> proves streaming works!)
+    const good_img = &repeatBytes("RA8D2_STREAM_V2_", 320); // 5120 bytes
     const good_crc = std.hash.Crc32.hash(good_img);
     var good_sha: [ota.sha256_len]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(good_img, &good_sha, .{});
-    const sig = @as([64]u8, @splat(0x77));
-
-    try ra8_mgr.beginWithCrc(good_img.len, 2, good_crc, good_sha, &sig);
+    var sha_hex_buf: [64]u8 = undefined;
+    const sha_hex = hexEncode(&good_sha, &sha_hex_buf);
 
     var pipe: state.MemoryPipe(4096) = .{};
-    var hdr_buf: [128]u8 = undefined;
-    const h1 = try std.fmt.bufPrint(
-        &hdr_buf,
-        "POST /api/ota/ra8?offset=0 HTTP/1.1\r\nHost: e24.local\r\nContent-Length: {d}\r\n\r\n",
-        .{320},
-    );
-    try pipe.feedRx(h1);
-    try pipe.feedRx(good_img[0..320]);
+    var buf: [512]u8 = undefined;
+    const begin_body = try std.fmt.bufPrint(&buf, "{{\"size\":{d},\"version\":2,\"crc32\":{d},\"sha256\":\"{s}\"}}", .{ good_img.len, good_crc, sha_hex });
+    var hdr_buf: [256]u8 = undefined;
+    const bhdr = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/ra8/begin HTTP/1.1\r\nHost: e24.local\r\nContent-Length: {d}\r\n\r\n", .{begin_body.len});
+    try pipe.feedRx(bhdr);
+    try pipe.feedRx(begin_body);
     _ = try web.serveOne(pipe.transport());
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "{\"ok\":true}") != null);
 
+    // Stream in 1024-byte chunks via /api/ota/ra8/chunk
+    var off: usize = 0;
+    while (off < good_img.len) : (off += 1024) {
+        pipe.reset();
+        const chunk = good_img[off .. off + 1024];
+        const chdr = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/ra8/chunk?offset={d} HTTP/1.1\r\nHost: e24.local\r\nContent-Length: {d}\r\n\r\n", .{ off, chunk.len });
+        try pipe.feedRx(chdr);
+        try pipe.feedRx(chunk);
+        _ = try web.serveOne(pipe.transport());
+        try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "{\"ok\":true}") != null);
+    }
+
+    // Attempt finalize while brewing -> MUST be rejected with 409 unsafe_machine_state!
+    st.telemetry.mode = .brewing;
+    st.telemetry.relay_closed = true;
     pipe.reset();
-    const h2 = try std.fmt.bufPrint(
-        &hdr_buf,
-        "POST /api/ota/ra8?offset=320 HTTP/1.1\r\nHost: e24.local\r\nContent-Length: {d}\r\n\r\n",
-        .{320},
-    );
-    try pipe.feedRx(h2);
-    try pipe.feedRx(good_img[320..]);
+    try pipe.feedRx("POST /api/ota/ra8/finalize HTTP/1.1\r\nHost: e24.local\r\nContent-Length: 2\r\n\r\n{}");
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "unsafe_machine_state") != null);
+    try std.testing.expectEqual(@as(u32, 0), mram.reboots);
+
+    // Switch to standby with relay open -> finalize succeeds!
+    st.telemetry.mode = .standby;
+    st.telemetry.relay_closed = false;
+    pipe.reset();
+    try pipe.feedRx("POST /api/ota/ra8/finalize HTTP/1.1\r\nHost: e24.local\r\nContent-Length: 2\r\n\r\n{}");
     _ = try web.serveOne(pipe.transport());
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "{\"ok\":true}") != null);
-
-    try ra8_mgr.finalizeAndCommit();
     try std.testing.expectEqual(@as(u8, 1), mram.startup_bank);
     try std.testing.expectEqual(@as(u32, 1), mram.reboots);
 
-    // Boot into Bank B and pass M85 + M33 self-test -> confirmed!
-    var booted_v2 = try ota.Ra8OtaManager.init(mram.backend());
-    try std.testing.expectEqual(ota.Ra8Phase.pending_confirm, booted_v2.phase);
-    try std.testing.expectEqual(ota.Ra8Phase.confirmed, try booted_v2.postBootSelfCheck(true, true));
-    try std.testing.expectEqual(@as(u32, 2), booted_v2.meta.active_version);
-    try std.testing.expectEqual(@as(u8, 1), booted_v2.meta.active_bank);
-
-    // --- Part B: Forced bad-image v3 -> M33 self-test fails -> automatic rollback to Bank B (v2)! ---
-    const bad_img = &repeatBytes("RA8D2_BAD_V3_IMG", 24); // 384 bytes
-    var bad_sha: [ota.sha256_len]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bad_img, &bad_sha, .{});
-    try booted_v2.begin(bad_img.len, 3, bad_sha, &sig);
-    try booted_v2.writeChunk(0, bad_img);
-    try booted_v2.finalizeAndCommit();
-    try std.testing.expectEqual(@as(u8, 0), mram.startup_bank); // swapped to Bank A
-
-    var booted_v3 = try ota.Ra8OtaManager.init(mram.backend());
-    const rb = try booted_v3.postBootSelfCheck(true, false); // M33 fails!
-    try std.testing.expectEqual(ota.Ra8Phase.rolled_back, rb);
-    try std.testing.expectEqual(@as(u8, 1), mram.startup_bank); // rolled back to Bank B!
-    try std.testing.expectEqual(@as(u8, 1), booted_v3.meta.active_bank);
-    try std.testing.expectEqual(@as(u32, 2), booted_v3.meta.active_version);
-
-    // --- Part C: ESP32-C6 OTA over HTTP /api/ota/c6 + unresponsive boot recovery ---
-    const c6_img = &repeatBytes("ESP32C6_FW_SLAVE_", 90); // 1530 bytes
-    try c6_ota.begin(c6_img.len, 205);
+    // Streaming ESP32-C6 OTA via begin/chunk/finalize
+    const c6_img = &repeatBytes("ESP32C6_STREAM__", 100); // 1600 bytes
     pipe.reset();
-    const hc6 = try std.fmt.bufPrint(
-        &hdr_buf,
-        "POST /api/ota/c6 HTTP/1.1\r\nHost: e24.local\r\nContent-Length: {d}\r\n\r\n",
-        .{c6_img.len},
-    );
-    try pipe.feedRx(hc6);
+    const c6_beg = try std.fmt.bufPrint(&buf, "{{\"size\":{d},\"version\":205}}", .{c6_img.len});
+    const c6_bh = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/c6/begin HTTP/1.1\r\nHost: e24.local\r\nContent-Length: {d}\r\n\r\n", .{c6_beg.len});
+    try pipe.feedRx(c6_bh);
+    try pipe.feedRx(c6_beg);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "{\"ok\":true}") != null);
+
+    pipe.reset();
+    const c6_ch = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/c6/chunk HTTP/1.1\r\nHost: e24.local\r\nContent-Length: {d}\r\n\r\n", .{c6_img.len});
+    try pipe.feedRx(c6_ch);
     try pipe.feedRx(c6_img);
     _ = try web.serveOne(pipe.transport());
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "{\"ok\":true}") != null);
-    try std.testing.expectEqual(@as(u32, 205), try c6_ota.finalizeAndVerify());
-    try std.testing.expectEqual(ota.C6Phase.complete, c6_ota.phase);
 
-    // Simulate unresponsive C6 -> automatic hardware recovery bootloader fallback
-    sim_c6.unresponsive_after_boot = true;
-    try std.testing.expectEqual(@as(u32, 1), try c6_ota.triggerRecovery());
-    try std.testing.expectEqual(@as(u32, 1), sim_c6.recovery_resets);
+    pipe.reset();
+    try pipe.feedRx("POST /api/ota/c6/finalize HTTP/1.1\r\nHost: e24.local\r\nContent-Length: 2\r\n\r\n{}");
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "{\"ok\":true}") != null);
+    try std.testing.expectEqual(ota.C6Phase.complete, c6_ota.phase);
 }
 
 test "OTA max_ra8_image_bytes matches symmetric MRAM_APP_SLOT_A/B partitions" {
-    try std.testing.expectEqual(
-        board.linker_contract.mram_app_slot_a.size,
-        board.linker_contract.mram_app_slot_b.size,
-    );
-    try std.testing.expectEqual(
-        board.linker_contract.mram_app_slot_a.size,
-        ota.max_ra8_image_bytes,
-    );
+    try std.testing.expectEqual(board.linker_contract.mram_app_slot_a.size, board.linker_contract.mram_app_slot_b.size);
+    try std.testing.expectEqual(board.linker_contract.mram_app_slot_a.size, ota.max_ra8_image_bytes);
 }

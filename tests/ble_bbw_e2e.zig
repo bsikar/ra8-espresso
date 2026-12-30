@@ -1,9 +1,11 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Deterministic E2E verification suite for RA8FW-2087 (BLE GATT Client, Bookoo/Decent/Acaia
-//! scale adapters, predictive BBW stop within +-0.5 g across >=10 consecutive cycles per
-//! adapter, and mid-shot scale power-off / no-scale fallback recovery).
+//! Deterministic E2E verification suite for BLE GATT Client, dynamic handle discovery,
+//! Bookoo/Decent/Acaia (including Pyxis/Lunar 2021 128-bit UUID + IDENT handshake)
+//! scale adapters, predictive BBW stop within +-0.5 g across >=10 consecutive cycles
+//! per adapter, adaptive drip-offset convergence, profile sync, and mid-shot scale
+//! power-off / no-scale fallback recovery.
 
 const std = @import("std");
 const ble = @import("ble");
@@ -27,6 +29,16 @@ fn connectMockScale(mgr: *ble.EspressoBleScaleManager, kind: adapter.ScaleKind, 
     try std.testing.expect(mgr.client.onAttWriteResponse(0x0042));
     try std.testing.expect(mgr.client.isReady());
     mgr.attachScale(kind, now_ms);
+    if (kind == .acaia) {
+        // Verify IDENT + notification-request handshake frames were enqueued on attach.
+        try std.testing.expectEqual(@as(u32, 2), mgr.handshakes_sent);
+        const hs0 = mgr.client.popTx() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(gatt.AttOpcode.write_req, hs0.data[9]);
+        try std.testing.expectEqual(acaia.MsgType.ident, hs0.data[14]);
+        const hs1 = mgr.client.popTx() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(gatt.AttOpcode.write_req, hs1.data[9]);
+        try std.testing.expectEqual(acaia.MsgType.event, hs1.data[14]);
+    }
 }
 
 fn encodeVendorWeight(kind: adapter.ScaleKind, weight_g: f32, flow_g_per_s: f32, now_ms: u32, out: *[24]u8) []const u8 {
@@ -73,9 +85,10 @@ fn runConsecutiveBbwCycles(kind: adapter.ScaleKind) !void {
         mgr.bbw.cfg.target_weight_g = target_g;
         const tare_sent = mgr.onShotStart(now_ms);
         try std.testing.expect(tare_sent);
-        // Drain GATT auto-tare write command from TX ring.
+        // Drain GATT auto-tare write request (reliable ATT Write Request 0x12).
         const tare_hci = mgr.client.popTx() orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(u8, @backingInt(gatt.HciPacketType.acl_data)), tare_hci.data[0]);
+        try std.testing.expectEqual(gatt.AttOpcode.write_req, tare_hci.data[9]);
 
         var cup_weight_g: f32 = 0.0;
         var stop_weight_g: f32 = 0.0;
@@ -142,9 +155,97 @@ test "BLE BBW E2E: Acaia Lunar/Pearl passes 12 consecutive auto-tare + predictiv
     try runConsecutiveBbwCycles(.acaia);
 }
 
+test "BLE BBW E2E: Dynamic GATT discovery with Acaia Pyxis 128-bit UUID updates non-default handles" {
+    var mgr = ble.EspressoBleScaleManager.init(.{ .discover_handles = true }, .{});
+    try std.testing.expect(mgr.client.startScan());
+    _ = mgr.client.popTx();
+
+    const pyxis_uuid = adapter.ScaleKind.acaia.pyxisServiceUuid128() orelse return error.TestUnexpectedResult;
+    const mac = [6]u8{ 0xAA, 0x01, 0x02, 0x03, 0x04, 0x05 };
+    try std.testing.expect(mgr.client.onScanResultUuid128(mac, pyxis_uuid, pyxis_uuid));
+    _ = mgr.client.popTx();
+
+    try std.testing.expect(mgr.client.onConnectionComplete(0x0077, 8));
+    try std.testing.expectEqual(gatt.ClientState.discovering_services, mgr.client.state);
+    _ = mgr.client.popTx();
+
+    try std.testing.expect(mgr.client.onServiceDiscovered(0x0077, 0x0030, 0x0040));
+    _ = mgr.client.popTx();
+    try std.testing.expect(mgr.client.onCharacteristicDiscovered(0x0077, 0x0031, gatt.CharProp.notify));
+    try std.testing.expect(mgr.client.onCharacteristicDiscovered(0x0077, 0x0035, gatt.CharProp.write));
+    try std.testing.expect(mgr.client.finishCharacteristicDiscovery(0x0077));
+    _ = mgr.client.popTx();
+    try std.testing.expect(mgr.client.onCccdDiscovered(0x0077, 0x0032));
+    _ = mgr.client.popTx();
+    try std.testing.expect(mgr.client.onAttWriteResponse(0x0077));
+    try std.testing.expect(mgr.client.isReady());
+
+    mgr.attachScale(.acaia, 1_000);
+    // Handshake frames must target discovered write handle 0x0035!
+    const hs0 = mgr.client.popTx() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 0x0035), std.mem.readInt(u16, hs0.data[10..12], .little));
+    const hs1 = mgr.client.popTx() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 0x0035), std.mem.readInt(u16, hs1.data[10..12], .little));
+
+    // Notifications arriving on discovered notify handle 0x0031 parse cleanly.
+    const raw_f = acaia.encodeNotificationForTest(12.34, true);
+    const acl = gatt.buildNotificationAclFrame(0x0077, 0x0031, &raw_f);
+    const r = mgr.onHciAclRx(acl.slice(), 1_100) orelse return error.TestUnexpectedResult;
+    try std.testing.expectApproxEqAbs(@as(f32, 12.34), r.weight_g, 0.01);
+    try std.testing.expect(r.is_stable);
+}
+
+test "BLE BBW E2E: Adaptive drip offset converges to physical machine drip and profile sync updates target" {
+    const physical_lag_s: f32 = 0.45;
+    const physical_drip_g: f32 = 1.40; // Much higher than initial 0.60 g default.
+
+    var mgr = ble.EspressoBleScaleManager.init(.{}, .{
+        .target_weight_g = 36.0,
+        .hydraulic_lag_s = physical_lag_s,
+        .residual_drip_g = 0.60,
+    });
+    mgr.syncFromProfile(400, 35); // 40.0 g target from profile
+    try std.testing.expectApproxEqAbs(@as(f32, 40.0), mgr.bbw.cfg.target_weight_g, 0.01);
+
+    var now_ms: u32 = 1_000;
+    try connectMockScale(&mgr, .bookoo, now_ms);
+
+    var last_err_g: f32 = 99.0;
+    var shot: u32 = 0;
+    while (shot < 10) : (shot += 1) {
+        try std.testing.expect(mgr.onShotStart(now_ms));
+        while (mgr.client.popTx() != null) {}
+
+        var w: f32 = 0.0;
+        var stop_w: f32 = 0.0;
+        var step: u32 = 0;
+        while (step < 300) : (step += 1) {
+            now_ms += 100;
+            w += 0.20; // 2.0 g/s steady flow
+            var pbuf: [24]u8 = undefined;
+            const p = encodeVendorWeight(.bookoo, w, 2.0, now_ms, &pbuf);
+            const acl = gatt.buildNotificationAclFrame(0x0042, mgr.client.cfg.handles.notify_value_handle, p);
+            _ = mgr.onHciAclRx(acl.slice(), now_ms);
+            const dec = mgr.tick(now_ms);
+            if (dec.should_stop) {
+                stop_w = w;
+                break;
+            }
+        }
+        const actual_final = stop_w + (2.0 * physical_lag_s + physical_drip_g);
+        last_err_g = @abs(actual_final - 40.0);
+        _ = mgr.recordSettledShotWeight(actual_final);
+        now_ms += 3_000;
+    }
+
+    try std.testing.expect(mgr.bbw.cfg.residual_drip_g > 1.25);
+    try std.testing.expect(last_err_g < 0.30);
+}
+
 test "BLE BBW E2E: Mid-shot scale power-off triggers zero-crash fallback and auto-reconnects cleanly" {
     var mgr = ble.EspressoBleScaleManager.init(.{}, .{
         .target_weight_g = 36.0,
+        .no_scale_mode = .timed_fallback,
         .fallback_shot_time_ms = 25_000,
     });
     var now_ms: u32 = 1_000;
@@ -173,7 +274,7 @@ test "BLE BBW E2E: Mid-shot scale power-off triggers zero-crash fallback and aut
     try std.testing.expectEqual(gatt.ClientState.reconnecting, mgr.client.state);
     try std.testing.expect(!mgr.adapter.connected);
 
-    // Shot continues cleanly in fallback mode and terminates deterministically at 25 s.
+    // Shot continues cleanly in opt-in timed fallback mode and terminates deterministically at 25 s.
     var fell_back = false;
     var stopped_fallback = false;
     while (step < 260) : (step += 1) {
@@ -193,17 +294,28 @@ test "BLE BBW E2E: Mid-shot scale power-off triggers zero-crash fallback and aut
     try std.testing.expectEqual(gatt.ClientState.connecting, mgr.client.state);
 }
 
-test "BLE BBW E2E: Unconditional no-scale operation works without pairing any BLE device" {
-    var mgr = ble.EspressoBleScaleManager.init(.{}, .{
+test "BLE BBW E2E: Unconditional no-scale operation defaults to manual-stop and supports opt-in timed fallback" {
+    // Default manual-only mode: barista keeps full manual brew-switch control even past 35 s.
+    var manual_mgr = ble.EspressoBleScaleManager.init(.{}, .{
         .target_weight_g = 36.0,
+    });
+    try std.testing.expect(!manual_mgr.onShotStart(500));
+    const at_40s = manual_mgr.tick(40_500);
+    try std.testing.expect(!at_40s.should_stop);
+    try std.testing.expect(at_40s.fallback_active);
+
+    // Opt-in timed fallback stops cleanly at configured duration.
+    var timed_mgr = ble.EspressoBleScaleManager.init(.{}, .{
+        .target_weight_g = 36.0,
+        .no_scale_mode = .timed_fallback,
         .fallback_shot_time_ms = 20_000,
     });
-    try std.testing.expect(!mgr.onShotStart(500));
-    const mid = mgr.tick(10_500);
+    try std.testing.expect(!timed_mgr.onShotStart(500));
+    const mid = timed_mgr.tick(10_500);
     try std.testing.expect(!mid.should_stop);
     try std.testing.expect(mid.fallback_active);
 
-    const end = mgr.tick(20_500);
+    const end = timed_mgr.tick(20_500);
     try std.testing.expect(end.should_stop);
     try std.testing.expectEqual(bbw_mod.StopReason.fallback_timed, end.reason);
     try std.testing.expect(end.fallback_active);

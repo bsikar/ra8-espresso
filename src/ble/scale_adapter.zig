@@ -3,6 +3,7 @@
 //!
 //! Modular BLE coffee scale adapter facade (Bookoo, Decent, Acaia):
 //!   - Auto-tare encoding on shot start
+//!   - Acaia post-CCCD IDENT + notification-configuration handshake
 //!   - >=10 Hz weight ingestion + EMA-filtered cup flow rate (g/s)
 //!   - Periodic Acaia heartbeat scheduling
 //!   - Null-safe disconnect and staleness tracking
@@ -22,6 +23,21 @@ pub const ScaleKind = enum(u8) {
             .bookoo => bookoo.service_uuid16,
             .decent => decent.service_uuid16,
             .acaia => acaia.service_uuid16,
+        };
+    }
+
+    pub fn pyxisServiceUuid128(self: ScaleKind) ?[16]u8 {
+        return switch (self) {
+            .acaia => acaia.pyxis_service_uuid128,
+            else => null,
+        };
+    }
+
+    pub fn displayName(self: ScaleKind) []const u8 {
+        return switch (self) {
+            .bookoo => "Bookoo Themis",
+            .decent => "Decent Scale",
+            .acaia => "Acaia Lunar/Pearl",
         };
     }
 };
@@ -44,6 +60,7 @@ pub const ScaleAdapter = struct {
     flow_ema_g_per_s: f32 = 0.0,
     flow_alpha: f32 = 0.35,
     tare_seq: u8 = 0,
+    acaia_handshake_step: u8 = 0,
     last_heartbeat_ms: u32 = 0,
     heartbeat_period_ms: u32 = 2_000,
     stale_timeout_ms: u32 = 1_500,
@@ -55,6 +72,7 @@ pub const ScaleAdapter = struct {
         self.last_reading = null;
         self.has_prev = false;
         self.flow_ema_g_per_s = 0.0;
+        self.acaia_handshake_step = 0;
         self.last_heartbeat_ms = now_ms;
     }
 
@@ -63,11 +81,30 @@ pub const ScaleAdapter = struct {
         self.last_reading = null;
         self.has_prev = false;
         self.flow_ema_g_per_s = 0.0;
+        self.acaia_handshake_step = 0;
     }
 
     pub fn resetFlowEstimator(self: *ScaleAdapter) void {
         self.has_prev = false;
         self.flow_ema_g_per_s = 0.0;
+    }
+
+    /// Encode post-connect vendor handshake commands (Acaia IDENT followed by notification request).
+    pub fn pollHandshake(self: *ScaleAdapter, out: *[24]u8) ?[]const u8 {
+        if (!self.connected) return null;
+        const k = self.kind orelse return null;
+        if (k != .acaia) return null;
+        switch (self.acaia_handshake_step) {
+            0 => {
+                self.acaia_handshake_step = 1;
+                return acaia.encodeIdent(out[0..20]);
+            },
+            1 => {
+                self.acaia_handshake_step = 2;
+                return acaia.encodeNotificationRequest(out[0..14]);
+            },
+            else => return null,
+        }
     }
 
     /// Encode vendor-specific auto-tare command into `out`. Returns slice or null if disconnected.
@@ -167,7 +204,7 @@ pub const ScaleAdapter = struct {
     }
 };
 
-test "ScaleAdapter tracks >=10 Hz EMA flow and returns null safely on disconnect/staleness" {
+test "ScaleAdapter tracks >=10 Hz EMA flow, Acaia handshake, and returns null safely on disconnect/staleness" {
     var ad = ScaleAdapter{};
     var buf: [16]u8 = undefined;
     try std.testing.expectEqual(@as(?[]const u8, null), ad.encodeAutoTare(&buf));
@@ -193,4 +230,13 @@ test "ScaleAdapter tracks >=10 Hz EMA flow and returns null safely on disconnect
 
     ad.detach();
     try std.testing.expectEqual(@as(?ScaleReading, null), ad.currentReading(1_050));
+
+    // Acaia handshake emits IDENT (20B) then notification request (14B).
+    ad.attach(.acaia, 100);
+    var hs_buf: [24]u8 = undefined;
+    const hs0 = ad.pollHandshake(&hs_buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 20), hs0.len);
+    const hs1 = ad.pollHandshake(&hs_buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 14), hs1.len);
+    try std.testing.expectEqual(@as(?[]const u8, null), ad.pollHandshake(&hs_buf));
 }
