@@ -40,8 +40,8 @@ pub const calibrated_safety_cfg: m33.safety.SafetyConfig = .{
     .dry_fire_rate_c_per_s = 2.4,
 };
 
-/// Lock-free M33 <-> M85 shared-SRAM mailbox placed in `.ipc_mailbox` (`0x2218_0000`).
-var g_m33_mailbox: m33.ipc.SharedMailbox = .{};
+/// Lock-free M33 <-> M85 shared-SRAM IPC region (`0x2218_0000`: mailbox + scale bridge + ActiveProfileSlot).
+var g_m33_ipc: m33.profile_program.SharedIpcMemory = .{};
 
 /// Zero-heap static M33 safety controller instance.
 var g_m33_ctrl: m33.EspressoM33Controller = .{};
@@ -313,7 +313,8 @@ fn resetHandler() callconv(.c) noreturn {
         g_m33_ctrl = m33.EspressoM33Controller.init(.{
             .safety_cfg = calibrated_safety_cfg,
         }, g_mram_schedule, 0, 1);
-        g_m33_ctrl.start(hw, &g_m33_mailbox);
+        g_m33_ctrl.attachSharedIpcMemory(&g_m33_ipc);
+        g_m33_ctrl.start(hw, &g_m33_ipc.mailbox);
 
         // 11. Initialize IWDT, WDT1, and 1 ms SysTick, then unmask interrupts.
         const iwdt: *volatile m33.ra8d2_hw.IwdtRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.iwdt);
@@ -336,7 +337,7 @@ fn resetHandler() callconv(.c) noreturn {
                 const pm = m33.ra8d2_hw.mmioIrqDisable();
                 const tick_ms: u32 = @as(*const volatile u32, &g_uptime_ms).*;
                 const tick_us: u32 = readMonotonicUs();
-                _ = g_m33_ctrl.stepControlTick(tick_ms, tick_us, hw, &g_m33_mailbox);
+                _ = g_m33_ctrl.stepControlTick(tick_ms, tick_us, hw, &g_m33_ipc.mailbox);
                 m33.ra8d2_hw.mmioIrqRestore(pm);
 
                 diag_div +%= 1;
@@ -383,7 +384,7 @@ comptime {
     if (is_freestanding) {
         @export(&resetHandler, .{ .name = "_start" });
         @export(&g_cpu1_vectors, .{ .name = "g_cpu1_vectors", .section = ".cpu1_vectors" });
-        @export(&g_m33_mailbox, .{ .name = "g_m33_mailbox", .section = ".ipc_mailbox" });
+        @export(&g_m33_ipc, .{ .name = "g_m33_mailbox", .section = ".ipc_mailbox" });
     }
 }
 

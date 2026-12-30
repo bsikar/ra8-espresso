@@ -68,6 +68,7 @@ pub const CommandType = enum(u8) {
     stop_shot = 8,
     start_descale = 9,
     set_schedule_flags = 10,
+    load_profile = 11,
 };
 
 pub const ScheduleFlags = struct {
@@ -459,6 +460,139 @@ pub const OtaUiStatus = struct {
     version_minor: u8 = 0,
     version_patch: u8 = 0,
     c6_online: bool = true,
+};
+
+pub const WifiUiStatus = struct {
+    connected: bool = false,
+    provisioning_ap: bool = false,
+    mqtt_connected: bool = false,
+    mdns_active: bool = false,
+    rssi_dbm: i8 = 0,
+    ssid_buf: [32]u8 = @splat(0),
+    ssid_len: u8 = 0,
+    ip_buf: [24]u8 = @splat(0),
+    ip_len: u8 = 0,
+
+    pub fn ssidSlice(self: *const WifiUiStatus) []const u8 {
+        if (self.ssid_len == 0) return if (self.provisioning_ap) "RA8-Espresso-Setup" else "Not configured";
+        return self.ssid_buf[0..@min(self.ssid_len, self.ssid_buf.len)];
+    }
+
+    pub fn ipSlice(self: *const WifiUiStatus) []const u8 {
+        if (self.ip_len == 0) return "0.0.0.0";
+        return self.ip_buf[0..@min(self.ip_len, self.ip_buf.len)];
+    }
+};
+
+/// Wire-identical mirror of `m33.profile_program.ProfileStage` (32 bytes).
+pub const ProfileStageWire = extern struct {
+    duration_ms: u32 = 0,
+    target_start_x1000: u32 = 0,
+    target_end_x1000: u32 = 0,
+    limit_x1000: u32 = 0,
+    exit_threshold_x1000: u32 = 0,
+    temp_c_x100: i32 = 0,
+    mode: u8 = 0,
+    curve: u8 = 0,
+    exit_cond: u8 = 0,
+    solenoid_open: u8 = 1,
+    phase_hint: u8 = 3,
+    reserved: [3]u8 = .{ 0, 0, 0 },
+};
+
+/// Wire-identical mirror of `m33.profile_program.ProfileProgram` (400 bytes).
+pub const ProfileProgramWire = extern struct {
+    magic: u32 = 0x5052_4F47,
+    version: u16 = 1,
+    stage_count: u8 = 0,
+    profile_id: u8 = 0,
+    default_temp_c_x100: i32 = 9300,
+    target_yield_g_x10: u16 = 360,
+    max_shot_s: u16 = 60,
+    stages: [12]ProfileStageWire = @splat(.{}),
+};
+
+pub const ProfileSlotBufferWire = extern struct {
+    seq: u32 = 0,
+    crc32: u32 = 0,
+    reserved: [2]u32 = .{ 0, 0 },
+    program: ProfileProgramWire = .{},
+};
+
+/// Double-buffered CRC32 `ActiveProfileSlot` mirror at `0x2218_0200` (848 bytes).
+pub const ActiveProfileSlotWire = extern struct {
+    active_idx: u32 = 0,
+    generation: u32 = 0,
+    reserved: [2]u32 = .{ 0, 0 },
+    buffers: [2]ProfileSlotBufferWire = .{ .{}, .{} },
+
+    pub fn publish(self: *ActiveProfileSlotWire, prog: ProfileProgramWire) bool {
+        if (prog.stage_count == 0 or prog.stage_count > 12) return false;
+        const cur_idx = @atomicLoad(u32, &self.active_idx, .acquire) & 1;
+        const next_idx: u32 = cur_idx ^ 1;
+        const next_gen = @atomicLoad(u32, &self.generation, .monotonic) +% 1;
+        const buf = ProfileSlotBufferWire{
+            .seq = next_gen,
+            .crc32 = std.hash.Crc32.hash(std.mem.asBytes(&prog)),
+            .program = prog,
+        };
+        const dst: *volatile ProfileSlotBufferWire = &self.buffers[next_idx];
+        dst.* = buf;
+        memoryBarrier();
+        @atomicStore(u32, &self.active_idx, next_idx, .release);
+        @atomicStore(u32, &self.generation, next_gen, .release);
+        memoryBarrier();
+        return true;
+    }
+};
+
+/// Seqlock-protected live BLE/wired scale bridge at `0x2218_0100` (16 bytes).
+pub const ScaleLiveBridgeWire = extern struct {
+    seq: u32 = 0,
+    weight_g_x10: i32 = 0,
+    flow_g_s_x100: i16 = 0,
+    valid: u8 = 0,
+    connected: u8 = 0,
+    timestamp_ms: u32 = 0,
+
+    pub fn write(self: *ScaleLiveBridgeWire, weight_g_x10: i32, flow_g_s_x100: i16, valid: bool, connected: bool, now_ms: u32) void {
+        const cur = @atomicLoad(u32, &self.seq, .monotonic);
+        const odd = (cur & ~@as(u32, 1)) +% 1;
+        @atomicStore(u32, &self.seq, odd, .release);
+        memoryBarrier();
+        const dst: *volatile ScaleLiveBridgeWire = self;
+        dst.* = .{
+            .seq = odd,
+            .weight_g_x10 = weight_g_x10,
+            .flow_g_s_x100 = flow_g_s_x100,
+            .valid = if (valid) 1 else 0,
+            .connected = if (connected) 1 else 0,
+            .timestamp_ms = now_ms,
+        };
+        memoryBarrier();
+        @atomicStore(u32, &self.seq, odd +% 1, .release);
+        memoryBarrier();
+    }
+};
+
+/// Complete shared-SRAM layout at `0x2218_0000` matching `m33.profile_program.SharedIpcMemory`.
+pub const SharedIpcMemory = extern struct {
+    mailbox: SharedBlock = .{},
+    _pad0: [0x0100 - @sizeOf(SharedBlock)]u8 = @splat(0),
+    scale_live: ScaleLiveBridgeWire = .{},
+    _pad1: [0x0200 - 0x0100 - @sizeOf(ScaleLiveBridgeWire)]u8 = @splat(0),
+    profile_slot: ActiveProfileSlotWire = .{},
+
+    comptime {
+        std.debug.assert(@sizeOf(ProfileStageWire) == 32);
+        std.debug.assert(@sizeOf(ProfileProgramWire) == 400);
+        std.debug.assert(@sizeOf(ProfileSlotBufferWire) == 416);
+        std.debug.assert(@sizeOf(ActiveProfileSlotWire) == 848);
+        std.debug.assert(@sizeOf(ScaleLiveBridgeWire) == 16);
+        std.debug.assert(@offsetOf(SharedIpcMemory, "mailbox") == 0);
+        std.debug.assert(@offsetOf(SharedIpcMemory, "scale_live") == 0x0100);
+        std.debug.assert(@offsetOf(SharedIpcMemory, "profile_slot") == 0x0200);
+    }
 };
 
 test "ESP1 SharedBlock matches M33 wire sizes and seqlock round-trip" {

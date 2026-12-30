@@ -58,6 +58,7 @@ pub const CommandType = enum(u8) {
     stop_shot = 8,
     start_descale = 9,
     set_schedule_flags = 10,
+    load_profile = 11,
 };
 
 /// Bitmask carried in `Command.requested_mode` for `CommandType.set_schedule_flags`.
