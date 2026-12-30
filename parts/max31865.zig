@@ -4,7 +4,7 @@
 //! Virtual MAX31865 PT1000 Class A RTD-to-Digital SPI IC model.
 //!
 //! Matches `src/board/m33/sensors.zig` bit-for-bit:
-//!   - R_ref = 4300.0 Ohm, R0 = 1000.0 Ohm (PT1000)
+//!   - R_ref = 4020.0 Ohm, R0 = 1000.0 Ohm (PT1000)
 //!   - IEC 60751 Callendar-Van Dusen quadratic: R(T) = R0 * (1 + A*T + B*T^2)
 //!   - SPI read registers 0x00..0x07, write registers 0x80..0x86
 //!   - Boots at real silicon POR CONFIG = 0x00 (VBIAS=0, AUTO=0), returning 0x0000
@@ -52,7 +52,7 @@ pub const InjectedFault = enum(u8) {
 };
 
 pub const Max31865 = struct {
-    r_ref_ohm: f64 = 4300.0,
+    r_ref_ohm: f64 = 4020.0,
     r0_ohm: f64 = 1000.0,
 
     // Real silicon power-on reset state: CONFIG = 0x00 (VBIAS=0, AUTO=0).
@@ -235,7 +235,7 @@ test "MAX31865 boots at POR 0x00, requires 0x80->0xC0 init, and serves open/shor
     ic.chipSelectDeassert();
 
     const adc15: u15 = @intCast(((@as(u16, msb) << 8) | lsb) >> 1);
-    const r_ohm = (@as(f64, @floatFromInt(adc15)) * 4300.0) / 32768.0;
+    const r_ohm = (@as(f64, @floatFromInt(adc15)) * 4020.0) / 32768.0;
     try std.testing.expectApproxEqAbs(Max31865.celsiusToRtdOhm(93.0, 1000.0), r_ohm, 0.25);
     try std.testing.expectEqual(@as(u8, 0), lsb & 1);
 
@@ -249,7 +249,7 @@ test "MAX31865 boots at POR 0x00, requires 0x80->0xC0 init, and serves open/shor
     try std.testing.expectEqual(@as(u8, 0x00), ic.exchangeByte(0x00));
     ic.chipSelectDeassert();
     const oor_adc15: u15 = @intCast(((@as(u16, oor_msb) << 8) | oor_lsb) >> 1);
-    const oor_ohm = (@as(f64, @floatFromInt(oor_adc15)) * 4300.0) / 32768.0;
+    const oor_ohm = (@as(f64, @floatFromInt(oor_adc15)) * 4020.0) / 32768.0;
     try std.testing.expectApproxEqAbs(Max31865.celsiusToRtdOhm(190.0, 1000.0), oor_ohm, 0.5);
 
     // Open fault -> 0xFF, 0xFF, fault_status = 0x80
