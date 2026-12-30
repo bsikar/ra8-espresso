@@ -23,7 +23,7 @@ source = "max31865.zig"
 bus = "spi:spi0"
 mpn = "MAX31865ATP+ (PT1000 Class A RTD)"
 pins = "RTD_SPI_MISO(P700),RTD_SPI_MOSI(P701),RTD_SPI_SCK(P702),RTD_SPI_CS_N(P703),RTD_DRDY_N(P704)"
-notes = "4300 Ohm reference resistor, IEC 60751 Callendar-Van Dusen encoding, POR CONFIG=0x00 requiring 0x80->0xC0 init"
+notes = "4020 Ohm reference resistor, IEC 60751 Callendar-Van Dusen encoding, POR CONFIG=0x00 requiring 0x80->0xC0 init"
 
 [[part]]
 name = "pressure_transducer"
