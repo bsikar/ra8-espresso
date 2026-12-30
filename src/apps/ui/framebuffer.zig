@@ -5,7 +5,7 @@
 //! GLCDC panel with zero external SDRAM. Supports both:
 //! - `.clut8_double`: double-buffered 8-bit GLCDC CLUT (2 x 614,400 B = 1,228,800 B)
 //! - `.rgb565_single`: single-buffered RGB565 (1,228,800 B) + VSYNC
-//!   dirty-rectangle coalescing.
+//!   dirty-rectangle coalescing and 4-bit alpha blending for AA typography/shapes.
 
 const std = @import("std");
 
@@ -120,34 +120,36 @@ pub const Rgb888 = struct {
     }
 };
 
+/// High-contrast light-mode Swiss / Braun instrument palette (warm matte ceramic
+/// canvas + carbon-black ink + 1px architectural hairlines + deep telemetry traces).
 pub fn colorRgb888(id: ColorId) Rgb888 {
     return switch (id) {
-        .bg => .{ .r = 0x0E, .g = 0x11, .b = 0x16 },
-        .panel => .{ .r = 0x18, .g = 0x1D, .b = 0x26 },
-        .panel_alt => .{ .r = 0x24, .g = 0x2B, .b = 0x38 },
-        .border => .{ .r = 0x42, .g = 0x4D, .b = 0x62 },
-        .text_primary => .{ .r = 0xF8, .g = 0xFA, .b = 0xFC },
-        .text_muted => .{ .r = 0xB0, .g = 0xBC, .b = 0xCF },
-        .accent_crema => .{ .r = 0xF5, .g = 0xB0, .b = 0x56 },
-        .accent_crema_dim => .{ .r = 0x54, .g = 0x32, .b = 0x0E },
-        .pressure_cyan => .{ .r = 0x38, .g = 0xBD, .b = 0xF8 },
-        .flow_emerald => .{ .r = 0x34, .g = 0xD3, .b = 0x99 },
-        .weight_gold => .{ .r = 0xFC, .g = 0xD3, .b = 0x4D },
-        .temp_coral => .{ .r = 0xFB, .g = 0x71, .b = 0x85 },
-        .ok_green => .{ .r = 0x4A, .g = 0xDE, .b = 0x80 },
-        .warn_amber => .{ .r = 0xFB, .g = 0xBF, .b = 0x24 },
-        .fault_red => .{ .r = 0xFC, .g = 0xA5, .b = 0xA5 },
-        .fault_bg => .{ .r = 0x5C, .g = 0x0E, .b = 0x0E },
-        .focus_ring => .{ .r = 0xFF, .g = 0xD1, .b = 0x66 },
-        .grid_line => .{ .r = 0x30, .g = 0x38, .b = 0x48 },
-        .btn_active => .{ .r = 0x1E, .g = 0x46, .b = 0x6E },
-        .btn_danger => .{ .r = 0x99, .g = 0x1B, .b = 0x1B },
-        .ble_blue => .{ .r = 0x7D, .g = 0xB9, .b = 0xFC },
-        .black => .{ .r = 0x00, .g = 0x00, .b = 0x00 },
+        .bg => .{ .r = 0xF7, .g = 0xF7, .b = 0xF4 },
+        .panel => .{ .r = 0xEE, .g = 0xEE, .b = 0xE9 },
+        .panel_alt => .{ .r = 0xFF, .g = 0xFF, .b = 0xFF },
+        .border => .{ .r = 0xCE, .g = 0xCE, .b = 0xC8 },
+        .text_primary => .{ .r = 0x11, .g = 0x11, .b = 0x13 },
+        .text_muted => .{ .r = 0x62, .g = 0x62, .b = 0x68 },
+        .accent_crema => .{ .r = 0x11, .g = 0x11, .b = 0x13 },
+        .accent_crema_dim => .{ .r = 0xE6, .g = 0xE6, .b = 0xE0 },
+        .pressure_cyan => .{ .r = 0x00, .g = 0x6B, .b = 0xB6 },
+        .flow_emerald => .{ .r = 0x0E, .g = 0x7A, .b = 0x4D },
+        .weight_gold => .{ .r = 0x9E, .g = 0x63, .b = 0x00 },
+        .temp_coral => .{ .r = 0xC4, .g = 0x34, .b = 0x2D },
+        .ok_green => .{ .r = 0x0E, .g = 0x7A, .b = 0x4D },
+        .warn_amber => .{ .r = 0xA6, .g = 0x63, .b = 0x00 },
+        .fault_red => .{ .r = 0xC6, .g = 0x28, .b = 0x28 },
+        .fault_bg => .{ .r = 0xFD, .g = 0xEA, .b = 0xEA },
+        .focus_ring => .{ .r = 0x11, .g = 0x11, .b = 0x13 },
+        .grid_line => .{ .r = 0xE2, .g = 0xE2, .b = 0xDC },
+        .btn_active => .{ .r = 0xE9, .g = 0xE9, .b = 0xE4 },
+        .btn_danger => .{ .r = 0xC6, .g = 0x28, .b = 0x28 },
+        .ble_blue => .{ .r = 0x00, .g = 0x6B, .b = 0xB6 },
+        .black => .{ .r = 0x0A, .g = 0x0A, .b = 0x0B },
         .white => .{ .r = 0xFF, .g = 0xFF, .b = 0xFF },
-        .ok_bg => .{ .r = 0x14, .g = 0x48, .b = 0x29 },
-        .warn_bg => .{ .r = 0x54, .g = 0x34, .b = 0x08 },
-        .dim_text => .{ .r = 0x5E, .g = 0x67, .b = 0x75 },
+        .ok_bg => .{ .r = 0xE2, .g = 0xF3, .b = 0xEA },
+        .warn_bg => .{ .r = 0xFA, .g = 0xEF, .b = 0xD8 },
+        .dim_text => .{ .r = 0x8A, .g = 0x8A, .b = 0x90 },
     };
 }
 
@@ -270,6 +272,26 @@ pub const DirtyRects = struct {
     }
 };
 
+fn blendRgb565(dst: u16, fg: Rgb888, cov: u4) u16 {
+    if (cov == 0) return dst;
+    if (cov == 15) return fg.toRgb565();
+    const a: u32 = cov;
+    const inv: u32 = 15 - a;
+
+    const dr5: u32 = (dst >> 11) & 0x1F;
+    const dg6: u32 = (dst >> 5) & 0x3F;
+    const db5: u32 = dst & 0x1F;
+
+    const fr5: u32 = fg.r >> 3;
+    const fg6: u32 = fg.g >> 2;
+    const fb5: u32 = fg.b >> 3;
+
+    const r5: u16 = @intCast((dr5 * inv + fr5 * a + 7) / 15);
+    const g6: u16 = @intCast((dg6 * inv + fg6 * a + 7) / 15);
+    const b5: u16 = @intCast((db5 * inv + fb5 * a + 7) / 15);
+    return (r5 << 11) | (g6 << 5) | b5;
+}
+
 pub fn Surface(comptime mode: BufferMode) type {
     return struct {
         const Self = @This();
@@ -323,6 +345,64 @@ pub fn Surface(comptime mode: BufferMode) type {
                 },
                 .rgb565_single => {
                     self.storage.pixels[off] = colorRgb888(cid).toRgb565();
+                },
+            }
+        }
+
+        pub fn blendPixel(self: *Self, x: u16, y: u16, cid: ColorId, cov: u4) void {
+            if (cov == 0 or x >= width or y >= height) return;
+            if (cov == 15) {
+                self.putPixel(x, y, cid);
+                return;
+            }
+            const off: usize = @as(usize, y) * @as(usize, width) + @as(usize, x);
+            switch (mode) {
+                .clut8_double => {
+                    if (cov >= 8) {
+                        self.storage.buffers[self.backIndex()][off] = @backingInt(cid);
+                    }
+                },
+                .rgb565_single => {
+                    const dst = self.storage.pixels[off];
+                    self.storage.pixels[off] = blendRgb565(dst, colorRgb888(cid), cov);
+                },
+            }
+        }
+
+        pub fn dimRect(self: *Self, raw_rect: Rect, keep_num: u16, keep_den: u16) void {
+            const r = raw_rect.clampToScreen();
+            if (r.isEmpty() or keep_den == 0) return;
+            self.dirty.mark(r);
+            switch (mode) {
+                .clut8_double => {
+                    const buf = &self.storage.buffers[self.backIndex()];
+                    const black_id = @backingInt(ColorId.black);
+                    var row: u16 = r.y;
+                    while (row < r.bottom()) : (row += 1) {
+                        const row_off = @as(usize, row) * @as(usize, width);
+                        var col: u16 = r.x;
+                        while (col < r.right()) : (col += 1) {
+                            if (((row ^ col) & 1) == 0) {
+                                buf[row_off + col] = black_id;
+                            }
+                        }
+                    }
+                },
+                .rgb565_single => {
+                    const num: u32 = @min(keep_num, keep_den);
+                    const den: u32 = keep_den;
+                    var row: u16 = r.y;
+                    while (row < r.bottom()) : (row += 1) {
+                        const row_off = @as(usize, row) * @as(usize, width);
+                        var col: u16 = r.x;
+                        while (col < r.right()) : (col += 1) {
+                            const p = self.storage.pixels[row_off + col];
+                            const r5: u16 = @intCast((((p >> 11) & 0x1F) * num) / den);
+                            const g6: u16 = @intCast((((p >> 5) & 0x3F) * num) / den);
+                            const b5: u16 = @intCast(((p & 0x1F) * num) / den);
+                            self.storage.pixels[row_off + col] = (r5 << 11) | (g6 << 5) | b5;
+                        }
+                    }
                 },
             }
         }
@@ -467,7 +547,7 @@ test "CLUT8 double-buffered surface swaps cleanly on VSYNC without tearing front
     try std.testing.expectEqual(colorRgb888(.accent_crema), px);
 }
 
-test "RGB565 single-buffered surface tracks dirty pixels and exports RGB888 scanline" {
+test "RGB565 single-buffered surface tracks dirty pixels, alpha blends, and dims scrims" {
     const S = Surface(.rgb565_single);
     const surf = try std.testing.allocator.create(S);
     defer std.testing.allocator.destroy(surf);
@@ -484,4 +564,12 @@ test "RGB565 single-buffered surface tracks dirty pixels and exports RGB888 scan
     try std.testing.expectEqual(expected.r & 0xF8, line[20 * 3]);
     try std.testing.expectEqual(expected.g & 0xFC, line[20 * 3 + 1]);
     try std.testing.expectEqual(expected.b & 0xF8, line[20 * 3 + 2]);
+
+    surf.blendPixel(10, 10, .black, 8);
+    const blended = surf.getPixelRgb888(10, 10, true);
+    try std.testing.expect(blended.r > 80 and blended.r < 220);
+
+    surf.dimRect(.{ .x = 20, .y = 30, .w = 10, .h = 10 }, 35, 100);
+    const dimmed = surf.getPixelRgb888(22, 32, true);
+    try std.testing.expect(dimmed.b < expected.b);
 }

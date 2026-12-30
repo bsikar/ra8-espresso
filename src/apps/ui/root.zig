@@ -7,7 +7,9 @@
 
 pub const framebuffer = @import("framebuffer.zig");
 pub const font = @import("font.zig");
+pub const aa_font = @import("aa_font.zig");
 pub const glcdc_drw = @import("glcdc_drw.zig");
+pub const icons = @import("icons.zig");
 pub const profiles = @import("profiles.zig");
 pub const live_shot = @import("live_shot.zig");
 pub const schedule = @import("schedule.zig");
@@ -18,7 +20,9 @@ pub const dashboard = @import("dashboard.zig");
 test {
     _ = framebuffer;
     _ = font;
+    _ = aa_font;
     _ = glcdc_drw;
+    _ = icons;
     _ = profiles;
     _ = live_shot;
     _ = schedule;

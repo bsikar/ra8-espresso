@@ -7,7 +7,8 @@
 
 const std = @import("std");
 
-pub const profile_count: usize = 4;
+pub const builtin_profile_count: usize = 8;
+pub const profile_count: usize = 12; // 8 Traditional + Modern presets + 4 custom slots
 pub const max_profile_name: usize = 24;
 pub const max_tz_len: usize = 48;
 pub const max_cmd_queue: usize = 16;
@@ -216,16 +217,47 @@ comptime {
     std.debug.assert(@sizeOf(ScheduleDay) == 4);
 }
 
+pub const StopMode = enum(u8) {
+    weight = 0,
+    volume = 1,
+    time = 2,
+    manual = 3,
+
+    pub fn asStr(self: StopMode) []const u8 {
+        return switch (self) {
+            .weight => "weight",
+            .volume => "volume",
+            .time => "time",
+            .manual => "manual",
+        };
+    }
+
+    pub fn parse(s: []const u8) ?StopMode {
+        if (std.mem.eql(u8, s, "weight") or std.mem.eql(u8, s, "gravimetric")) return .weight;
+        if (std.mem.eql(u8, s, "volume") or std.mem.eql(u8, s, "volumetric")) return .volume;
+        if (std.mem.eql(u8, s, "time") or std.mem.eql(u8, s, "timed")) return .time;
+        if (std.mem.eql(u8, s, "manual")) return .manual;
+        return null;
+    }
+};
+
 pub const ProfileSpec = struct {
     name_buf: [max_profile_name]u8 = @splat(0),
     name_len: u8 = 0,
+    is_builtin: bool = true,
+    active: bool = true,
+    stop_mode: StopMode = .weight,
     brew_temp_c_x100: i32 = 9300,
     peak_pressure_mbar: u32 = 9000,
     end_pressure_mbar: u32 = 9000,
-    preinfuse_s: u16 = 4,
+    preinfuse_s: u16 = 5,
     bloom_s: u16 = 0,
+    dose_g_x10: u16 = 180,
     target_yield_g_x10: u16 = 360,
-    target_time_s: u16 = 30,
+    target_volume_ml: u16 = 45,
+    target_time_s: u16 = 29,
+    flow_limit_ml_s_x100: u16 = 350,
+    temp_delta_c_x100: i16 = 0,
 
     pub fn init(
         name: []const u8,
@@ -257,14 +289,57 @@ pub const ProfileSpec = struct {
         target_yield_g_x10: u16,
         target_time_s: u16,
     ) ProfileSpec {
+        return initExtended(
+            name,
+            true,
+            true,
+            .weight,
+            brew_temp_c_x100,
+            peak_pressure_mbar,
+            end_pressure_mbar,
+            preinfuse_s,
+            bloom_s,
+            180,
+            target_yield_g_x10,
+            45,
+            target_time_s,
+            350,
+            0,
+        );
+    }
+
+    pub fn initExtended(
+        name: []const u8,
+        is_builtin: bool,
+        active: bool,
+        stop_mode: StopMode,
+        brew_temp_c_x100: i32,
+        peak_pressure_mbar: u32,
+        end_pressure_mbar: u32,
+        preinfuse_s: u16,
+        bloom_s: u16,
+        dose_g_x10: u16,
+        target_yield_g_x10: u16,
+        target_volume_ml: u16,
+        target_time_s: u16,
+        flow_limit_ml_s_x100: u16,
+        temp_delta_c_x100: i16,
+    ) ProfileSpec {
         var p: ProfileSpec = .{
+            .is_builtin = is_builtin,
+            .active = active,
+            .stop_mode = stop_mode,
             .brew_temp_c_x100 = brew_temp_c_x100,
             .peak_pressure_mbar = peak_pressure_mbar,
             .end_pressure_mbar = end_pressure_mbar,
             .preinfuse_s = preinfuse_s,
             .bloom_s = bloom_s,
+            .dose_g_x10 = dose_g_x10,
             .target_yield_g_x10 = target_yield_g_x10,
+            .target_volume_ml = target_volume_ml,
             .target_time_s = target_time_s,
+            .flow_limit_ml_s_x100 = flow_limit_ml_s_x100,
+            .temp_delta_c_x100 = temp_delta_c_x100,
         };
         const n = @min(name.len, max_profile_name);
         @memcpy(p.name_buf[0..n], name[0..n]);
@@ -285,9 +360,13 @@ pub const ProfileSpec = struct {
             self.brew_temp_c_x100 > max_brew_temp_c_x100) return false;
         if (self.peak_pressure_mbar > max_pressure_bar_x1000) return false;
         if (self.end_pressure_mbar > self.peak_pressure_mbar) return false;
-        if (self.preinfuse_s > 30 or self.bloom_s > 30) return false;
+        if (self.preinfuse_s > 30 or self.bloom_s > 35) return false;
+        if (self.dose_g_x10 < 70 or self.dose_g_x10 > 240) return false;
         if (self.target_yield_g_x10 < 100 or self.target_yield_g_x10 > 1200) return false;
+        if (self.target_volume_ml < 15 or self.target_volume_ml > 150) return false;
         if (self.target_time_s < 8 or self.target_time_s > 90) return false;
+        if (self.flow_limit_ml_s_x100 < 40 or self.flow_limit_ml_s_x100 > 600) return false;
+        if (self.temp_delta_c_x100 < -500 or self.temp_delta_c_x100 > 300) return false;
         return true;
     }
 };
@@ -408,7 +487,23 @@ pub const EspressoNetState = struct {
 
     pub fn setProfile(self: *EspressoNetState, index: usize, spec: ProfileSpec) bool {
         if (index >= profile_count or !spec.isValid()) return false;
-        self.profiles[index] = spec;
+        var s = spec;
+        s.is_builtin = index < builtin_profile_count;
+        s.active = true;
+        self.profiles[index] = s;
+        return true;
+    }
+
+    pub fn deleteOrResetProfile(self: *EspressoNetState, index: usize) bool {
+        if (index >= profile_count) return false;
+        const defs = defaultProfiles();
+        self.profiles[index] = defs[index];
+        if (index >= builtin_profile_count) {
+            self.profiles[index].active = false;
+            if (self.telemetry.active_profile_id == index) {
+                self.telemetry.active_profile_id = 0;
+            }
+        }
         return true;
     }
 
@@ -445,13 +540,21 @@ pub const EspressoNetState = struct {
     }
 };
 
-/// Canonical 4 profiles (identical across M33, UI, and Web API).
+/// Canonical 8 Traditional + Modern presets + 4 custom slots (aligned with UI & M33).
 pub fn defaultProfiles() [profile_count]ProfileSpec {
     return .{
-        ProfileSpec.initFull("9-Bar Flat", 9300, 9000, 9000, 4, 0, 360, 30),
-        ProfileSpec.initFull("Blooming", 9350, 8500, 6000, 4, 8, 420, 36),
-        ProfileSpec.initFull("Londinium", 9300, 9000, 5000, 5, 0, 380, 32),
-        ProfileSpec.initFull("Turbo", 9150, 6000, 5500, 2, 0, 480, 18),
+        ProfileSpec.initExtended("9-Bar Doppio", true, true, .weight, 9300, 9000, 9000, 5, 0, 180, 360, 42, 29, 350, 0),
+        ProfileSpec.initExtended("Blooming", true, true, .weight, 9350, 7800, 4500, 5, 20, 180, 420, 50, 45, 220, 0),
+        ProfileSpec.initExtended("Lever / Londinium", true, true, .weight, 9300, 9000, 5000, 8, 0, 180, 380, 45, 35, 300, -150),
+        ProfileSpec.initExtended("Turbo", true, true, .weight, 9150, 6000, 4500, 3, 0, 180, 480, 56, 18, 550, 0),
+        ProfileSpec.initExtended("Solo (Single)", true, true, .weight, 9300, 9000, 7000, 4, 0, 90, 200, 26, 25, 250, 0),
+        ProfileSpec.initExtended("Ristretto", true, true, .weight, 9200, 9000, 9000, 6, 0, 180, 240, 30, 27, 220, 0),
+        ProfileSpec.initExtended("Lungo", true, true, .weight, 9150, 8500, 6000, 4, 0, 180, 540, 62, 36, 380, -150),
+        ProfileSpec.initExtended("Slayer Style", true, true, .weight, 9300, 9000, 5500, 18, 0, 180, 400, 48, 44, 150, 0),
+        ProfileSpec.initExtended("Custom 1", false, false, .weight, 9350, 7800, 4500, 5, 20, 180, 420, 50, 45, 220, 0),
+        ProfileSpec.initExtended("Custom 2", false, false, .weight, 9350, 7800, 4500, 5, 20, 180, 420, 50, 45, 220, 0),
+        ProfileSpec.initExtended("Custom 3", false, false, .weight, 9350, 7800, 4500, 5, 20, 180, 420, 50, 45, 220, 0),
+        ProfileSpec.initExtended("Custom 4", false, false, .weight, 9350, 7800, 4500, 5, 20, 180, 420, 50, 45, 220, 0),
     };
 }
 
@@ -471,9 +574,11 @@ test "EspressoNetState validates canonical profiles, allows power-off during fau
     var st = EspressoNetState.init();
     try std.testing.expectEqualStrings("EST5EDT,M3.2.0,M11.1.0", st.tzSlice());
     try std.testing.expectEqual(@as(i32, 9350), st.profiles[1].brew_temp_c_x100);
-    try std.testing.expectEqual(@as(u16, 8), st.profiles[1].bloom_s);
+    try std.testing.expectEqual(@as(u16, 20), st.profiles[1].bloom_s);
     try std.testing.expectEqual(@as(u32, 5000), st.profiles[2].end_pressure_mbar);
     try std.testing.expectEqual(@as(i32, 9150), st.profiles[3].brew_temp_c_x100);
+    try std.testing.expectEqual(StopMode.weight, st.profiles[0].stop_mode);
+    try std.testing.expect(!st.profiles[8].active);
 
     try std.testing.expect(!st.setTargetTempX100(7000));
     try std.testing.expect(!st.setTargetTempX100(10500));

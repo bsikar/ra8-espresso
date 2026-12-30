@@ -645,6 +645,19 @@ pub const EspressoWebServer = struct {
             return;
         }
 
+        if (std.mem.eql(u8, req.path, "/api/profiles/delete") and (req.method == .POST or req.method == .DELETE)) {
+            const id_val = jsonFindInt(body, "id") orelse {
+                try w.sendJson(.bad_request, "{\"error\":\"missing_id\"}", req.keep_alive);
+                return;
+            };
+            if (id_val < 0 or id_val >= state.profile_count or !self.net_state.deleteOrResetProfile(@intCast(id_val))) {
+                try w.sendJson(.unprocessable_content, "{\"error\":\"invalid_profile_id\"}", req.keep_alive);
+                return;
+            }
+            try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive);
+            return;
+        }
+
         if (std.mem.eql(u8, req.path, "/api/schedule")) {
             if (req.method == .GET) {
                 const payload = try self.formatScheduleJson();
@@ -817,6 +830,12 @@ pub const EspressoWebServer = struct {
             try appendDecimal(out, &pos, idx);
             try append(out, &pos, ",\"name\":\"");
             try append(out, &pos, p.nameSlice());
+            try append(out, &pos, "\",\"builtin\":");
+            try append(out, &pos, if (p.is_builtin) "true" else "false");
+            try append(out, &pos, ",\"active\":");
+            try append(out, &pos, if (p.active) "true" else "false");
+            try append(out, &pos, ",\"stop_mode\":\"");
+            try append(out, &pos, p.stop_mode.asStr());
             try append(out, &pos, "\",\"temp_c_x100\":");
             try appendI64(out, &pos, p.brew_temp_c_x100);
             try append(out, &pos, ",\"pressure_mbar\":");
@@ -827,10 +846,18 @@ pub const EspressoWebServer = struct {
             try appendDecimal(out, &pos, p.preinfuse_s);
             try append(out, &pos, ",\"bloom_s\":");
             try appendDecimal(out, &pos, p.bloom_s);
+            try append(out, &pos, ",\"dose_g_x10\":");
+            try appendDecimal(out, &pos, p.dose_g_x10);
             try append(out, &pos, ",\"yield_g_x10\":");
             try appendDecimal(out, &pos, p.target_yield_g_x10);
+            try append(out, &pos, ",\"volume_ml\":");
+            try appendDecimal(out, &pos, p.target_volume_ml);
             try append(out, &pos, ",\"time_s\":");
             try appendDecimal(out, &pos, p.target_time_s);
+            try append(out, &pos, ",\"flow_limit_x100\":");
+            try appendDecimal(out, &pos, p.flow_limit_ml_s_x100);
+            try append(out, &pos, ",\"temp_delta_c_x100\":");
+            try appendI64(out, &pos, p.temp_delta_c_x100);
             try append(out, &pos, "}");
         }
         try append(out, &pos, "]}");
@@ -990,13 +1017,31 @@ pub const EspressoWebServer = struct {
             if (v < 0 or v > 65535) return false;
             cand.bloom_s = @intCast(v);
         }
+        if (jsonFindStr(obj, "stop_mode")) |sm| {
+            cand.stop_mode = state.StopMode.parse(sm) orelse return false;
+        }
+        if (jsonFindInt(obj, "dose_g_x10")) |v| {
+            if (v < 0 or v > 65535) return false;
+            cand.dose_g_x10 = @intCast(v);
+        }
         if (jsonFindInt(obj, "yield_g_x10")) |v| {
             if (v < 0 or v > 65535) return false;
             cand.target_yield_g_x10 = @intCast(v);
         }
+        if (jsonFindInt(obj, "volume_ml")) |v| {
+            if (v < 0 or v > 65535) return false;
+            cand.target_volume_ml = @intCast(v);
+        }
         if (jsonFindInt(obj, "time_s")) |v| {
             if (v < 0 or v > 65535) return false;
             cand.target_time_s = @intCast(v);
+        }
+        if (jsonFindInt(obj, "flow_limit_x100")) |v| {
+            if (v < 0 or v > 65535) return false;
+            cand.flow_limit_ml_s_x100 = @intCast(v);
+        }
+        if (jsonFindInt(obj, "temp_delta_c_x100")) |v| {
+            cand.temp_delta_c_x100 = @intCast(std.math.clamp(v, -1000, 1000));
         }
         return self.net_state.setProfile(idx, cand);
     }
