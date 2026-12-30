@@ -1,12 +1,12 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Canonical espresso and steam acceptance profiles for RA8FW-2082:
-//! 1. 9-bar Flat
-//! 2. Blooming
-//! 3. Londinium
-//! 4. Turbo
-//! 5. DreamSteam
+//! Canonical espresso and steam acceptance profiles (unified with `src/board/m33/pid.zig`):
+//!   0. flat_9bar: 93.0 C, 4000 ms PI @ 2.0 bar, 0 ms bloom, 9.0 -> 9.0 bar, 30000 ms
+//!   1. blooming:  93.5 C, 4000 ms PI @ 2.0 bar, 8000 ms bloom (0 bar), 8.5 -> 6.0 bar, 36000 ms
+//!   2. londinium: 93.0 C, 5000 ms PI @ 3.0 bar, 0 ms bloom, 9.0 -> 5.0 bar, 32000 ms
+//!   3. turbo:     91.5 C, 2000 ms PI @ 2.5 bar, 0 ms bloom, 6.0 -> 5.5 bar, 18000 ms
+//!   4. dreamsteam (147 C steam sweep)
 
 const std = @import("std");
 
@@ -51,7 +51,7 @@ pub fn specFor(kind: ProfileKind) ProfileSpec {
         .flat_9bar => .{
             .kind = .flat_9bar,
             .preheat_s = 25.0,
-            .active_s = 28.0,
+            .active_s = 30.0,
             .post_vent_s = 2.0,
             .puck_resistance_bar_per_mls2 = 1.65,
             .target_brew_temp_c = 93.0,
@@ -59,10 +59,10 @@ pub fn specFor(kind: ProfileKind) ProfileSpec {
         .blooming => .{
             .kind = .blooming,
             .preheat_s = 25.0,
-            .active_s = 34.0,
+            .active_s = 36.0,
             .post_vent_s = 2.0,
             .puck_resistance_bar_per_mls2 = 1.85,
-            .target_brew_temp_c = 93.0,
+            .target_brew_temp_c = 93.5,
         },
         .londinium => .{
             .kind = .londinium,
@@ -75,10 +75,10 @@ pub fn specFor(kind: ProfileKind) ProfileSpec {
         .turbo => .{
             .kind = .turbo,
             .preheat_s = 25.0,
-            .active_s = 16.0,
+            .active_s = 18.0,
             .post_vent_s = 2.0,
             .puck_resistance_bar_per_mls2 = 0.38,
-            .target_brew_temp_c = 92.0,
+            .target_brew_temp_c = 91.5,
         },
         .dreamsteam => .{
             .kind = .dreamsteam,
@@ -116,20 +116,33 @@ pub fn commandAt(spec: ProfileSpec, t_shot_s: f64) ProfileCommand {
     }
 
     return switch (spec.kind) {
-        .flat_9bar => .{
-            .target_temp_c = spec.target_brew_temp_c,
-            .target_pressure_bar = 9.0,
-            .pump_ff_duty = 0.85,
-            .solenoid_open = true,
-            .steam_valve_open = false,
-            .use_dreamsteam = false,
+        .flat_9bar => blk: {
+            if (t_shot_s < 4.0) {
+                break :blk .{
+                    .target_temp_c = spec.target_brew_temp_c,
+                    .target_pressure_bar = 2.0,
+                    .pump_ff_duty = 0.30,
+                    .solenoid_open = true,
+                    .steam_valve_open = false,
+                    .use_dreamsteam = false,
+                };
+            } else {
+                break :blk .{
+                    .target_temp_c = spec.target_brew_temp_c,
+                    .target_pressure_bar = 9.0,
+                    .pump_ff_duty = 0.85,
+                    .solenoid_open = true,
+                    .steam_valve_open = false,
+                    .use_dreamsteam = false,
+                };
+            }
         },
         .blooming => blk: {
             if (t_shot_s < 4.0) {
                 break :blk .{
                     .target_temp_c = spec.target_brew_temp_c,
-                    .target_pressure_bar = 2.5,
-                    .pump_ff_duty = 0.35,
+                    .target_pressure_bar = 2.0,
+                    .pump_ff_duty = 0.30,
                     .solenoid_open = true,
                     .steam_valve_open = false,
                     .use_dreamsteam = false,
@@ -156,43 +169,48 @@ pub fn commandAt(spec: ProfileSpec, t_shot_s: f64) ProfileCommand {
             }
         },
         .londinium => blk: {
-            if (t_shot_s < 8.0) {
+            if (t_shot_s < 5.0) {
                 break :blk .{
                     .target_temp_c = spec.target_brew_temp_c,
                     .target_pressure_bar = 3.0,
-                    .pump_ff_duty = 0.32,
-                    .solenoid_open = true,
-                    .steam_valve_open = false,
-                    .use_dreamsteam = false,
-                };
-            } else if (t_shot_s < 13.0) {
-                break :blk .{
-                    .target_temp_c = spec.target_brew_temp_c,
-                    .target_pressure_bar = 9.0,
-                    .pump_ff_duty = 0.85,
+                    .pump_ff_duty = 0.35,
                     .solenoid_open = true,
                     .steam_valve_open = false,
                     .use_dreamsteam = false,
                 };
             } else {
-                const frac = (t_shot_s - 13.0) / (spec.active_s - 13.0);
+                const frac = (t_shot_s - 5.0) / (spec.active_s - 5.0);
                 break :blk .{
                     .target_temp_c = spec.target_brew_temp_c,
-                    .target_pressure_bar = 9.0 - 5.0 * frac,
-                    .pump_ff_duty = 0.78 - 0.38 * frac,
+                    .target_pressure_bar = 9.0 - 4.0 * frac,
+                    .pump_ff_duty = 0.82 - 0.32 * frac,
                     .solenoid_open = true,
                     .steam_valve_open = false,
                     .use_dreamsteam = false,
                 };
             }
         },
-        .turbo => .{
-            .target_temp_c = spec.target_brew_temp_c,
-            .target_pressure_bar = 6.0,
-            .pump_ff_duty = 0.75,
-            .solenoid_open = true,
-            .steam_valve_open = false,
-            .use_dreamsteam = false,
+        .turbo => blk: {
+            if (t_shot_s < 2.0) {
+                break :blk .{
+                    .target_temp_c = spec.target_brew_temp_c,
+                    .target_pressure_bar = 2.5,
+                    .pump_ff_duty = 0.40,
+                    .solenoid_open = true,
+                    .steam_valve_open = false,
+                    .use_dreamsteam = false,
+                };
+            } else {
+                const frac = (t_shot_s - 2.0) / (spec.active_s - 2.0);
+                break :blk .{
+                    .target_temp_c = spec.target_brew_temp_c,
+                    .target_pressure_bar = 6.0 - 0.5 * frac,
+                    .pump_ff_duty = 0.75 - 0.05 * frac,
+                    .solenoid_open = true,
+                    .steam_valve_open = false,
+                    .use_dreamsteam = false,
+                };
+            }
         },
         .dreamsteam => blk: {
             const steaming = t_shot_s >= 35.0;
@@ -208,7 +226,7 @@ pub fn commandAt(spec: ProfileSpec, t_shot_s: f64) ProfileCommand {
     };
 }
 
-test "all 5 profile specs have distinct names and positive durations" {
+test "all 5 profile specs match unified canonical curves" {
     const kinds = [_]ProfileKind{ .flat_9bar, .blooming, .londinium, .turbo, .dreamsteam };
     for (kinds) |k| {
         const s = specFor(k);
@@ -217,4 +235,12 @@ test "all 5 profile specs have distinct names and positive durations" {
         try std.testing.expect(s.post_vent_s > 0.0);
         try std.testing.expect(k.name().len > 0);
     }
+
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), commandAt(specFor(.flat_9bar), 1.0).target_pressure_bar, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 9.0), commandAt(specFor(.flat_9bar), 10.0).target_pressure_bar, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 93.5), specFor(.blooming).target_brew_temp_c, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), commandAt(specFor(.blooming), 8.0).target_pressure_bar, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.0), commandAt(specFor(.londinium), 31.999).target_pressure_bar, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), commandAt(specFor(.turbo), 1.0).target_pressure_bar, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.5), commandAt(specFor(.turbo), 17.999).target_pressure_bar, 0.01);
 }

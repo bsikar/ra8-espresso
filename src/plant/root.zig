@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig espresso plant model and deterministic 60 Hz control core.
+//! Pure-Zig espresso plant model and deterministic 50/60 Hz control core.
 
 pub const plant_params = @import("plant_params.zig");
 pub const control_laws = @import("control_laws.zig");
@@ -25,6 +25,7 @@ pub const PlantState = espresso_plant_core.PlantState;
 pub const EspressoPlant = espresso_plant_core.EspressoPlant;
 pub const SimulationSummary = espresso_plant_core.SimulationSummary;
 pub const runProfileSweep = espresso_plant_core.runProfileSweep;
+pub const runProfileSweepWithParams = espresso_plant_core.runProfileSweepWithParams;
 
 test {
     _ = plant_params;

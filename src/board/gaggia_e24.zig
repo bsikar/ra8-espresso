@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Machine profile for the Gaggia Classic E24 (`SIN035R`, North America 120 V / 60 Hz).
-//! Single source of truth for electrical, thermal, hydraulic, and safety ratings.
+//! Single source of truth for electrical, thermal, hydraulic, sensor, and safety ratings.
 
 const std = @import("std");
 
@@ -32,10 +32,18 @@ pub const MachineProfile = struct {
     sw_hard_cutoff_c: f64,
     series_thermostat_c: f64,
     tco_fuse_c: f64,
+    /// MAX31865 PT1000 precision reference resistor on BOM (4.02 kOhm 0.1%).
+    rtd_r_ref_ohm: f64 = 4020.0,
+    /// Analog divider ratio on AN000 pressure transducer (10k/20k = 2/3 = 0.6667x).
+    pressure_divider_ratio: f64 = 2.0 / 3.0,
+    /// HV board NTC over-temperature limit on AN002 (degC).
+    board_ntc_max_c: f64 = 75.0,
 
     pub fn validate(self: MachineProfile) bool {
         if (self.mains_voltage_rms_v <= 0.0 or self.mains_freq_hz <= 0.0) return false;
         if (self.heater_power_w <= 0.0 or self.boiler_volume_ml <= 0.0) return false;
+        if (self.rtd_r_ref_ohm <= 0.0 or self.pressure_divider_ratio <= 0.0 or self.pressure_divider_ratio > 1.0) return false;
+        if (self.board_ntc_max_c <= 0.0) return false;
         const expected_i = self.heater_power_w / self.mains_voltage_rms_v;
         if (@abs(self.heater_current_rms_a - expected_i) > 0.05) return false;
         const expected_full_ms = 1000.0 / self.mains_freq_hz;
@@ -80,6 +88,9 @@ pub const profile: MachineProfile = .{
     .sw_hard_cutoff_c = 152.0,
     .series_thermostat_c = 155.0,
     .tco_fuse_c = 184.0,
+    .rtd_r_ref_ohm = 4020.0,
+    .pressure_divider_ratio = 2.0 / 3.0,
+    .board_ntc_max_c = 75.0,
 };
 
 comptime {
@@ -88,7 +99,7 @@ comptime {
     }
 }
 
-test "Gaggia Classic E24 SIN035R profile matches electrical, hydraulic, and thermal safety hierarchy" {
+test "Gaggia Classic E24 SIN035R profile matches electrical, hydraulic, sensor, and thermal safety hierarchy" {
     try std.testing.expect(profile.validate());
     try std.testing.expectEqualStrings("SIN035R", profile.model_code);
     try std.testing.expectApproxEqAbs(@as(f64, 11.25), profile.heater_current_rms_a, 1e-9);
@@ -96,6 +107,9 @@ test "Gaggia Classic E24 SIN035R profile matches electrical, hydraulic, and ther
     try std.testing.expectApproxEqAbs(@as(f64, 16.666666666666668), profile.full_cycle_ms, 1e-6);
     try std.testing.expectEqual(@as(f64, 108.0), profile.boiler_volume_ml);
     try std.testing.expectEqual(@as(f64, 9.0), profile.opv_nominal_bar);
+    try std.testing.expectEqual(@as(f64, 152.0), profile.sw_hard_cutoff_c);
     try std.testing.expectEqual(@as(f64, 155.0), profile.series_thermostat_c);
     try std.testing.expectEqual(@as(f64, 184.0), profile.tco_fuse_c);
+    try std.testing.expectEqual(@as(f64, 4020.0), profile.rtd_r_ref_ohm);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0 / 3.0), profile.pressure_divider_ratio, 1e-9);
 }

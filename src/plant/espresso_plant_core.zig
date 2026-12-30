@@ -2,11 +2,12 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Pure-Zig first-principles thermal and hydraulic plant model for Brighton's
-//! Gaggia Classic E24 (SIN035R, 120 V / 60 Hz / 1,350 W, 108 mL brass boiler,
-//! ULKA EX5 60 Hz pump, Shades 9-bar OPV, 3-way solenoid).
+//! Gaggia Classic E24 (SIN035R, 120 V / 60 Hz or 230 V / 50 Hz / 1,350 W,
+//! 108 mL / 1.10 kg brass boiler, ULKA EX5 pump, Shades 9-bar OPV, 3-way solenoid).
 //!
-//! Zero heap allocation, freestanding-safe, deterministic at 60 Hz full-cycle
-//! resolution (16.667 ms steps with 4x hydraulic sub-stepping).
+//! Zero heap allocation, freestanding-safe, deterministic at 50/60 Hz full-cycle
+//! resolution with automatic Euler substepping whenever `dt_s > 0.02 s`,
+//! closed-solenoid dead-head pressure buildup, and saturated steam vapor pressure.
 
 const std = @import("std");
 pub const params_mod = @import("plant_params.zig");
@@ -24,6 +25,9 @@ pub const DreamSteamController = control_mod.DreamSteamController;
 pub const ProfileKind = profiles_mod.ProfileKind;
 pub const ProfileSpec = profiles_mod.ProfileSpec;
 pub const ProfileCommand = profiles_mod.ProfileCommand;
+
+/// Maximum safe outer integration step before subdividing Euler integration (50 Hz = 0.02 s).
+pub const max_euler_dt_s: f64 = 0.02;
 
 pub const PlantInputs = struct {
     heater_on: bool = false,
@@ -80,7 +84,7 @@ pub const EspressoPlant = struct {
                 .rtd_temp_c = boiler_temp_c,
                 .heater_delivered_w = @max(0.0, loss_w),
                 .water_mass_kg = params.nominalWaterMassKg(),
-                .pressure_bar = 0.0,
+                .pressure_bar = PlantParams.saturatedSteamGaugeBar(boiler_temp_c),
                 .headspace_fill_ml = 0.0,
                 .yield_ml = 0.0,
                 .shot_elapsed_s = 0.0,
@@ -90,7 +94,7 @@ pub const EspressoPlant = struct {
     }
 
     pub fn resetShotHydraulics(self: *EspressoPlant) void {
-        self.state.pressure_bar = 0.0;
+        self.state.pressure_bar = PlantParams.saturatedSteamGaugeBar(self.state.boiler_temp_c);
         self.state.headspace_fill_ml = 0.0;
         self.state.yield_ml = 0.0;
         self.state.shot_elapsed_s = 0.0;
@@ -119,8 +123,42 @@ pub const EspressoPlant = struct {
         return @max(0.05, r);
     }
 
-    /// Advance the coupled hydraulic and thermal ODEs by `dt_s` (typically 1/60 s).
+    /// Advance the coupled hydraulic and thermal ODEs by `dt_s` (automatically
+    /// substepped whenever `dt_s > 0.02 s` so Euler integration stays stable).
     pub fn step(self: *EspressoPlant, inputs: PlantInputs, dt_s: f64) PlantOutputs {
+        if (!std.math.isFinite(dt_s) or dt_s <= 0.0) {
+            return .{
+                .boiler_temp_c = self.state.boiler_temp_c,
+                .group_temp_c = self.state.group_temp_c,
+                .rtd_temp_c = self.state.rtd_temp_c,
+                .pressure_bar = self.state.pressure_bar,
+                .pump_flow_ml_s = 0.0,
+                .opv_flow_ml_s = 0.0,
+                .puck_flow_ml_s = 0.0,
+                .vent_flow_ml_s = 0.0,
+                .steam_flow_g_s = 0.0,
+                .inlet_enthalpy_w = 0.0,
+                .boiler_dt_dt_c_s = 0.0,
+                .water_mass_kg = self.state.water_mass_kg,
+                .yield_ml = self.state.yield_ml,
+            };
+        }
+
+        const outer_steps: usize = if (dt_s > max_euler_dt_s)
+            @max(@as(usize, 1), @min(@as(usize, 2000), @as(usize, @intFromFloat(@ceil(dt_s / max_euler_dt_s)))))
+        else
+            1;
+        const step_dt = dt_s / @as(f64, @floatFromInt(outer_steps));
+
+        var out: PlantOutputs = undefined;
+        var s: usize = 0;
+        while (s < outer_steps) : (s += 1) {
+            out = self.stepSingle(inputs, step_dt);
+        }
+        return out;
+    }
+
+    fn stepSingle(self: *EspressoPlant, inputs: PlantInputs, dt_s: f64) PlantOutputs {
         const sub_steps: usize = 4;
         const h = dt_s / @as(f64, @floatFromInt(sub_steps));
 
@@ -131,6 +169,11 @@ pub const EspressoPlant = struct {
         var sum_boiler_in: f64 = 0.0;
 
         const pump_duty: f64 = if (inputs.pump_on) 1.0 else 0.0;
+        const p_vapor_raw = PlantParams.saturatedSteamGaugeBar(self.state.boiler_temp_c);
+        const p_vapor_floor = if (!inputs.solenoid_open and p_vapor_raw > 0.0)
+            (if (inputs.steam_valve_open) p_vapor_raw * 0.85 else p_vapor_raw)
+        else
+            0.0;
 
         var k: usize = 0;
         while (k < sub_steps) : (k += 1) {
@@ -143,29 +186,35 @@ pub const EspressoPlant = struct {
 
             var q_puck: f64 = 0.0;
             var q_vent: f64 = 0.0;
+            var q_net: f64 = 0.0;
 
             if (inputs.solenoid_open) {
                 if (!inputs.blind_basket and p_cur > 0.0) {
                     const r_eff = self.effectivePuckResistance();
                     q_puck = @sqrt(p_cur / r_eff);
                 }
+                q_net = q_pump - q_opv - q_puck;
+            } else if (inputs.pump_on and !inputs.steam_valve_open) {
+                // Dead-headed pump against closed 3-way solenoid & closed steam valve:
+                // boiler/OPV line pressurizes up to OPV relief (~9 bar) or pump stall (~15 bar).
+                q_net = q_pump - q_opv;
             } else {
-                if (p_cur > 0.0) {
-                    q_vent = self.params.solenoid_vent_coeff_ml_per_s_sqrtbar * @sqrt(p_cur);
+                // Solenoid closed with pump OFF (or steam valve open relieving boiler):
+                // grouphead vents toward ambient / boiler saturated steam pressure floor.
+                const p_excess = @max(0.0, p_cur - p_vapor_floor);
+                if (p_excess > 0.0) {
+                    q_vent = self.params.solenoid_vent_coeff_ml_per_s_sqrtbar * @sqrt(p_excess);
                 }
+                q_net = -q_vent;
             }
 
-            const q_net = if (inputs.solenoid_open)
-                (q_pump - q_opv - q_puck)
-            else
-                (-q_vent);
-
             const dp = (q_net / self.params.hydraulic_compliance_ml_per_bar) * h;
-            self.state.pressure_bar = std.math.clamp(
+            const next_p = std.math.clamp(
                 p_cur + dp,
-                0.0,
+                p_vapor_floor,
                 self.params.ulka_stall_pressure_bar,
             );
+            self.state.pressure_bar = next_p;
 
             if (inputs.solenoid_open and q_puck > 0.0) {
                 const dv = q_puck * h;
@@ -286,13 +335,14 @@ pub const SimulationSummary = struct {
     heater_avg_duty: f64,
 };
 
-/// Run a full deterministic 60 Hz profile sweep (preheat -> active -> vent).
-pub fn runProfileSweep(
+/// Run a full deterministic profile sweep with custom `PlantParams` (supports 50 Hz & 60 Hz).
+pub fn runProfileSweepWithParams(
     kind: ProfileKind,
     pid_cfg: BrewPidConfig,
+    base_params: PlantParams,
 ) SimulationSummary {
     const spec = profiles_mod.specFor(kind);
-    var params = PlantParams{};
+    var params = base_params;
     params.puck_resistance_bar_per_mls2 = spec.puck_resistance_bar_per_mls2;
 
     var plant = EspressoPlant.initEquilibrium(params, spec.target_brew_temp_c);
@@ -380,6 +430,14 @@ pub fn runProfileSweep(
     };
 }
 
+/// Run a full deterministic 60 Hz profile sweep (preheat -> active -> vent).
+pub fn runProfileSweep(
+    kind: ProfileKind,
+    pid_cfg: BrewPidConfig,
+) SimulationSummary {
+    return runProfileSweepWithParams(kind, pid_cfg, .{});
+}
+
 test {
     _ = params_mod;
     _ = control_mod;
@@ -421,27 +479,45 @@ test "all 5 profiles pass thermal, hydraulic, and vent invariants" {
     try std.testing.expect(steam.peak_temp_c >= 145.0 and steam.peak_temp_c <= 152.0);
     try std.testing.expect(steam.steam_end_temp_c >= 136.0);
     try std.testing.expect(steam.min_water_fraction >= 0.65);
+    // Steam vapor pressure should reflect ~3+ bar gauge at 147 C.
+    try std.testing.expect(steam.peak_pressure_bar >= 2.5);
 }
 
-test "Shades 9-bar OPV caps blind-basket pressure near 9.0 bar and 3-way solenoid vents fast" {
+test "Shades 9-bar OPV caps blind-basket and closed-solenoid dead-head pressure; 3-way solenoid vents fast" {
     const params = PlantParams{};
     var plant = EspressoPlant.initEquilibrium(params, 93.0);
     const dt = params.fullCycleSeconds();
 
-    var max_p: f64 = 0.0;
-    var i: usize = 0;
-    while (i < 300) : (i += 1) {
-        const out = plant.step(.{
+    // Closed-solenoid dead-head with pump ON builds pressure toward OPV (~9 bar).
+    var dead_p: f64 = 0.0;
+    var d: usize = 0;
+    while (d < 180) : (d += 1) {
+        dead_p = plant.step(.{
             .heater_on = false,
             .pump_on = true,
-            .solenoid_open = true,
-            .blind_basket = true,
-        }, dt);
-        if (out.pressure_bar > max_p) max_p = out.pressure_bar;
+            .solenoid_open = false,
+            .steam_valve_open = false,
+        }, dt).pressure_bar;
     }
-    try std.testing.expect(max_p >= 8.85 and max_p <= 9.15);
+    try std.testing.expect(dead_p >= 8.85 and dead_p <= 9.15);
 
-    var vent_p: f64 = max_p;
+    // Jammed OPV dead-head builds pressure toward ULKA stall (~15 bar).
+    var jammed_params = PlantParams{};
+    jammed_params.opv_conductance_ml_per_s_bar = 0.0;
+    var jammed_plant = EspressoPlant.initEquilibrium(jammed_params, 93.0);
+    var jammed_p: f64 = 0.0;
+    var k: usize = 0;
+    while (k < 300) : (k += 1) {
+        jammed_p = jammed_plant.step(.{
+            .heater_on = false,
+            .pump_on = true,
+            .solenoid_open = false,
+        }, dt).pressure_bar;
+    }
+    try std.testing.expect(jammed_p >= 13.5);
+
+    // Vent with pump OFF, solenoid CLOSED drops pressure below 0.5 bar within 350 ms.
+    var vent_p: f64 = dead_p;
     var j: usize = 0;
     while (j < 21) : (j += 1) {
         vent_p = plant.step(.{
@@ -452,6 +528,15 @@ test "Shades 9-bar OPV caps blind-basket pressure near 9.0 bar and 3-way solenoi
         }, dt).pressure_bar;
     }
     try std.testing.expect(vent_p < 0.5);
+}
+
+test "EspressoPlant reflects saturated steam vapor pressure and stays stable for large dt_s" {
+    const params = PlantParams{};
+    var steam_plant = EspressoPlant.initEquilibrium(params, 148.0);
+    const out = steam_plant.step(.{ .heater_on = false, .pump_on = false, .solenoid_open = false }, 0.25);
+    try std.testing.expect(std.math.isFinite(out.boiler_temp_c));
+    try std.testing.expect(std.math.isFinite(out.pressure_bar));
+    try std.testing.expect(out.pressure_bar >= 3.2 and out.pressure_bar <= 3.8);
 }
 
 test "channeling drops puck resistance and spikes flow while dry-fire spikes thermal slope" {

@@ -2,13 +2,17 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap dry-contact rocker switch debouncer with IEC 60335-1 power-on and
-//! Standby-wake OFF->ON edge-arming interlock.
+//! Standby-wake OFF->ON edge-arming interlock, plus Power/Steam edge tracking.
 //!
-//! Safety requirement (IEC 60335-1):
-//!   If the physical Brew (or Steam) rocker switch is already closed (ON) when
-//!   power is applied OR when the machine wakes from Standby via the 6 AM RTC
-//!   schedule, brewing MUST be rejected until the switch is physically turned
-//!   OFF (arming it) and then intentionally turned ON (OFF->ON edge).
+//! Safety requirements:
+//!   - IEC 60335-1: If the physical Brew (or Steam) rocker switch is already
+//!     closed (ON) when power is applied OR when the machine wakes from Standby
+//!     via the 6 AM RTC schedule, brewing/steaming MUST be rejected until the
+//!     switch is physically turned OFF (arming it) and then intentionally turned
+//!     ON (OFF->ON edge).
+//!   - Latching Power rocker: OFF->ON rising edge wakes from Standby; ON->OFF
+//!     falling edge immediately forces Standby (canceling shots/steam/backflush);
+//!     auto-sleep or remote Standby stays asleep even while Power stays ON.
 
 const std = @import("std");
 
@@ -44,6 +48,14 @@ pub const SwitchState = struct {
     brew_falling_edge: bool = false,
     /// Any switch changed state (used to reset auto-sleep inactivity timer).
     any_activity: bool = false,
+    /// Rising edge detected on Power rocker (OFF -> ON) during this tick.
+    power_rising_edge: bool = false,
+    /// Falling edge detected on Power rocker (ON -> OFF) during this tick.
+    power_falling_edge: bool = false,
+    /// Rising edge detected on armed Steam switch during this tick.
+    steam_rising_edge: bool = false,
+    /// Falling edge detected on Steam switch during this tick.
+    steam_falling_edge: bool = false,
 
     pub fn rawBits(self: SwitchState) u8 {
         var b: u8 = 0;
@@ -143,11 +155,14 @@ pub const SwitchManager = struct {
 
     /// Sample physical switches once per control tick (e.g., 100 Hz -> 3 ticks = 30 ms).
     pub fn sample(self: *SwitchManager, raw: RawSwitchLevels) SwitchState {
+        const prev_power = self.power_db.stable;
         const prev_brew = self.brew_db.stable;
+        const prev_steam = self.steam_db.stable;
         const p_chg = self.power_db.update(raw.power, self.debounce_ticks);
         const b_chg = self.brew_db.update(raw.brew, self.debounce_ticks);
         const s_chg = self.steam_db.update(raw.steam, self.debounce_ticks);
 
+        const power_now = self.power_db.stable;
         const brew_now = self.brew_db.stable;
         const steam_now = self.steam_db.stable;
 
@@ -181,11 +196,15 @@ pub const SwitchManager = struct {
 
         const brew_active = brew_now and self.brew_armed;
         const steam_active = steam_now and self.steam_armed;
+        const power_rising = p_chg and power_now and !prev_power;
+        const power_falling = p_chg and !power_now and prev_power;
         const brew_rising = b_chg and brew_active and !prev_brew;
         const brew_falling = b_chg and !brew_now and prev_brew;
+        const steam_rising = s_chg and steam_active and !prev_steam;
+        const steam_falling = s_chg and !steam_now and prev_steam;
 
         return .{
-            .power_on = self.power_db.stable,
+            .power_on = power_now,
             .brew_raw_on = brew_now,
             .steam_raw_on = steam_now,
             .brew_armed = self.brew_armed,
@@ -197,6 +216,10 @@ pub const SwitchManager = struct {
             .brew_rising_edge = brew_rising,
             .brew_falling_edge = brew_falling,
             .any_activity = p_chg or b_chg or s_chg,
+            .power_rising_edge = power_rising,
+            .power_falling_edge = power_falling,
+            .steam_rising_edge = steam_rising,
+            .steam_falling_edge = steam_falling,
         };
     }
 };
@@ -228,6 +251,34 @@ test "IEC 60335-1 rejects Brew switch left ON at boot until OFF->ON cycle" {
     const s_on = sw.sample(.{ .power = true, .brew = true, .steam = false });
     try std.testing.expect(s_on.brew_active);
     try std.testing.expect(s_on.brew_rising_edge);
+}
+
+test "SwitchManager reports Power rocker rising and falling edges cleanly" {
+    var sw = SwitchManager.init(2);
+    const s0 = sw.sample(.{ .power = false, .brew = false, .steam = false });
+    try std.testing.expect(!s0.power_on);
+    try std.testing.expect(!s0.power_rising_edge);
+    try std.testing.expect(!s0.power_falling_edge);
+
+    // OFF -> ON edge after 2 debounce ticks.
+    _ = sw.sample(.{ .power = true, .brew = false, .steam = false });
+    const s_rise = sw.sample(.{ .power = true, .brew = false, .steam = false });
+    try std.testing.expect(s_rise.power_on);
+    try std.testing.expect(s_rise.power_rising_edge);
+    try std.testing.expect(!s_rise.power_falling_edge);
+
+    // Steady ON does not re-fire rising edge.
+    const s_hold = sw.sample(.{ .power = true, .brew = false, .steam = false });
+    try std.testing.expect(s_hold.power_on);
+    try std.testing.expect(!s_hold.power_rising_edge);
+    try std.testing.expect(!s_hold.power_falling_edge);
+
+    // ON -> OFF falling edge after 2 debounce ticks.
+    _ = sw.sample(.{ .power = false, .brew = false, .steam = false });
+    const s_fall = sw.sample(.{ .power = false, .brew = false, .steam = false });
+    try std.testing.expect(!s_fall.power_on);
+    try std.testing.expect(!s_fall.power_rising_edge);
+    try std.testing.expect(s_fall.power_falling_edge);
 }
 
 test "Standby wake re-enforces IEC 60335-1 edge arming for 6 AM RTC wake" {

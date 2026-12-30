@@ -1,16 +1,17 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! End-to-end deterministic plant & control acceptance suite for RA8FW-2082.
-//! Validates all 5 espresso/steam profiles, thermal stability, feedforward droop
-//! reduction, 9-bar OPV relief, puck resistance/channeling, 3-way solenoid vent,
-//! and board profile parity.
+//! End-to-end deterministic plant & control acceptance suite.
+//! Validates all 5 espresso/steam profiles (60 Hz & 50 Hz), thermal stability,
+//! feedforward droop reduction, 9-bar OPV relief, closed-solenoid dead-head pressure,
+//! saturated steam vapor pressure (~3.5 bar @ 148 C), large-dt Euler substepping,
+//! puck resistance/channeling, 3-way solenoid vent, and board profile parity.
 
 const std = @import("std");
 const board = @import("board");
 const plant = @import("plant");
 
-test "E24 machine profile and plant parameters agree on all electrical, thermal, and hydraulic ratings" {
+test "E24 machine profile and plant parameters agree on all electrical, thermal, sensor, and hydraulic ratings" {
     const prof = board.gaggia_e24.profile;
     const params = plant.PlantParams{};
 
@@ -25,9 +26,10 @@ test "E24 machine profile and plant parameters agree on all electrical, thermal,
     try std.testing.expectApproxEqAbs(prof.pump_stall_pressure_bar, params.ulka_stall_pressure_bar, 1e-9);
     try std.testing.expectApproxEqAbs(prof.pump_free_flow_ml_per_s, params.ulka_free_flow_ml_per_s, 1e-9);
     try std.testing.expectApproxEqAbs(prof.opv_crack_bar, params.opv_crack_bar, 1e-9);
+    try std.testing.expectEqual(@as(f64, 4020.0), prof.rtd_r_ref_ohm);
 }
 
-test "E2E deterministic sweeps pass across all 5 canonical profiles" {
+test "E2E deterministic sweeps pass across all 5 canonical profiles (60 Hz and 50 Hz)" {
     const kinds = [_]plant.ProfileKind{
         .flat_9bar,
         .blooming,
@@ -52,6 +54,7 @@ test "E2E deterministic sweeps pass across all 5 canonical profiles" {
             try std.testing.expect(s1.peak_temp_c < board.gaggia_e24.profile.series_thermostat_c);
             try std.testing.expect(s1.steam_end_temp_c >= 136.0);
             try std.testing.expect(s1.min_water_fraction >= 0.65);
+            try std.testing.expect(s1.peak_pressure_bar >= 2.5);
         } else {
             try std.testing.expect(s1.steady_state_error_max_c <= 0.20);
             try std.testing.expect(s1.shot_droop_c < 0.50);
@@ -59,6 +62,16 @@ test "E2E deterministic sweeps pass across all 5 canonical profiles" {
             try std.testing.expect(s1.peak_pressure_bar <= 9.25);
         }
     }
+
+    // 230 V / 50 Hz EU sweep also passes steady-state and intra-shot thermal bounds.
+    const eu_flat = plant.runProfileSweepWithParams(
+        .flat_9bar,
+        .{ .feedforward_enabled = true },
+        plant.PlantParams.forEu230v50hz(),
+    );
+    try std.testing.expect(eu_flat.steady_state_error_max_c <= 0.20);
+    try std.testing.expect(eu_flat.shot_droop_c < 0.50);
+    try std.testing.expect(eu_flat.peak_pressure_bar >= 8.6 and eu_flat.peak_pressure_bar <= 9.25);
 }
 
 test "E2E pump-coupled inlet-water feedforward materially reduces intra-shot thermal droop" {
@@ -66,6 +79,33 @@ test "E2E pump-coupled inlet-water feedforward materially reduces intra-shot the
     const no_ff = plant.runProfileSweep(.flat_9bar, .{ .feedforward_enabled = false });
     try std.testing.expect(with_ff.shot_droop_c < 0.50);
     try std.testing.expect(with_ff.shot_droop_c < no_ff.shot_droop_c);
+}
+
+test "E2E closed-solenoid dead-head pressure, saturated steam vapor pressure, and large-dt Euler stability" {
+    const params = plant.PlantParams{};
+    var dead = plant.EspressoPlant.initEquilibrium(params, 93.0);
+    const dt = params.fullCycleSeconds();
+
+    var max_p: f64 = 0.0;
+    var i: usize = 0;
+    while (i < 180) : (i += 1) {
+        const out = dead.step(.{ .pump_on = true, .solenoid_open = false, .steam_valve_open = false }, dt);
+        if (out.pressure_bar > max_p) max_p = out.pressure_bar;
+    }
+    try std.testing.expect(max_p >= 8.85 and max_p <= 9.15);
+
+    // Saturated steam pressure at 148 C is ~3.5 bar gauge even with pump OFF.
+    var steam = plant.EspressoPlant.initEquilibrium(params, 148.0);
+    const st_out = steam.step(.{ .heater_on = false, .pump_on = false, .solenoid_open = false }, 0.25);
+    try std.testing.expect(std.math.isFinite(st_out.boiler_temp_c));
+    try std.testing.expect(st_out.pressure_bar >= 3.2 and st_out.pressure_bar <= 3.8);
+
+    // Large dt_s = 0.5 s during active pumping stays bounded & finite via automatic substepping.
+    var coarse = plant.EspressoPlant.initEquilibrium(params, 93.0);
+    const c_out = coarse.step(.{ .heater_on = true, .pump_on = true, .solenoid_open = true }, 0.5);
+    try std.testing.expect(std.math.isFinite(c_out.pressure_bar));
+    try std.testing.expect(c_out.pressure_bar >= 0.0 and c_out.pressure_bar <= 15.0);
+    try std.testing.expect(std.math.isFinite(c_out.boiler_temp_c));
 }
 
 test "E2E puck resistance R = P/Q^2, blooming pause, channeling transient, and 3-way vent" {

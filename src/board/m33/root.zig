@@ -5,15 +5,18 @@
 //! and real-time control core (RA8FW-2083).
 //!
 //! Physically isolated from Cortex-M85 UI/network core:
-//!   - Owns all 120 V / 60 Hz mains actuators (H11AA1 zero-cross ISR, full-cycle
-//!     Bresenham boiler SSR & ULKA PSM, 3-way solenoid, optional 24 V BLDC PWM)
-//!   - Owns MAX31865 PT1000 RTD + ADC_B ratiometric 0-16 bar pressure sensors
-//!   - Enforces IEC 60335-1 OFF->ON edge-arming dry-contact switches, 60 s hard
-//!     shot timeout, thermal-slope dT/dt dry-fire & runaway fault latches, and
-//!     UI-independent House Default (93 C / 9 bar) fallback when M85 hangs
-//!   - Drives POEG + IWDT + fw_wdt_supervisor feeding external TPS3823 HV_EN
-//!   - Runs local VBATT Hardware RTC wake-on-schedule (MRAM) and 45-60 min
-//!     auto-sleep opening the 16 A mechanical safety relay in Standby (<0.5 W)
+//!   - Owns all 120 V / 60 Hz (or 230 V / 50 Hz) mains actuators (H11AA1 zero-cross ISR,
+//!     full-cycle Bresenham boiler SSR & ULKA PSM, 3-way solenoid, optional 24 V BLDC PWM)
+//!   - Owns MAX31865 PT1000 RTD (4.02 kOhm R_REF) + ADC_B ratiometric 0-16 bar pressure
+//!   - Enforces IEC 60335-1 OFF->ON edge-arming dry-contact switches, latching Power rocker
+//!     edge transitions, bounded 15 min Steam auto-standby, configurable 60-90 s shot timeout,
+//!     Brew toggle spam/energy guard, post-steam Cooldown, Brew+Steam Hot Water refill,
+//!     Auto-Backflush & Descale interlocks, DreamSteam micro-pulse replenishment, ULKA/OPV
+//!     flow estimation, thermal-slope dry-fire / detached-RTD / standby runaway latches,
+//!     over-pressure & empty-tank guards, and UI-independent House Default fallback
+//!   - Drives POEG + IWDT + WdtSupervisor feeding external TPS3823 HV_EN
+//!   - Runs local VBATT Hardware RTC wake-on-schedule (MRAM, vacation/skip flags) and
+//!     configurable auto-sleep opening the 16 A mechanical safety relay in Standby (<0.5 W)
 
 const std = @import("std");
 
@@ -35,7 +38,7 @@ pub const ControllerConfig = struct {
     switch_debounce_ticks: u8 = 2,
     /// Control loop tick period in milliseconds (default 10 ms = 100 Hz).
     control_tick_ms: u32 = 10,
-    /// Enable fw_wdt_supervisor integration (disable only if caller owns global supervisor).
+    /// Enable WdtSupervisor integration (disable only if caller owns global supervisor).
     use_wdt_supervisor: bool = true,
     wdt_zc_deadline_ms: u32 = 80,
     wdt_ctrl_deadline_ms: u32 = 100,
@@ -44,6 +47,20 @@ pub const ControllerConfig = struct {
     backflush_cycles: u8 = 5,
     backflush_on_ms: u32 = 10_000,
     backflush_off_ms: u32 = 5_000,
+    /// Tightened ready-band tolerance (<= 0.5 C sustained) and grouphead soak duration.
+    ready_band_c: f32 = 0.5,
+    ready_sustain_ms: u32 = 30,
+    heat_soak_ms: u32 = 600_000,
+    /// DreamSteam ULKA pump micro-pulse replenishment when steaming >= 135 C (~3.5% duty).
+    dreamsteam_enabled: bool = true,
+    dreamsteam_pump_duty_permille: u16 = 35,
+    /// Brew+Steam simultaneous Hot Water / Boiler Refill open-loop pump duty (60%).
+    hot_water_pump_duty_permille: u16 = 600,
+    /// Safe 60 C descaling soak/rinse parameters.
+    descale_temp_c: f32 = 60.0,
+    descale_cycles: u8 = 4,
+    descale_pump_ms: u32 = 5_000,
+    descale_soak_ms: u32 = 30_000,
 };
 
 /// Complete zero-heap RA8D2 Cortex-M33 espresso safety & control core.
@@ -67,9 +84,11 @@ pub const EspressoM33Controller = struct {
     pressure_override_bar: ?f32 = null,
 
     last_temp_c: f32 = 25.0,
+    raw_boiler_temp_c: f32 = 25.0,
     last_pressure_bar: f32 = 0.0,
     last_target_temp_c: f32 = pid.house_default_temp_c,
     last_target_pressure_bar: f32 = pid.house_default_pressure_bar,
+    last_flow_ml_s: f32 = 0.0,
     last_heater_duty: u16 = 0,
     last_pump_duty: u16 = 0,
     last_switches: switches.SwitchState = .{},
@@ -79,11 +98,26 @@ pub const EspressoM33Controller = struct {
     shot_elapsed_ms: u32 = 0,
     shot_stop_requested: bool = false,
     backflush_start_ms: u32 = 0,
+    backflush_cycle_num: u8 = 0,
+    descale_start_ms: u32 = 0,
     last_telemetry_ms: u32 = 0,
     last_cmd_id: u32 = 0,
     boot_count: u32 = 1,
     wdt_handles: safety.WdtTaskHandles = .{},
     wdt_active: bool = false,
+
+    rtd_transient_err: bool = false,
+    power_boot_checked: bool = false,
+    cooldown_peak_temp_c: f32 = 0.0,
+    steam_active_since_ms: u32 = 0,
+    steam_timer_active: bool = false,
+    ready_in_band_ms: u32 = 0,
+    heat_soak_ms_accum: u32 = 0,
+    over_pressure_accum_ms: u32 = 0,
+    empty_tank_accum_ms: u32 = 0,
+    last_tick_ms: u32 = 0,
+    has_prev_tick: bool = false,
+    brew_rate_guard: safety.BrewRateGuard = .{},
 
     pub fn init(
         cfg: ControllerConfig,
@@ -103,6 +137,7 @@ pub const EspressoM33Controller = struct {
             .wake = rtc_schedule.WakeScheduleController.loadFromMram(mram_record, now_ms),
             .boot_count = boot_count,
             .last_telemetry_ms = now_ms,
+            .last_tick_ms = now_ms,
         };
         if (cfg.use_wdt_supervisor) {
             if (safety.BareMetalWdtBridge.installAndInit(
@@ -132,16 +167,21 @@ pub const EspressoM33Controller = struct {
         mb.initM33(self.boot_count);
         self.last_rtc = hw.read_rtc(hw.ctx);
         hw.program_rtc_alarm(hw.ctx, self.wake.nextAlarmAfter(self.last_rtc));
-        hw.apply_actuators(hw.ctx, self.ac.forceSafeState());
+        const cs = safety.CriticalSection.enter();
+        const safe_out = self.ac.forceSafeState();
+        hw.apply_actuators(hw.ctx, safe_out);
+        cs.exit();
     }
 
-    /// H11AA1 120 Hz zero-cross ISR entry point (O(1), zero heap).
+    /// H11AA1 zero-cross ISR entry point (O(1), zero heap).
     pub fn onZeroCrossIsr(
         self: *EspressoM33Controller,
         now_us: u32,
         now_ms: u32,
         hw: ra8d2_hw.HardwareOps,
     ) ac_zero_cross.ActuatorOutputs {
+        const cs = safety.CriticalSection.enter();
+        defer cs.exit();
         if (self.wdt_active) {
             safety.BareMetalWdtBridge.checkin(self.wdt_handles.zc_isr, now_ms);
         }
@@ -157,31 +197,63 @@ pub const EspressoM33Controller = struct {
     }
 
     /// Force Standby (<0.5 W, 16 A safety relay OPEN) and arm next RTC wake alarm.
+    /// Marks `power_boot_checked = true` so auto-sleep or remote Standby stays asleep
+    /// even if a latching physical Power rocker remains ON.
     pub fn enterStandby(self: *EspressoM33Controller, hw: ra8d2_hw.HardwareOps) void {
         self.mode = .standby;
+        self.power_boot_checked = true;
         self.shot_elapsed_ms = 0;
         self.shot_stop_requested = false;
+        self.backflush_cycle_num = 0;
         self.last_heater_duty = 0;
         self.last_pump_duty = 0;
+        self.last_flow_ml_s = 0.0;
+        self.steam_timer_active = false;
+        self.ready_in_band_ms = 0;
+        self.over_pressure_accum_ms = 0;
+        self.empty_tank_accum_ms = 0;
         self.boiler_pid.reset();
         self.pressure_pid.reset();
         self.slope_mon.reset();
-        hw.apply_actuators(hw.ctx, self.ac.forceSafeState());
+        const cs = safety.CriticalSection.enter();
+        const safe_out = self.ac.forceSafeState();
+        hw.apply_actuators(hw.ctx, safe_out);
+        cs.exit();
         hw.program_rtc_alarm(hw.ctx, self.wake.nextAlarmAfter(self.last_rtc));
     }
 
-    /// Transition Standby -> Preheat while enforcing IEC 60335-1 switch re-arming.
+    /// Transition Standby -> Preheat (or Cooldown if boiler is hot > 105 C) while
+    /// enforcing IEC 60335-1 switch re-arming.
     pub fn wakeFromStandby(self: *EspressoM33Controller, now_ms: u32) void {
         if (self.faults.hasCriticalFault()) {
             self.mode = .fault;
             return;
         }
+        self.power_boot_checked = true;
         self.sw.requireEdgeRearm();
         self.wake.noteActivity(now_ms);
         self.slope_mon.reset();
         self.boiler_pid.reset();
         self.pressure_pid.reset();
-        self.mode = .preheat;
+        self.ready_in_band_ms = 0;
+        self.steam_timer_active = false;
+        if (self.raw_boiler_temp_c > self.cfg.safety_cfg.max_brew_boiler_c) {
+            self.mode = .cooldown;
+            self.cooldown_peak_temp_c = self.raw_boiler_temp_c;
+        } else {
+            self.mode = .preheat;
+        }
+    }
+
+    fn syncRearmedSwitches(self: *EspressoM33Controller) void {
+        self.faults.power_on_brew_latched = self.sw.power_on_brew_latched;
+        self.faults.power_on_steam_latched = self.sw.power_on_steam_latched;
+        self.last_switches.brew_armed = self.sw.brew_armed;
+        self.last_switches.steam_armed = self.sw.steam_armed;
+        self.last_switches.brew_active = self.sw.brew_db.stable and self.sw.brew_armed;
+        self.last_switches.steam_active = self.sw.steam_db.stable and self.sw.steam_armed;
+        self.last_switches.power_on_brew_latched = self.sw.power_on_brew_latched;
+        self.last_switches.power_on_steam_latched = self.sw.power_on_steam_latched;
     }
 
     /// Deterministic control-loop tick (e.g., 100 Hz / 10 ms).
@@ -192,6 +264,13 @@ pub const EspressoM33Controller = struct {
         hw: ra8d2_hw.HardwareOps,
         mb: *ipc.SharedMailbox,
     ) ac_zero_cross.ActuatorOutputs {
+        const step_dt_ms: u32 = if (self.has_prev_tick)
+            @max(@as(u32, 1), @min(safety.elapsedSince(now_ms, self.last_tick_ms), 1_000))
+        else
+            self.cfg.control_tick_ms;
+        self.last_tick_ms = now_ms;
+        self.has_prev_tick = true;
+
         // 1. Sample RTC, MAX31865 PT1000 RTD, ADC_B pressure, and dry-contact switches.
         self.last_rtc = hw.read_rtc(hw.ctx);
         const rtd_raw = hw.read_max31865(hw.ctx);
@@ -208,12 +287,18 @@ pub const EspressoM33Controller = struct {
             safety.BareMetalWdtBridge.checkin(self.wdt_handles.sensor_poll, now_ms);
         }
 
-        // 2. Process M85 IPC commands & heartbeat (non-fatal House Default fallback if stale).
+        // 2. Process M85 IPC commands & heartbeat (runs even on stuck odd seqlock!).
         self.processIpc(now_ms, hw, mb);
 
-        // 3. Latch sensor, switch, AC zero-cross, and BLDC faults.
+        // 3. Latch sensor, switch, AC zero-cross, BLDC, pressure, and thermal faults.
+        self.rtd_transient_err = rtd_sample.spi_transient_err;
         switch (rtd_sample.fault) {
-            .none => self.last_temp_c = rtd_sample.temp_c,
+            .none => {
+                if (!rtd_sample.spi_transient_err) {
+                    self.last_temp_c = rtd_sample.temp_c;
+                    self.raw_boiler_temp_c = rtd_sample.boiler_temp_c;
+                }
+            },
             .open => self.faults.rtd_open = true,
             .short => self.faults.rtd_short = true,
             .out_of_range => self.faults.rtd_oor = true,
@@ -224,6 +309,7 @@ pub const EspressoM33Controller = struct {
             self.last_pressure_bar = press_sample.filtered_bar;
         }
         self.faults.power_on_brew_latched = sw_state.power_on_brew_latched;
+        self.faults.power_on_steam_latched = sw_state.power_on_steam_latched;
 
         // Check AC zero-cross health whenever active (relay closed or attempting to heat).
         if (self.mode != .standby) {
@@ -235,57 +321,131 @@ pub const EspressoM33Controller = struct {
             }
         }
 
-        // Check over-temperature ceilings and thermal-slope dT/dt dry-fire / stuck TRIAC.
-        const max_allowed_c = if (self.mode == .steaming)
-            self.cfg.safety_cfg.max_steam_boiler_c
-        else
-            self.cfg.safety_cfg.max_brew_boiler_c;
-        if (self.last_temp_c >= self.cfg.safety_cfg.abs_max_boiler_c or
-            (self.mode != .standby and self.last_temp_c >= max_allowed_c))
-        {
-            self.faults.over_temp = true;
-        }
-        if (self.mode != .standby and rtd_sample.fault == .none) {
-            const slope = self.slope_mon.update(now_ms, self.last_temp_c, self.last_heater_duty);
-            if (slope.dry_fire) self.faults.dry_fire_dt_dt = true;
-            if (slope.heater_runaway) self.faults.heater_runaway = true;
+        // Over-pressure critical guard (>= 13.5 bar for >= 1.5 s).
+        if (!press_sample.fault and self.last_pressure_bar >= self.cfg.safety_cfg.over_pressure_bar) {
+            self.over_pressure_accum_ms = self.over_pressure_accum_ms +| step_dt_ms;
+            if (self.over_pressure_accum_ms >= self.cfg.safety_cfg.over_pressure_ms) {
+                self.faults.over_pressure = true;
+            }
+        } else {
+            self.over_pressure_accum_ms = 0;
         }
 
-        // Clear shot timeout once physical Brew switch is turned OFF.
+        // Recoverable empty-tank guard (pump >= 70% & pressure < 0.8 bar for 5 s).
+        const pumping_mode = self.mode == .brewing or self.mode == .backflush or
+            self.mode == .hot_water or self.mode == .descale;
+        if (pumping_mode and !press_sample.fault and
+            self.last_pump_duty >= self.cfg.safety_cfg.empty_tank_min_pump_duty and
+            self.last_pressure_bar < self.cfg.safety_cfg.empty_tank_max_pressure_bar)
+        {
+            self.empty_tank_accum_ms = self.empty_tank_accum_ms +| step_dt_ms;
+            if (self.empty_tank_accum_ms >= self.cfg.safety_cfg.empty_tank_ms) {
+                self.faults.empty_tank = true;
+            }
+        } else {
+            self.empty_tank_accum_ms = 0;
+        }
+
+        // Thermal-slope dT/dt dry-fire, detached-RTD, and stuck-SSR runaway monitor.
+        // Runs EVEN in `.standby` so a welded SSR + stuck relay triggers `heater_runaway`!
+        var slope_verdict = safety.ThermalSlopeMonitor.SlopeVerdict{};
+        if (rtd_sample.fault == .none and !rtd_sample.spi_transient_err) {
+            const below_target_no_flow = (self.mode == .preheat or self.mode == .ready or self.mode == .steaming) and
+                (self.raw_boiler_temp_c < self.last_target_temp_c - 2.0) and
+                (self.last_pump_duty == 0);
+            slope_verdict = self.slope_mon.updateWithContext(
+                now_ms,
+                self.raw_boiler_temp_c,
+                self.last_heater_duty,
+                below_target_no_flow,
+            );
+            if (slope_verdict.dry_fire) self.faults.dry_fire_dt_dt = true;
+            if (slope_verdict.heater_runaway) self.faults.heater_runaway = true;
+            if (slope_verdict.rtd_detached) self.faults.rtd_detached = true;
+        }
+
+        // Over-temperature ceilings using un-offset physical `raw_boiler_temp_c`:
+        //   - >= 152.0 C (`abs_max_boiler_c` < 155 C thermostat): unconditional hard-latch `over_temp`
+        //   - In `.cooldown`: heater is strictly 0; trip `over_temp` if temp rises above cooldown floor
+        //   - In non-steam active modes above 105 C: trip `over_temp` if heating commanded, else `.cooldown`
+        if (self.raw_boiler_temp_c >= self.cfg.safety_cfg.abs_max_boiler_c) {
+            self.faults.over_temp = true;
+        } else if (self.mode == .cooldown) {
+            if (self.raw_boiler_temp_c > self.cfg.safety_cfg.max_brew_boiler_c) {
+                if (self.raw_boiler_temp_c > self.cooldown_peak_temp_c + 1.5 or
+                    (slope_verdict.window_closed and slope_verdict.rate_c_per_s >= self.cfg.safety_cfg.runaway_rate_c_per_s))
+                {
+                    self.faults.over_temp = true;
+                } else if (self.raw_boiler_temp_c < self.cooldown_peak_temp_c) {
+                    self.cooldown_peak_temp_c = self.raw_boiler_temp_c;
+                }
+            }
+        } else if (self.mode != .standby and self.mode != .steaming and self.mode != .fault and !sw_state.steam_active) {
+            if (self.raw_boiler_temp_c > self.cfg.safety_cfg.max_brew_boiler_c) {
+                if (self.last_heater_duty > 0) {
+                    self.faults.over_temp = true;
+                } else {
+                    self.mode = .cooldown;
+                    self.cooldown_peak_temp_c = self.raw_boiler_temp_c;
+                }
+            }
+        }
+
+        // Clear recoverable brew latches once physical Brew switch is turned OFF.
         if (!sw_state.brew_raw_on) {
             self.faults.shot_timeout = false;
+            self.faults.empty_tank = false;
             self.shot_stop_requested = false;
         }
 
-        // 4. Activity tracking & Standby / Wake-on-Schedule state transitions.
-        if (sw_state.any_activity or sw_state.brew_active or sw_state.steam_active) {
+        // 4. Activity tracking, latching Power rocker edges, Steam timeout & Standby transitions.
+        // Note: Steam switch left ON does NOT continuously reset auto-sleep.
+        if (sw_state.any_activity or sw_state.brew_active) {
             self.wake.noteActivity(now_ms);
+        }
+
+        // One-time cold-boot check if latching Power rocker was already ON at wall plug-in.
+        if (!self.power_boot_checked) {
+            self.power_boot_checked = true;
+            if (!self.faults.hasCriticalFault() and self.mode == .standby and sw_state.power_on) {
+                self.wakeFromStandby(now_ms);
+                self.syncRearmedSwitches();
+            }
         }
 
         if (self.faults.hasCriticalFault()) {
             self.mode = .fault;
         } else if (self.mode == .standby) {
-            // Wake on local VBATT RTC schedule (offline-capable) or physical Power switch ON.
-            if (self.wake.checkWakeMatch(self.last_rtc) or sw_state.power_on) {
+            // Wake ONLY on local VBATT RTC schedule or physical Power OFF->ON rising edge!
+            // Auto-sleep or remote IPC Standby stays asleep while Power rocker remains ON.
+            if (self.wake.checkWakeMatch(self.last_rtc) or sw_state.power_rising_edge) {
                 self.wakeFromStandby(now_ms);
-                self.faults.power_on_brew_latched = self.sw.power_on_brew_latched;
-                self.last_switches.brew_armed = self.sw.brew_armed;
-                self.last_switches.steam_armed = self.sw.steam_armed;
-                self.last_switches.brew_active = self.sw.brew_db.stable and self.sw.brew_armed;
-                self.last_switches.steam_active = self.sw.steam_db.stable and self.sw.steam_armed;
-                self.last_switches.power_on_brew_latched = self.sw.power_on_brew_latched;
-                self.last_switches.power_on_steam_latched = self.sw.power_on_steam_latched;
+                self.syncRearmedSwitches();
             }
         } else {
-            // Auto-sleep opens 16 A safety relay after 45-60 min of inactivity.
-            if (self.wake.isAutoSleepExpired(now_ms)) {
+            // Physical Power rocker ON -> OFF immediately enters Standby (cancels shots/steam/backflush).
+            if (sw_state.power_falling_edge) {
                 self.enterStandby(hw);
+            } else if (self.wake.isAutoSleepExpired(now_ms)) {
+                self.enterStandby(hw);
+            } else if (sw_state.steam_active and !sw_state.brew_active) {
+                if (!self.steam_timer_active) {
+                    self.steam_timer_active = true;
+                    self.steam_active_since_ms = now_ms;
+                } else if (safety.elapsedSince(now_ms, self.steam_active_since_ms) >= self.cfg.safety_cfg.max_continuous_steam_ms) {
+                    // Bounded continuous steam inactivity guard -> auto-standby.
+                    self.enterStandby(hw);
+                }
+            } else {
+                self.steam_timer_active = false;
             }
         }
 
-        // 5. Run control state machine and compute actuator duties.
-        const out = self.runControlState(now_ms, now_us, self.last_switches);
+        // 5. Run control state machine and atomically apply actuator outputs under PRIMASK guard.
+        const cs = safety.CriticalSection.enter();
+        const out = self.runControlState(now_ms, now_us, step_dt_ms, self.last_switches);
         hw.apply_actuators(hw.ctx, out);
+        cs.exit();
 
         // 6. Watchdog rail: check in control loop and evaluate POEG + IWDT + TPS3823.
         if (self.wdt_active) {
@@ -294,7 +454,9 @@ pub const EspressoM33Controller = struct {
             if (!rail.supervisor_healthy) {
                 self.faults.wdt_missed = true;
                 self.mode = .fault;
+                const cs_wdt = safety.CriticalSection.enter();
                 hw.apply_actuators(hw.ctx, self.ac.forceSafeState());
+                cs_wdt.exit();
             }
             if (rail.assert_poeg_shutoff) {
                 self.faults.poeg_tripped = true;
@@ -314,7 +476,7 @@ pub const EspressoM33Controller = struct {
         }
 
         // 7. Publish 20 Hz telemetry snapshot to shared-SRAM mailbox.
-        if ((now_ms -% self.last_telemetry_ms) >= ipc.telemetry_period_ms or self.mode == .fault) {
+        if (safety.elapsedSince(now_ms, self.last_telemetry_ms) >= ipc.telemetry_period_ms or self.mode == .fault) {
             self.last_telemetry_ms = now_ms;
             self.publishTelemetry(now_ms, mb);
         }
@@ -330,51 +492,157 @@ pub const EspressoM33Controller = struct {
         var prof = pid.curated_profiles[@backingInt(self.active_profile)];
         if (self.brew_temp_override_c) |t| prof.brew_temp_c = t;
         if (self.pressure_override_bar) |p| {
+            // Scale decline & preinfusion proportionally rather than smashing end_bar = peak_bar.
+            const scale = if (prof.peak_bar > 0.1) p / prof.peak_bar else 1.0;
             prof.peak_bar = p;
-            prof.end_bar = p;
-            if (prof.preinfusion_ms == 0) prof.preinfusion_bar = p;
+            prof.end_bar = std.math.clamp(prof.end_bar * scale, pid.min_pressure_bar, p);
+            if (prof.preinfusion_ms == 0) {
+                prof.preinfusion_bar = p;
+            } else {
+                prof.preinfusion_bar = std.math.clamp(prof.preinfusion_bar * scale, 0.5, p);
+            }
         }
         return prof;
+    }
+
+    fn heaterGated(self: *const EspressoM33Controller, duty: u16, ceiling_c: f32) u16 {
+        // Withhold heater during 2-tick transient SPI read glitches or above ceiling.
+        if (self.rtd_transient_err or !self.rtd.has_good_sample) return 0;
+        if (self.raw_boiler_temp_c >= ceiling_c) return 0;
+        return duty;
     }
 
     fn runControlState(
         self: *EspressoM33Controller,
         now_ms: u32,
         now_us: u32,
+        step_dt_ms: u32,
         sw_state: switches.SwitchState,
     ) ac_zero_cross.ActuatorOutputs {
         if (self.faults.hasCriticalFault() or self.mode == .fault) {
             self.mode = .fault;
+            self.backflush_cycle_num = 0;
             self.last_heater_duty = 0;
             self.last_pump_duty = 0;
+            self.last_flow_ml_s = 0.0;
             return self.ac.forceSafeState();
         }
         if (self.mode == .standby) {
+            self.backflush_cycle_num = 0;
             self.last_heater_duty = 0;
             self.last_pump_duty = 0;
+            self.last_flow_ml_s = 0.0;
+            if (self.raw_boiler_temp_c < 60.0) {
+                self.heat_soak_ms_accum = 0;
+            }
             return self.ac.forceSafeState();
         }
 
         const dt_s: f32 = @as(f32, @floatFromInt(self.cfg.control_tick_ms)) / 1000.0;
         const prof = self.effectiveProfile();
+        const max_shot = self.cfg.safety_cfg.effectiveMaxShotMs();
 
-        // Physical Brew / Steam switch priority (works identically even if M85 crashed).
-        if (sw_state.brew_active and !self.faults.blocksBrew() and !self.shot_stop_requested) {
+        // Update grouphead thermal soak accumulator when boiler is near or above brew temperature.
+        if (self.raw_boiler_temp_c >= prof.brew_temp_c - 2.0) {
+            self.heat_soak_ms_accum = @min(self.heat_soak_ms_accum +| step_dt_ms, self.cfg.heat_soak_ms);
+        } else if (self.raw_boiler_temp_c < 60.0) {
+            self.heat_soak_ms_accum = self.heat_soak_ms_accum -| step_dt_ms;
+        }
+
+        // 1. Brew + Steam simultaneous: Hot Water / Post-Steam Boiler Refill mode.
+        // Solenoid stays STRICTLY CLOSED so hot steam never flashes into the grouphead.
+        if (sw_state.brew_active and sw_state.steam_active and !self.faults.blocksBrew() and !self.shot_stop_requested) {
+            if (self.mode != .hot_water) {
+                self.mode = .hot_water;
+                self.shot_start_ms = now_ms;
+                self.shot_elapsed_ms = 0;
+                self.backflush_cycle_num = 0;
+            } else {
+                self.shot_elapsed_ms = safety.elapsedSince(now_ms, self.shot_start_ms);
+            }
+            if (self.shot_elapsed_ms >= max_shot) {
+                self.faults.shot_timeout = true;
+                self.mode = if (self.raw_boiler_temp_c > prof.brew_temp_c + 2.0) .cooldown else .ready;
+                self.cooldown_peak_temp_c = self.raw_boiler_temp_c;
+                self.last_pump_duty = 0;
+                self.last_heater_duty = 0;
+                self.last_flow_ml_s = 0.0;
+                return self.ac.setCommands(now_us, true, true, 0, 0, false);
+            }
+            const pump_duty = self.cfg.hot_water_pump_duty_permille;
+            self.last_target_temp_c = prof.brew_temp_c;
+            self.last_target_pressure_bar = 0.0;
+            self.last_pump_duty = pump_duty;
+            self.last_heater_duty = 0; // Heater strictly OFF during hot-water refill / cooldown
+            self.last_flow_ml_s = pid.estimateFlowMlPerS(
+                pump_duty,
+                self.last_pressure_bar,
+                true,
+                self.faults.empty_tank,
+                self.faults.pressure_fault,
+                false,
+            );
+            return self.ac.setCommands(now_us, true, true, 0, pump_duty, false);
+        }
+
+        // 2. Physical Brew switch extraction (works identically even if M85 crashed).
+        // Never allow normal brewing while boiler is above brew ceiling (> 105 C).
+        if (sw_state.brew_active and !sw_state.steam_active and
+            !self.faults.blocksBrew() and !self.shot_stop_requested and
+            self.raw_boiler_temp_c <= self.cfg.safety_cfg.max_brew_boiler_c)
+        {
             if (self.mode != .brewing) {
+                if (!self.brew_rate_guard.recordStart(now_ms, self.cfg.safety_cfg.max_brew_toggles_per_min)) {
+                    // Toggle spam rate limit tripped -> reject start cleanly.
+                    self.faults.shot_timeout = true;
+                    self.mode = .ready;
+                    self.last_pump_duty = 0;
+                    self.last_flow_ml_s = 0.0;
+                    const h_duty = self.heaterGated(
+                        self.boiler_pid.stepWithFlow(prof.brew_temp_c, self.last_temp_c, dt_s, 0.0),
+                        self.cfg.safety_cfg.max_brew_boiler_c,
+                    );
+                    self.last_heater_duty = h_duty;
+                    return self.ac.setCommands(now_us, true, true, h_duty, 0, false);
+                }
                 self.mode = .brewing;
                 self.shot_start_ms = now_ms;
                 self.shot_elapsed_ms = 0;
+                self.backflush_cycle_num = 0;
                 self.pressure_pid.reset();
             } else {
-                self.shot_elapsed_ms = now_ms -% self.shot_start_ms;
+                self.shot_elapsed_ms = safety.elapsedSince(now_ms, self.shot_start_ms);
             }
 
-            if (self.shot_elapsed_ms >= self.cfg.safety_cfg.max_shot_ms) {
-                // Hard 60 s shot timeout: stop pump and vent 3-way solenoid immediately.
+            // Mid-shot pressure sensor fault -> cleanly abort and vent 3-way solenoid!
+            if (self.faults.pressure_fault) {
+                self.mode = .ready;
+                self.shot_stop_requested = true;
+                self.last_pump_duty = 0;
+                self.last_flow_ml_s = 0.0;
+                const h_duty = self.heaterGated(
+                    self.boiler_pid.stepWithFlow(prof.brew_temp_c, self.last_temp_c, dt_s, 0.0),
+                    self.cfg.safety_cfg.max_brew_boiler_c,
+                );
+                self.last_heater_duty = h_duty;
+                return self.ac.setCommands(now_us, true, true, h_duty, 0, false);
+            }
+
+            const energy_exceeded = self.brew_rate_guard.updateEnergy(
+                true,
+                step_dt_ms,
+                self.cfg.safety_cfg.max_cumulative_brew_ms,
+            );
+            if (self.shot_elapsed_ms >= max_shot or energy_exceeded) {
+                // Hard shot timeout or cumulative energy cap: stop pump and vent solenoid immediately.
                 self.faults.shot_timeout = true;
                 self.mode = .ready;
                 self.last_pump_duty = 0;
-                const h_duty = self.boiler_pid.step(prof.brew_temp_c, self.last_temp_c, dt_s, 0);
+                self.last_flow_ml_s = 0.0;
+                const h_duty = self.heaterGated(
+                    self.boiler_pid.stepWithFlow(prof.brew_temp_c, self.last_temp_c, dt_s, 0.0),
+                    self.cfg.safety_cfg.max_brew_boiler_c,
+                );
                 self.last_heater_duty = h_duty;
                 return self.ac.setCommands(now_us, true, true, h_duty, 0, false);
             }
@@ -383,70 +651,189 @@ pub const EspressoM33Controller = struct {
             self.last_target_temp_c = prof.brew_temp_c;
             self.last_target_pressure_bar = target_bar;
 
-            const pump_duty = if (self.faults.pressure_fault)
-                // Open-loop safe fallback if pressure transducer wire breaks mid-shot
-                @as(u16, 0)
-            else
-                self.pressure_pid.step(target_bar, self.last_pressure_bar, dt_s);
-
-            const heater_duty = self.boiler_pid.step(prof.brew_temp_c, self.last_temp_c, dt_s, pump_duty);
+            const pump_duty = self.pressure_pid.step(target_bar, self.last_pressure_bar, dt_s);
+            const est_flow = pid.estimateFlowMlPerS(
+                pump_duty,
+                self.last_pressure_bar,
+                true,
+                self.faults.empty_tank,
+                self.faults.pressure_fault,
+                false,
+            );
+            const heater_duty = self.heaterGated(
+                self.boiler_pid.stepWithFlow(prof.brew_temp_c, self.last_temp_c, dt_s, est_flow),
+                self.cfg.safety_cfg.max_brew_boiler_c,
+            );
             self.last_pump_duty = pump_duty;
+            self.last_flow_ml_s = est_flow;
             self.last_heater_duty = heater_duty;
             return self.ac.setCommands(now_us, true, true, heater_duty, pump_duty, true);
         }
 
-        // Handle active Auto-Backflush cycle (only if not interrupted by physical switches).
+        // Decay cumulative brew energy while not actively brewing.
+        _ = self.brew_rate_guard.updateEnergy(false, step_dt_ms, self.cfg.safety_cfg.max_cumulative_brew_ms);
+
+        // 3. Active Auto-Backflush cycle with full safety interlocks.
         if (self.mode == .backflush) {
-            const bf_elapsed = now_ms -% self.backflush_start_ms;
+            const bf_elapsed = safety.elapsedSince(now_ms, self.backflush_start_ms);
             const cycle_ms = self.cfg.backflush_on_ms + self.cfg.backflush_off_ms;
             const total_ms = cycle_ms * @as(u32, self.cfg.backflush_cycles);
-            if (bf_elapsed >= total_ms or self.shot_stop_requested or sw_state.steam_active) {
+            const abort_bf = bf_elapsed >= total_ms or
+                self.shot_stop_requested or
+                self.faults.blocksBrew() or
+                self.faults.pressure_fault or
+                self.faults.over_pressure or
+                self.raw_boiler_temp_c > 110.0 or
+                sw_state.steam_active or
+                sw_state.brew_active;
+            if (abort_bf) {
                 self.mode = .ready;
+                self.backflush_cycle_num = 0;
                 self.last_pump_duty = 0;
+                self.last_flow_ml_s = 0.0;
             } else {
                 const in_cycle = bf_elapsed % cycle_ms;
                 const pressurize = in_cycle < self.cfg.backflush_on_ms;
                 const pump_duty: u16 = if (pressurize) 1000 else 0;
-                const heater_duty = self.boiler_pid.step(prof.brew_temp_c, self.last_temp_c, dt_s, 0);
+                const cycle_idx: u32 = (bf_elapsed / @max(cycle_ms, 1)) + 1;
+                self.backflush_cycle_num = @intCast(@min(cycle_idx, self.cfg.backflush_cycles));
+                // Blind basket = strictly zero flow feedforward!
+                const heater_duty = self.heaterGated(
+                    self.boiler_pid.stepWithFlow(prof.brew_temp_c, self.last_temp_c, dt_s, 0.0),
+                    self.cfg.safety_cfg.max_brew_boiler_c,
+                );
                 self.last_pump_duty = pump_duty;
+                self.last_flow_ml_s = 0.0;
                 self.last_heater_duty = heater_duty;
                 self.shot_elapsed_ms = bf_elapsed;
                 return self.ac.setCommands(now_us, true, true, heater_duty, pump_duty, pressurize);
             }
         }
+        self.backflush_cycle_num = 0;
 
-        // Steam / DreamSteam mode when physical Steam switch is active.
-        if (sw_state.steam_active) {
+        // 4. Safe 60 C Descale soak/rinse mode (solenoid CLOSED; exits through steam wand).
+        if (self.mode == .descale) {
+            const ds_elapsed = safety.elapsedSince(now_ms, self.descale_start_ms);
+            const cycle_ms = self.cfg.descale_pump_ms + self.cfg.descale_soak_ms;
+            const total_ms = cycle_ms * @as(u32, self.cfg.descale_cycles);
+            const abort_ds = ds_elapsed >= total_ms or
+                self.shot_stop_requested or
+                self.faults.blocksBrew() or
+                self.faults.over_pressure or
+                self.raw_boiler_temp_c > 110.0 or
+                sw_state.steam_active or
+                sw_state.brew_active;
+            if (abort_ds) {
+                self.mode = .preheat;
+                self.last_pump_duty = 0;
+                self.last_flow_ml_s = 0.0;
+            } else {
+                const in_cycle = ds_elapsed % @max(cycle_ms, 1);
+                const pump_duty: u16 = if (in_cycle < self.cfg.descale_pump_ms) 500 else 0;
+                self.last_target_temp_c = self.cfg.descale_temp_c;
+                self.last_target_pressure_bar = 0.0;
+                const heater_duty = self.heaterGated(
+                    self.boiler_pid.stepWithFlow(self.cfg.descale_temp_c, self.raw_boiler_temp_c, dt_s, 0.0),
+                    self.cfg.descale_temp_c + 2.0,
+                );
+                self.last_heater_duty = heater_duty;
+                self.last_pump_duty = pump_duty;
+                self.last_flow_ml_s = pid.estimateFlowMlPerS(
+                    pump_duty,
+                    self.last_pressure_bar,
+                    pump_duty > 0,
+                    self.faults.empty_tank,
+                    self.faults.pressure_fault,
+                    false,
+                );
+                self.shot_elapsed_ms = ds_elapsed;
+                return self.ac.setCommands(now_us, true, true, heater_duty, pump_duty, false);
+            }
+        }
+
+        // 5. Steam / DreamSteam mode when physical Steam switch is active.
+        if (sw_state.steam_active and !sw_state.brew_active) {
             self.mode = .steaming;
             self.shot_elapsed_ms = 0;
             self.last_target_temp_c = self.steam_temp_c;
             self.last_target_pressure_bar = 0.0;
-            const heater_duty = self.boiler_pid.step(self.steam_temp_c, self.last_temp_c, dt_s, 0);
+            // Steam PID regulates raw physical boiler temp so brew offset never pushes past 150 C.
+            const heater_duty = self.heaterGated(
+                self.boiler_pid.stepWithFlow(self.steam_temp_c, self.raw_boiler_temp_c, dt_s, 0.0),
+                self.cfg.safety_cfg.max_steam_boiler_c,
+            );
+            // DreamSteam micro-pulse ULKA replenishment (~3.5% Bresenham duty at >= 135 C).
+            const ds_pump_duty: u16 = if (self.cfg.dreamsteam_enabled and
+                self.raw_boiler_temp_c >= 135.0 and
+                !self.faults.empty_tank and
+                !self.faults.bldc_stall and
+                !self.faults.over_pressure)
+                self.cfg.dreamsteam_pump_duty_permille
+            else
+                0;
             self.last_heater_duty = heater_duty;
-            self.last_pump_duty = 0;
-            return self.ac.setCommands(now_us, true, true, heater_duty, 0, false);
+            self.last_pump_duty = ds_pump_duty;
+            self.last_flow_ml_s = 0.0;
+            return self.ac.setCommands(now_us, true, true, heater_duty, ds_pump_duty, false);
         }
 
-        // Preheat / Ready thermal hold.
+        // 6. Post-Steam or Hot-Boot Cooldown: heater strictly 0 until cooled near brew target!
+        const cooldown_exit_c = @min(prof.brew_temp_c + 2.0, self.cfg.safety_cfg.max_brew_boiler_c);
+        if ((self.mode == .steaming or self.mode == .cooldown) and self.raw_boiler_temp_c > cooldown_exit_c) {
+            if (self.mode != .cooldown) {
+                self.mode = .cooldown;
+                self.cooldown_peak_temp_c = self.raw_boiler_temp_c;
+                self.boiler_pid.reset();
+            }
+            self.shot_elapsed_ms = 0;
+            self.ready_in_band_ms = 0;
+            self.last_target_temp_c = prof.brew_temp_c;
+            self.last_target_pressure_bar = 0.0;
+            self.last_heater_duty = 0;
+            self.last_pump_duty = 0;
+            self.last_flow_ml_s = 0.0;
+            return self.ac.setCommands(now_us, true, true, 0, 0, false);
+        }
+
+        // 7. Preheat / Ready thermal hold with tightened <= 0.5 C sustained ready band.
         self.shot_elapsed_ms = 0;
         self.last_target_temp_c = prof.brew_temp_c;
         self.last_target_pressure_bar = prof.peak_bar;
-        if (@abs(prof.brew_temp_c - self.last_temp_c) <= 1.5) {
+        const temp_err = @abs(prof.brew_temp_c - self.last_temp_c);
+        if (temp_err <= self.cfg.ready_band_c) {
+            self.ready_in_band_ms = self.ready_in_band_ms +| step_dt_ms;
+            if (self.ready_in_band_ms >= self.cfg.ready_sustain_ms) {
+                self.mode = .ready;
+            } else if (self.mode != .ready) {
+                self.mode = .preheat;
+            }
+        } else if (self.mode == .ready and temp_err <= self.cfg.ready_band_c + 0.3) {
+            // Small hysteresis prevents jittering around the 0.5 C boundary.
             self.mode = .ready;
         } else {
+            self.ready_in_band_ms = 0;
             self.mode = .preheat;
         }
-        const heater_duty = self.boiler_pid.step(prof.brew_temp_c, self.last_temp_c, dt_s, 0);
+
+        const heater_duty = self.heaterGated(
+            self.boiler_pid.stepWithFlow(prof.brew_temp_c, self.last_temp_c, dt_s, 0.0),
+            self.cfg.safety_cfg.max_brew_boiler_c,
+        );
         self.last_heater_duty = heater_duty;
         self.last_pump_duty = 0;
+        self.last_flow_ml_s = 0.0;
         return self.ac.setCommands(now_us, true, true, heater_duty, 0, false);
     }
 
     fn processIpc(self: *EspressoM33Controller, now_ms: u32, hw: ra8d2_hw.HardwareOps, mb: *ipc.SharedMailbox) void {
-        const cmd = mb.readCommand() orelse return;
-        const stale = self.m85_hb.update(now_ms, cmd.m85_heartbeat_ms);
+        const maybe_cmd = mb.readCommand();
+        // ALWAYS update M85 heartbeat monitor even when `readCommand()` returns null
+        // (e.g. M85 crashed mid-seqlock write leaving `command.seq` stuck odd!).
+        const remote_hb = if (maybe_cmd) |c| c.m85_heartbeat_ms else self.m85_hb.last_seen_hb;
+        const stale = self.m85_hb.update(now_ms, remote_hb);
         self.faults.m85_ui_timeout = stale;
 
+        const cmd = maybe_cmd orelse return;
         if (cmd.cmd_id == 0 or cmd.cmd_id == self.last_cmd_id) return;
         self.last_cmd_id = cmd.cmd_id;
         self.wake.noteActivity(now_ms);
@@ -476,7 +863,10 @@ pub const EspressoM33Controller = struct {
                     if (self.faults.hasCriticalFault()) {
                         mb.writeAck(cmd.cmd_id, .rejected_fault);
                     } else {
-                        if (self.mode == .standby) self.wakeFromStandby(now_ms);
+                        if (self.mode == .standby) {
+                            self.wakeFromStandby(now_ms);
+                            self.syncRearmedSwitches();
+                        }
                         mb.writeAck(cmd.cmd_id, .ok);
                     }
                 } else {
@@ -484,13 +874,18 @@ pub const EspressoM33Controller = struct {
                 }
             },
             .set_targets => {
+                // Validate all provided non-zero fields before mutating state (`0` = unchanged).
+                var next_brew = self.brew_temp_override_c;
+                var next_steam = self.steam_temp_c;
+                var next_press = self.pressure_override_bar;
+
                 if (cmd.target_brew_temp_c_x100 != 0) {
                     const t = @as(f32, @floatFromInt(cmd.target_brew_temp_c_x100)) / 100.0;
                     if (t < pid.min_brew_temp_c or t > pid.max_brew_temp_c) {
                         mb.writeAck(cmd.cmd_id, .rejected_range);
                         return;
                     }
-                    self.brew_temp_override_c = t;
+                    next_brew = t;
                 }
                 if (cmd.target_steam_temp_c_x100 != 0) {
                     const st = @as(f32, @floatFromInt(cmd.target_steam_temp_c_x100)) / 100.0;
@@ -498,7 +893,7 @@ pub const EspressoM33Controller = struct {
                         mb.writeAck(cmd.cmd_id, .rejected_range);
                         return;
                     }
-                    self.steam_temp_c = st;
+                    next_steam = st;
                 }
                 if (cmd.target_pressure_bar_x1000 != 0) {
                     const p = @as(f32, @floatFromInt(cmd.target_pressure_bar_x1000)) / 1000.0;
@@ -506,8 +901,11 @@ pub const EspressoM33Controller = struct {
                         mb.writeAck(cmd.cmd_id, .rejected_range);
                         return;
                     }
-                    self.pressure_override_bar = p;
+                    next_press = p;
                 }
+                self.brew_temp_override_c = next_brew;
+                self.steam_temp_c = next_steam;
+                self.pressure_override_bar = next_press;
                 mb.writeAck(cmd.cmd_id, .ok);
             },
             .update_schedule => {
@@ -540,46 +938,106 @@ pub const EspressoM33Controller = struct {
             },
             .clear_faults => {
                 if (self.faults.hasHardLatchFault()) {
-                    // Dry-fire, heater runaway, and over-temp require power cycle.
+                    // Over-temp, dry-fire, heater runaway, and detached RTD require power cycle.
                     mb.writeAck(cmd.cmd_id, .rejected_interlock);
                     return;
                 }
                 const keep_ui = self.faults.m85_ui_timeout;
-                const keep_sw = self.faults.power_on_brew_latched;
+                const keep_brew_sw = self.faults.power_on_brew_latched;
+                const keep_steam_sw = self.faults.power_on_steam_latched;
                 self.faults = .{};
                 self.faults.m85_ui_timeout = keep_ui;
-                self.faults.power_on_brew_latched = keep_sw;
+                self.faults.power_on_brew_latched = keep_brew_sw;
+                self.faults.power_on_steam_latched = keep_steam_sw;
+                self.over_pressure_accum_ms = 0;
+                self.empty_tank_accum_ms = 0;
                 if (self.mode == .fault) self.mode = .standby;
                 mb.writeAck(cmd.cmd_id, .ok);
             },
             .start_backflush => {
-                if (self.faults.blocksBrew() or self.mode == .standby or self.mode == .brewing) {
+                const mode_ok = (self.mode == .ready or self.mode == .preheat);
+                if (!mode_ok or
+                    self.faults.blocksBrew() or
+                    self.faults.pressure_fault or
+                    self.faults.over_pressure or
+                    self.raw_boiler_temp_c > 110.0)
+                {
                     mb.writeAck(cmd.cmd_id, .rejected_interlock);
                     return;
                 }
                 self.mode = .backflush;
                 self.backflush_start_ms = now_ms;
+                self.backflush_cycle_num = 1;
                 self.shot_stop_requested = false;
                 mb.writeAck(cmd.cmd_id, .ok);
             },
             .stop_shot => {
                 self.shot_stop_requested = true;
-                if (self.mode == .brewing or self.mode == .backflush) {
+                if (self.mode == .brewing or self.mode == .backflush or self.mode == .descale or self.mode == .hot_water) {
                     self.mode = .ready;
+                    self.backflush_cycle_num = 0;
                 }
+                mb.writeAck(cmd.cmd_id, .ok);
+            },
+            .start_descale => {
+                const mode_ok = (self.mode == .ready or self.mode == .preheat or self.mode == .cooldown);
+                if (!mode_ok or
+                    self.faults.blocksBrew() or
+                    self.faults.over_pressure or
+                    self.raw_boiler_temp_c > 110.0)
+                {
+                    mb.writeAck(cmd.cmd_id, .rejected_interlock);
+                    return;
+                }
+                self.mode = .descale;
+                self.descale_start_ms = now_ms;
+                self.shot_stop_requested = false;
+                mb.writeAck(cmd.cmd_id, .ok);
+            },
+            .set_schedule_flags => {
+                const vacation = (cmd.requested_mode & ipc.ScheduleFlagBits.vacation_mode) != 0;
+                const skip_next = (cmd.requested_mode & ipc.ScheduleFlagBits.skip_next_wake) != 0;
+                self.wake.setFlags(vacation, skip_next);
+                hw.save_mram_schedule(hw.ctx, self.wake.record);
+                hw.program_rtc_alarm(hw.ctx, self.wake.nextAlarmAfter(self.last_rtc));
                 mb.writeAck(cmd.cmd_id, .ok);
             },
         }
     }
 
+    pub fn soakPercent(self: *const EspressoM33Controller) u8 {
+        const denom: u64 = @max(@as(u64, self.cfg.heat_soak_ms), 1);
+        const pct: u64 = (@as(u64, self.heat_soak_ms_accum) * 100) / denom;
+        return @intCast(@min(pct, 100));
+    }
+
     pub fn publishTelemetry(self: *const EspressoM33Controller, now_ms: u32, mb: *ipc.SharedMailbox) void {
+        const prof = self.effectiveProfile();
+        const phase: ipc.ActivePhase = if (self.mode == .brewing)
+            pid.profileActivePhase(prof, self.shot_elapsed_ms)
+        else if (self.shot_stop_requested)
+            .complete
+        else
+            .idle;
+
+        const soak_pct = self.soakPercent();
+        var status_flags: u8 = 0;
+        if (self.shot_stop_requested) status_flags |= ipc.TelemetryStatusBits.shot_stop_latched;
+        if (self.mode == .steaming and self.raw_boiler_temp_c >= self.steam_temp_c - 3.0) {
+            status_flags |= ipc.TelemetryStatusBits.steam_ready;
+        }
+        if (soak_pct >= 100) status_flags |= ipc.TelemetryStatusBits.heat_soaked;
+        if (self.wake.isVacationMode()) status_flags |= ipc.TelemetryStatusBits.vacation_mode;
+        if (self.wake.isSkipNextWake()) status_flags |= ipc.TelemetryStatusBits.skip_next_wake;
+        if (self.cfg.dreamsteam_enabled) status_flags |= ipc.TelemetryStatusBits.dreamsteam_enabled;
+
         mb.writeTelemetry(.{
             .uptime_ms = now_ms,
-            .temp_c_x100 = @intFromFloat(@round(self.last_temp_c * 100.0)),
-            .target_temp_c_x100 = @intFromFloat(@round(self.last_target_temp_c * 100.0)),
-            .pressure_bar_x1000 = @intFromFloat(@round(@max(self.last_pressure_bar, 0.0) * 1000.0)),
-            .target_pressure_bar_x1000 = @intFromFloat(@round(@max(self.last_target_pressure_bar, 0.0) * 1000.0)),
-            .flow_ml_s_x100 = 0,
+            .temp_c_x100 = pid.safeRoundToI32(self.last_temp_c * 100.0, -5000.0, 30000.0),
+            .target_temp_c_x100 = pid.safeRoundToI32(self.last_target_temp_c * 100.0, 0.0, 20000.0),
+            .pressure_bar_x1000 = pid.safeRoundToU32(self.last_pressure_bar * 1000.0, 0.0, 25000.0),
+            .target_pressure_bar_x1000 = pid.safeRoundToU32(self.last_target_pressure_bar * 1000.0, 0.0, 25000.0),
+            .flow_ml_s_x100 = pid.safeRoundToU16(self.last_flow_ml_s * 100.0, 0.0, 65535.0),
             .heater_duty_permille = self.last_heater_duty,
             .pump_duty_permille = self.last_pump_duty,
             .shot_elapsed_ms = self.shot_elapsed_ms,
@@ -602,6 +1060,12 @@ pub const EspressoM33Controller = struct {
             .rtc_hour = self.last_rtc.hour,
             .rtc_minute = self.last_rtc.minute,
             .rtc_second = self.last_rtc.second,
+            .reserved = .{
+                @backingInt(phase),
+                status_flags,
+                soak_pct,
+                self.backflush_cycle_num,
+            },
         });
     }
 };
@@ -653,7 +1117,8 @@ const FakeRig = struct {
         if (self.rtd_open) return .{ .rtd_msb = 0xFF, .rtd_lsb = 0xFE, .fault_reg = sensors.Max31865FaultBits.rtd_high_thresh };
         if (self.rtd_short) return .{ .rtd_msb = 0x00, .rtd_lsb = 0x00, .fault_reg = 0x00 };
         const r = sensors.celsiusToRtdOhm(self.temp_c, 1000.0);
-        const adc15: u16 = @intFromFloat(@round((r / 4300.0) * 32768.0));
+        const r_ref = (sensors.Max31865Config{}).r_ref_ohm;
+        const adc15: u16 = @intFromFloat(@round((r / r_ref) * 32768.0));
         const word: u16 = adc15 << 1;
         return .{ .rtd_msb = @intCast(word >> 8), .rtd_lsb = @intCast(word & 0xFF), .fault_reg = 0 };
     }
@@ -833,7 +1298,7 @@ test "E2E: 6:15 AM scheduled RTC wake with latched Brew switch rejects brew (IEC
 }
 
 test "E2E: M85 UI crash activates House Default 93 C / 9 bar physical-switch fallback shot" {
-    var rig = FakeRig{ .temp_c = 93.0, .pressure_adc = 1600 }; // ~4.6 bar -> pump drives toward 9 bar
+    var rig = FakeRig{ .temp_c = 93.0, .pressure_adc = 820 }; // ~2.0 bar -> active PI & ramp to 9 bar
     var mb = ipc.SharedMailbox{};
     var ctrl = EspressoM33Controller.init(.{
         .switch_debounce_ticks = 1,
@@ -855,7 +1320,7 @@ test "E2E: M85 UI crash activates House Default 93 C / 9 bar physical-switch fal
     try std.testing.expect(!ctrl.m85_hb.fallback_active);
     try std.testing.expectApproxEqAbs(@as(f32, 91.5), ctrl.last_target_temp_c, 0.05);
 
-    // M85 hangs (heartbeat frozen at 100 ms past 500 ms timeout) -> House Default 93 C / 9 bar!
+    // M85 hangs (heartbeat frozen at 100 ms past 500 ms timeout) -> House Default 93 C / flat_9bar!
     clk.stepMs(&ctrl, &rig, &mb, 600, true);
     rig.sw.brew = true;
     clk.stepMs(&ctrl, &rig, &mb, 20, true);
@@ -864,9 +1329,16 @@ test "E2E: M85 UI crash activates House Default 93 C / 9 bar physical-switch fal
     try std.testing.expect(!ctrl.faults.hasCriticalFault());
     try std.testing.expectEqual(ipc.MachineMode.brewing, ctrl.mode);
     try std.testing.expectApproxEqAbs(@as(f32, 93.0), ctrl.last_target_temp_c, 0.05);
-    try std.testing.expectApproxEqAbs(@as(f32, 9.0), ctrl.last_target_pressure_bar, 0.05);
+    // Unified flat_9bar: 2.0 bar preinfusion for 4000 ms, then 9.0 bar extraction.
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), ctrl.last_target_pressure_bar, 0.05);
     try std.testing.expect(rig.last_out.safety_relay_closed);
     try std.testing.expect(rig.last_out.solenoid_open);
+    try std.testing.expect(ctrl.last_pump_duty > 0);
+
+    // Advance past 4000 ms preinfusion -> main 9.0 bar extraction!
+    rig.pressure_adc = 1600; // ~5.8 bar -> drives pump toward 9.0 bar
+    clk.stepMs(&ctrl, &rig, &mb, 4_000, true);
+    try std.testing.expectApproxEqAbs(@as(f32, 9.0), ctrl.last_target_pressure_bar, 0.05);
     try std.testing.expect(ctrl.last_pump_duty > 0);
 }
 
@@ -918,10 +1390,10 @@ test "E2E: Dry-fire dT/dt during unattended 6:15 AM wake trips hard fault latch"
     try std.testing.expectEqual(ipc.MachineMode.preheat, ctrl.mode);
     try std.testing.expectEqual(@as(u16, 1000), ctrl.last_heater_duty);
 
-    // Simulate dry empty boiler rising +6.0 C/s across 2.2 s -> dry-fire hard fault latch!
+    // Simulate realistic 1.10 kg dry boiler rising +2.9 C/s across 2.2 s -> dry-fire hard fault latch!
     var step: u32 = 0;
     while (step < 22) : (step += 1) {
-        rig.temp_c += 0.6; // +6.0 C/s over 100 ms steps
+        rig.temp_c += 0.29; // +2.9 C/s over 100 ms steps
         clk.stepMs(&ctrl, &rig, &mb, 100, true);
     }
     try std.testing.expect(ctrl.faults.dry_fire_dt_dt);
@@ -985,7 +1457,8 @@ test "E2E: Missing 60 Hz zero-cross and 45 min auto-sleep both open 16 A safety 
     try std.testing.expectEqual(ipc.MachineMode.fault, ctrl.mode);
     try std.testing.expect(!rig.last_out.safety_relay_closed);
 
-    // Fresh controller tests 45 min auto-sleep opening the 16 A safety relay cleanly.
+    // Fresh controller tests 45 min auto-sleep opening the 16 A safety relay AND staying asleep
+    // even while latching Power rocker remains physically ON!
     var ctrl2 = EspressoM33Controller.init(.{
         .switch_debounce_ticks = 1,
         .use_wdt_supervisor = false,
@@ -998,9 +1471,15 @@ test "E2E: Missing 60 Hz zero-cross and 45 min auto-sleep both open 16 A safety 
 
     // Advance inactivity timestamp to 45 min -> Standby with 16 A relay OPEN.
     const t_sleep_ms: u32 = 45 * 60_000 + 20;
-    const t_sleep_us: u32 = 33_332; // exact +8333 us after 24999 us last edge
+    const t_sleep_us: u32 = 33_332;
     _ = ctrl2.onZeroCrossIsr(t_sleep_us, t_sleep_ms, rig.ops());
     _ = ctrl2.stepControlTick(t_sleep_ms, t_sleep_us + 2_000, rig.ops(), &mb);
+    try std.testing.expectEqual(ipc.MachineMode.standby, ctrl2.mode);
+    try std.testing.expect(!rig.last_out.safety_relay_closed);
+
+    // Next ticks with latching Power rocker STILL ON must STAY in Standby!
+    _ = ctrl2.stepControlTick(t_sleep_ms + 10, t_sleep_us + 12_000, rig.ops(), &mb);
+    _ = ctrl2.stepControlTick(t_sleep_ms + 20, t_sleep_us + 22_000, rig.ops(), &mb);
     try std.testing.expectEqual(ipc.MachineMode.standby, ctrl2.mode);
     try std.testing.expect(!rig.last_out.safety_relay_closed);
 }
@@ -1029,7 +1508,6 @@ test "E2E: M33 watchdog task hang stops feeding IWDT and TPS3823 and trips POEG"
     try std.testing.expect(ctrl.faults.wdt_missed);
     try std.testing.expect(rig.poeg_shutoff);
     try std.testing.expect(!rig.last_out.safety_relay_closed);
-    // Once overdue, TPS3823 WDI stops strobing and IWDT stops feeding.
     try std.testing.expect(rig.tps_strobes < tps_before + 6);
     try std.testing.expect(rig.iwdt_feeds < iwdt_before + 6);
 }
@@ -1058,9 +1536,15 @@ test "E2E: DreamSteam 148 C mode and auto-backflush cycle via IPC" {
     try std.testing.expect(!rig.last_out.solenoid_open);
     try std.testing.expectEqual(@as(u16, 1000), ctrl.last_heater_duty);
 
-    // Exit steam and trigger 1-click Auto-Backflush over IPC.
-    rig.sw.steam = false;
+    // At 145 C (>= 135 C), DreamSteam engages 3.5% ULKA pump micro-pulsing!
+    rig.temp_c = 145.0;
     clk.stepMs(&ctrl, &rig, &mb, 20, true);
+    try std.testing.expectEqual(@as(u16, 35), ctrl.last_pump_duty);
+
+    // Cool back to 93 C, exit steam, and trigger 1-click Auto-Backflush over IPC.
+    rig.temp_c = 93.0;
+    rig.sw.steam = false;
+    clk.stepMs(&ctrl, &rig, &mb, 40, true);
     mb.writeCommand(.{
         .cmd_id = 1,
         .m85_heartbeat_ms = clk.now_ms,
@@ -1094,7 +1578,7 @@ test "E2E: IPC commands validate targets, update MRAM schedule, sync RTC, and re
     var clk = SimClock{};
     clk.stepMs(&ctrl, &rig, &mb, 30, true);
 
-    // Out-of-range brew target (120 C) rejected cleanly.
+    // Out-of-range brew target (120 C) and steam target (155 C > 150 C) rejected cleanly.
     mb.writeCommand(.{
         .cmd_id = 1,
         .m85_heartbeat_ms = clk.now_ms,
@@ -1161,7 +1645,7 @@ test "E2E: IPC commands validate targets, update MRAM schedule, sync RTC, and re
 }
 
 test "E2E: BLDC pump mode detects tachometer stall mid-shot and halts brew" {
-    var rig = FakeRig{ .temp_c = 93.0, .pressure_adc = 1400 };
+    var rig = FakeRig{ .temp_c = 93.0, .pressure_adc = 620 }; // ~1.0 bar -> drives BLDC toward 2.0 bar PI
     var mb = ipc.SharedMailbox{};
     var ctrl = EspressoM33Controller.init(.{
         .switch_debounce_ticks = 1,
