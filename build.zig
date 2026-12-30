@@ -132,6 +132,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "board", .module = board_mod },
             .{ .name = "plant", .module = plant_mod },
             .{ .name = "ui", .module = ui_mod },
+            .{ .name = "ble", .module = ble_mod },
+            .{ .name = "net", .module = net_mod },
         },
     });
     const cpu1_host_mod = b.createModule(.{
@@ -176,6 +178,18 @@ pub fn build(b: *std.Build) void {
         .target = cpu0_target,
         .optimize = .ReleaseSmall,
     });
+    const net_fs_m85 = b.createModule(.{
+        .root_source_file = b.path("src/net/root.zig"),
+        .target = cpu0_target,
+        .optimize = .ReleaseSmall,
+        .unwind_tables = .none,
+    });
+    const ble_fs_m85 = b.createModule(.{
+        .root_source_file = b.path("src/ble/root.zig"),
+        .target = cpu0_target,
+        .optimize = .ReleaseSmall,
+        .unwind_tables = .none,
+    });
     const board_fs_m33 = b.createModule(.{
         .root_source_file = b.path("src/board/root.zig"),
         .target = cpu1_target,
@@ -201,6 +215,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "board", .module = board_fs_m85 },
             .{ .name = "plant", .module = plant_fs_m85 },
             .{ .name = "ui", .module = ui_fs_m85 },
+            .{ .name = "ble", .module = ble_fs_m85 },
+            .{ .name = "net", .module = net_fs_m85 },
         },
     });
     const cpu1_m33_mod = b.createModule(.{
@@ -239,33 +255,9 @@ pub fn build(b: *std.Build) void {
     cpu1_elf.link_function_sections = true;
     cpu1_elf.link_data_sections = true;
 
-    const net_fs_m85 = b.createModule(.{
-        .root_source_file = b.path("src/net/root.zig"),
-        .target = cpu0_target,
-        .optimize = .ReleaseSmall,
-        .unwind_tables = .none,
-    });
-    const net_m85_obj = b.addObject(.{
-        .name = "ra8_espresso_net_m85",
-        .root_module = net_fs_m85,
-    });
-
-    const ble_fs_m85 = b.createModule(.{
-        .root_source_file = b.path("src/ble/root.zig"),
-        .target = cpu0_target,
-        .optimize = .ReleaseSmall,
-        .unwind_tables = .none,
-    });
-    const ble_m85_obj = b.addObject(.{
-        .name = "ra8_espresso_ble_m85",
-        .root_module = ble_fs_m85,
-    });
-
-    const fs_step = b.step("freestanding", "Build freestanding RA8D2 Cortex-M85 (cpu0) and Cortex-M33 (cpu1) ELFs");
+    const fs_step = b.step("freestanding", "Build freestanding RA8D2 Cortex-M85 (cpu0 with BLE+Net) and Cortex-M33 (cpu1) ELFs");
     fs_step.dependOn(&b.addInstallArtifact(cpu0_elf, .{}).step);
     fs_step.dependOn(&b.addInstallArtifact(cpu1_elf, .{}).step);
-    fs_step.dependOn(&net_m85_obj.step);
-    fs_step.dependOn(&ble_m85_obj.step);
 
     // Optional ra8-emulator CustomPart, 7-scenario SIL fault gate, and `--web` preview.
     if (with_emu) {

@@ -15,6 +15,9 @@ pub const http1_server = @import("http1_server.zig");
 pub const mqtt_ha = @import("mqtt_ha.zig");
 pub const ntp_rtc = @import("ntp_rtc.zig");
 pub const ota_dualchip = @import("ota_dualchip.zig");
+pub const c6_transport = @import("c6_transport.zig");
+pub const mdns_prov = @import("mdns_prov.zig");
+pub const ipc_bridge = @import("ipc_bridge.zig");
 
 comptime {
     _ = state;
@@ -24,6 +27,9 @@ comptime {
     _ = mqtt_ha;
     _ = ntp_rtc;
     _ = ota_dualchip;
+    _ = c6_transport;
+    _ = mdns_prov;
+    _ = ipc_bridge;
 }
 
 test {
@@ -34,4 +40,7 @@ test {
     _ = mqtt_ha;
     _ = ntp_rtc;
     _ = ota_dualchip;
+    _ = c6_transport;
+    _ = mdns_prov;
+    _ = ipc_bridge;
 }

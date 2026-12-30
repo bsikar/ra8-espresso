@@ -291,3 +291,53 @@ test "OTA max_ra8_image_bytes matches symmetric MRAM_APP_SLOT_A/B partitions" {
     try std.testing.expectEqual(board.linker_contract.mram_app_slot_a.size, board.linker_contract.mram_app_slot_b.size);
     try std.testing.expectEqual(board.linker_contract.mram_app_slot_a.size, ota.max_ra8_image_bytes);
 }
+
+test "E2E (RA8FW-2294): C6 SPI/TCP/HCI transport, mDNS ra8-espresso.local, Wi-Fi provisioning, and IPC bridge" {
+    var c6 = net.c6_transport.C6HostTransport{};
+    var mdns = net.mdns_prov.MdnsResponder{};
+    var prov = net.mdns_prov.WifiProvisioner{};
+    var st = net.state.EspressoNetState.init();
+
+    // 1. Provision Wi-Fi via SoftAP captive portal and verify C6 connect command queued.
+    var http_resp: [512]u8 = undefined;
+    const ok_resp = prov.handleSoftApHttp(
+        "/api/wifi/provision",
+        true,
+        "{\"ssid\":\"EspressoNet\",\"password\":\"crema2026\"}",
+        &http_resp,
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, ok_resp, "ra8-espresso.local") != null);
+    try std.testing.expect(c6.requestWifiConnect(prov.creds.ssidSlice(), prov.creds.passSlice()));
+    try std.testing.expectEqual(net.c6_transport.WifiMode.connecting, c6.wifi.mode);
+
+    // 2. C6 confirms association + IP -> mDNS answers ra8-espresso.local A query!
+    var wire: [@sizeOf(net.c6_transport.FrameHeader) + 64]u8 = undefined;
+    const wlen = net.c6_transport.C6HostTransport.encodeFrame(
+        .serial_ctrl,
+        0,
+        1,
+        "WIFI:1:10.0.0.55:-49:EspressoNet",
+        &wire,
+    ).?;
+    try std.testing.expect(c6.ingestWireFrame(wire[0..wlen]));
+    try std.testing.expectEqual(net.c6_transport.WifiMode.connected, c6.wifi.mode);
+
+    var ann_buf: [128]u8 = undefined;
+    const ann = mdns.buildAnnouncement(c6.wifi.ip_v4, &ann_buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u8, &c6.wifi.ip_v4, ann[ann.len - 4 ..]);
+
+    // 3. Bridge REST commands cleanly to ESP1 payloads.
+    try std.testing.expect(st.trySetPower(true));
+    try std.testing.expect(st.setTargetTempX100(9350));
+    switch (net.ipc_bridge.drainNextCommand(&st, 10, 1000)) {
+        .send_ipc => |c| try std.testing.expectEqual(net.ipc_bridge.Esp1Cmd.set_mode, c.cmd_type),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (net.ipc_bridge.drainNextCommand(&st, 11, 1050)) {
+        .send_ipc => |c| {
+            try std.testing.expectEqual(net.ipc_bridge.Esp1Cmd.set_targets, c.cmd_type);
+            try std.testing.expectEqual(@as(i32, 9350), c.target_brew_temp_c_x100);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}

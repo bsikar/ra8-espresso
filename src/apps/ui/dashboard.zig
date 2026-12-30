@@ -394,9 +394,11 @@ pub const Dashboard = struct {
     settings_locked: bool = false,
     standby_screensaver_enabled: bool = true,
     standby_dimmed: bool = false,
-    wifi_connected: bool = true,
-    wifi_ip_buf: [24]u8 = initBuf24("192.168.1.42"),
-    wifi_ip_len: u8 = 12,
+    wifi_connected: bool = false,
+    wifi_ip_buf: [24]u8 = initBuf24("0.0.0.0"),
+    wifi_ip_len: u8 = 7,
+    wifi_status: ipc.WifiUiStatus = .{},
+    pending_profile_upload: bool = false,
     backflush_ctrl: backflush.BackflushController = .{},
     descale_ctrl: backflush.DescaleController = .{},
     backflush_active: bool = false,
@@ -437,6 +439,23 @@ pub const Dashboard = struct {
 
     pub fn toastMessage(self: *const Dashboard) []const u8 {
         return self.toast_buf[0..self.toast_len];
+    }
+
+    pub fn updateWifiStatus(self: *Dashboard, st: ipc.WifiUiStatus) void {
+        self.wifi_status = st;
+        self.wifi_connected = st.connected;
+        self.wifi_ip_buf = st.ip_buf;
+        self.wifi_ip_len = st.ip_len;
+    }
+
+    pub fn updateOtaStatus(self: *Dashboard, st: ipc.OtaUiStatus) void {
+        self.ota = st;
+    }
+
+    pub fn takePendingProfileProgram(self: *Dashboard) ?ipc.ProfileProgramWire {
+        if (!self.pending_profile_upload) return null;
+        self.pending_profile_upload = false;
+        return self.profile_table[@backingInt(self.selected_profile)].toWireProgram();
     }
 
     pub fn setToast(self: *Dashboard, msg: []const u8, is_error: bool) void {
@@ -806,6 +825,7 @@ pub const Dashboard = struct {
             .pe_apply => {
                 const idx = @backingInt(self.selected_profile);
                 const prof = self.profile_table[idx];
+                self.pending_profile_upload = true;
                 self.queueCommand(.{
                     .cmd_type = @backingInt(ipc.CommandType.set_targets),
                     .profile_id = idx,
@@ -1656,12 +1676,35 @@ pub const Dashboard = struct {
 
         gfx.drawCard(mode, surf, layout.wifi_card, .panel, .border, false, drw);
         gfx.drawText(mode, surf, 532, 152, 2, .accent_crema, "COMPANION WEB & WI-FI");
-        gfx.drawText(mode, surf, 532, 194, 2, if (self.wifi_connected) .ok_green else .warn_amber, if (self.wifi_connected) "Wi-Fi: Connected" else "Wi-Fi: Offline");
-        gfx.drawText(mode, surf, 532, 228, 2, .text_primary, "URL: http://espresso.local");
-        gfx.drawText(mode, surf, 532, 260, 2, .text_muted, self.wifi_ip_buf[0..self.wifi_ip_len]);
-        gfx.drawText(mode, surf, 532, 296, 2, .ok_green, self.ota.phase.label());
-        gfx.drawProgressBar(mode, surf, .{ .x = 760, .y = 296, .w = 220, .h = 20 }, self.ota.progress_pct, .ok_green, drw);
-        gfx.drawText(mode, surf, 532, 336, 2, .text_muted, "Firmware: v1.0.0 (Bank A)");
+        const wifi_lbl = if (self.wifi_connected)
+            "Wi-Fi: Connected"
+        else if (self.wifi_status.provisioning_ap)
+            "Wi-Fi: Setup AP"
+        else
+            "Wi-Fi: Offline";
+        gfx.drawText(mode, surf, 532, 186, 2, if (self.wifi_connected) .ok_green else .warn_amber, wifi_lbl);
+        var wifi_meta_buf: [48]u8 = undefined;
+        const wifi_meta = std.fmt.bufPrint(&wifi_meta_buf, "{s} ({d} dBm)", .{
+            self.wifi_status.ssidSlice(), self.wifi_status.rssi_dbm,
+        }) catch self.wifi_status.ssidSlice();
+        gfx.drawText(mode, surf, 532, 214, 2, .text_muted, wifi_meta);
+        gfx.drawText(mode, surf, 532, 242, 2, .text_primary, "http://ra8-espresso.local");
+        var ip_mqtt_buf: [48]u8 = undefined;
+        const ip_mqtt = std.fmt.bufPrint(&ip_mqtt_buf, "{s} | MQTT:{s}", .{
+            self.wifi_status.ipSlice(),
+            if (self.wifi_status.mqtt_connected) "ON" else "OFF",
+        }) catch self.wifi_status.ipSlice();
+        gfx.drawText(mode, surf, 532, 270, 2, .text_muted, ip_mqtt);
+        gfx.drawText(mode, surf, 532, 304, 2, .ok_green, self.ota.phase.label());
+        gfx.drawProgressBar(mode, surf, .{ .x = 760, .y = 304, .w = 220, .h = 20 }, self.ota.progress_pct, .ok_green, drw);
+        var fw_buf: [40]u8 = undefined;
+        const fw_lbl = std.fmt.bufPrint(&fw_buf, "FW v{d}.{d}.{d} (Bank {s})", .{
+            self.ota.version_major,
+            self.ota.version_minor,
+            self.ota.version_patch,
+            if (self.ota.active_bank == 0) "A" else "B",
+        }) catch "FW v0.1.0";
+        gfx.drawText(mode, surf, 532, 340, 2, .text_muted, fw_lbl);
 
         gfx.drawCard(mode, surf, layout.ota_btn, .panel_alt, .border, self.isFocused(.ota_action), drw);
         gfx.drawTextCentered(mode, surf, layout.ota_btn, 2, .white, "OTA CHECK");

@@ -721,3 +721,75 @@ test "Safety E2E: Full-cycle Bresenham boiler SSR and ULKA PSM maintain zero DC 
     try std.testing.expect(boiler_pos > 90 and boiler_pos < 110);
     try std.testing.expect(ulka_pos > 175 and ulka_pos < 195);
 }
+
+test "Safety E2E (RA8FW-2291): multi-stage ProfileProgram CRC32 slot upload, FlowPid cap, and sensor exit triggers" {
+    var ipc_mem = m33.profile_program.SharedIpcMemory{};
+    var rig = TestRig{ .temp_c = 93.0, .pressure_adc = 410 };
+    var ctrl = m33.EspressoM33Controller.init(.{
+        .use_wdt_supervisor = false,
+        .ready_sustain_ms = 20,
+    }, .{}, 0, 1);
+    ctrl.attachSharedIpcMemory(&ipc_mem);
+    ctrl.start(rig.ops(), &ipc_mem.mailbox);
+
+    // Boot and advance to ready with M85 heartbeat alive.
+    var t_ms: u32 = 10;
+    var t_us: u32 = 10_000;
+    while (t_ms <= 100) : (t_ms += 10) {
+        _ = ctrl.onZeroCrossIsr(t_us, t_ms, rig.ops());
+        t_us += 8_333;
+        _ = ctrl.onZeroCrossIsr(t_us, t_ms, rig.ops());
+        t_us += 1_667;
+        ipc_mem.mailbox.writeCommand(.{ .cmd_id = 0, .m85_heartbeat_ms = t_ms });
+        _ = ctrl.stepControlTick(t_ms, t_us, rig.ops(), &ipc_mem.mailbox);
+    }
+    try std.testing.expectEqual(m33.ipc.MachineMode.ready, ctrl.mode);
+
+    // Publish Slayer multi-stage ProfileProgram into double-buffered CRC32 ActiveProfileSlot and send load_profile!
+    try std.testing.expect(ipc_mem.profile_slot.publish(m33.profile_program.presetSlayer()));
+    ipc_mem.mailbox.writeCommand(.{
+        .cmd_id = 55,
+        .m85_heartbeat_ms = t_ms,
+        .cmd_type = @backingInt(m33.ipc.CommandType.load_profile),
+    });
+    _ = ctrl.onZeroCrossIsr(t_us, t_ms, rig.ops());
+    t_us += 8_333;
+    _ = ctrl.stepControlTick(t_ms + 10, t_us, rig.ops(), &ipc_mem.mailbox);
+    try std.testing.expectEqual(@as(u32, 55), ipc_mem.mailbox.ack.last_cmd_id);
+    try std.testing.expectEqual(@as(u8, @backingInt(m33.ipc.AckStatus.ok)), ipc_mem.mailbox.ack.last_status);
+    try std.testing.expect(ctrl.has_custom_program);
+
+    // Start brew: stage 0 is flow-controlled pre-wet (1.2 mL/s, 93.5 C, exits at pressure >= 2.0 bar).
+    rig.sw.brew = true;
+    t_ms += 20;
+    for (0..4) |_| {
+        _ = ctrl.onZeroCrossIsr(t_us, t_ms, rig.ops());
+        t_us += 8_333;
+        _ = ctrl.stepControlTick(t_ms, t_us, rig.ops(), &ipc_mem.mailbox);
+        t_ms += 10;
+    }
+    try std.testing.expectEqual(m33.ipc.MachineMode.brewing, ctrl.mode);
+    try std.testing.expectEqual(@as(u8, 0), ctrl.profile_runner.stage_idx);
+    try std.testing.expectApproxEqAbs(@as(f32, 93.5), ctrl.last_target_temp_c, 0.05);
+
+    // Pressure reaches 2.5 bar (~922 ADC counts) -> sensor exit trigger advances to stage 1 (9 bar, 3.0 mL/s flow cap)!
+    rig.pressure_adc = 1024;
+    for (0..15) |_| {
+        _ = ctrl.onZeroCrossIsr(t_us, t_ms, rig.ops());
+        t_us += 8_333;
+        _ = ctrl.stepControlTick(t_ms, t_us, rig.ops(), &ipc_mem.mailbox);
+        t_ms += 10;
+    }
+    try std.testing.expectEqual(@as(u8, 1), ctrl.profile_runner.stage_idx);
+    try std.testing.expectApproxEqAbs(@as(f32, 93.0), ctrl.last_target_temp_c, 0.05);
+    // Low pressure (2.5 bar) causes high estimated flow > 3.0 mL/s -> FlowPid cross-loop limiter MUST throttle pump!
+    try std.testing.expect(ctrl.last_flow_limited);
+
+    // BLE scale reports 29.0 g via ScaleLiveBridge -> weight_gte 28.0 g exit trigger advances to stage 2 (91.5 C decline)!
+    ipc_mem.scale_live.write(290, 210, true, true, t_ms);
+    _ = ctrl.onZeroCrossIsr(t_us, t_ms, rig.ops());
+    t_us += 8_333;
+    _ = ctrl.stepControlTick(t_ms, t_us, rig.ops(), &ipc_mem.mailbox);
+    try std.testing.expectEqual(@as(u8, 2), ctrl.profile_runner.stage_idx);
+    try std.testing.expectApproxEqAbs(@as(f32, 91.5), ctrl.last_target_temp_c, 0.05);
+}

@@ -323,6 +323,98 @@ pub const PressurePid = struct {
     }
 };
 
+/// Closed-loop flow controller / channeling limiter for ULKA PSM or BLDC PWM duty `[0..1000]`.
+pub const FlowPid = struct {
+    kp_permille_per_ml_s: f32 = 180.0,
+    ki_permille_per_ml_s_s: f32 = 110.0,
+    ff_permille_per_ml_s: f32 = 95.0,
+    integral: f32 = 0.0,
+
+    pub fn reset(self: *FlowPid) void {
+        self.integral = 0.0;
+    }
+
+    pub fn step(self: *FlowPid, target_ml_s: f32, measured_ml_s: f32, dt_s: f32) u16 {
+        if (!std.math.isFinite(target_ml_s) or
+            !std.math.isFinite(measured_ml_s) or
+            !std.math.isFinite(dt_s) or
+            target_ml_s <= 0.05 or
+            dt_s <= 0.0)
+        {
+            self.integral = 0.0;
+            return 0;
+        }
+        const err = target_ml_s - @max(0.0, measured_ml_s);
+        const ff = self.ff_permille_per_ml_s * target_ml_s;
+        const p_term = self.kp_permille_per_ml_s * err;
+        const pre = ff + p_term + self.integral;
+        const sat_high = pre >= 1000.0 and err > 0.0;
+        const sat_low = pre <= 0.0 and err < 0.0;
+        if (!sat_high and !sat_low) {
+            self.integral = std.math.clamp(self.integral + self.ki_permille_per_ml_s_s * err * dt_s, -350.0, 450.0);
+        }
+        const total = ff + p_term + self.integral;
+        return safeRoundToU16(total, 0.0, 1000.0);
+    }
+};
+
+pub const DualLoopResult = struct {
+    pump_duty: u16 = 0,
+    limited_by_cross_loop: bool = false,
+    pressure_duty: u16 = 0,
+    flow_duty: u16 = 0,
+};
+
+/// Dual-loop min-select pump controller:
+///   - Pressure mode (`!flow_mode`): `pump_duty = @min(pressure_duty, flow_limit_duty)` when `limit > 0`
+///   - Flow mode (`flow_mode`): `pump_duty = @min(flow_duty, pressure_limit_duty)` when `limit > 0`
+pub fn stepDualLoop(
+    pressure_pid: *PressurePid,
+    flow_pid: *FlowPid,
+    flow_mode: bool,
+    target: f32,
+    limit: f32,
+    measured_bar: f32,
+    measured_flow_ml_s: f32,
+    dt_s: f32,
+) DualLoopResult {
+    if (!flow_mode) {
+        const p_duty = pressure_pid.step(target, measured_bar, dt_s);
+        if (limit > 0.05) {
+            const f_duty = flow_pid.step(limit, measured_flow_ml_s, dt_s);
+            const limited = f_duty < p_duty;
+            if (limited and pressure_pid.integral > 0.0) {
+                pressure_pid.integral *= 0.85;
+            }
+            return .{
+                .pump_duty = @min(p_duty, f_duty),
+                .limited_by_cross_loop = limited,
+                .pressure_duty = p_duty,
+                .flow_duty = f_duty,
+            };
+        }
+        flow_pid.reset();
+        return .{ .pump_duty = p_duty, .pressure_duty = p_duty };
+    }
+
+    const f_duty = flow_pid.step(target, measured_flow_ml_s, dt_s);
+    if (limit > 0.05) {
+        const p_duty = pressure_pid.step(limit, measured_bar, dt_s);
+        const limited = p_duty < f_duty;
+        if (limited and flow_pid.integral > 0.0) {
+            flow_pid.integral *= 0.85;
+        }
+        return .{
+            .pump_duty = @min(f_duty, p_duty),
+            .limited_by_cross_loop = limited,
+            .pressure_duty = p_duty,
+            .flow_duty = f_duty,
+        };
+    }
+    pressure_pid.reset();
+    return .{ .pump_duty = f_duty, .flow_duty = f_duty };
+}
+
 test "BoilerPid injects flow-gated feedforward, guards NaN/Inf, and clamps anti-windup" {
     var bp = BoilerPid.init(.{});
     try std.testing.expectEqual(@as(u16, 0), bp.stepWithFlow(93.0, 93.0, 0.1, 0.0));
@@ -394,4 +486,20 @@ test "estimateFlowMlPerS computes realistic extraction flow and returns 0 on bli
     try std.testing.expectEqual(@as(f32, 0.0), estimateFlowMlPerS(1000, 9.0, true, false, false, false));
     // Empty tank -> 0 flow.
     try std.testing.expectEqual(@as(f32, 0.0), estimateFlowMlPerS(1000, 0.2, true, true, false, false));
+}
+
+test "FlowPid and dual-loop min-select cap puck channeling in pressure mode and limit pressure in flow mode" {
+    var pp = PressurePid{};
+    var fp = FlowPid{};
+    const ch = stepDualLoop(&pp, &fp, false, 9.0, 2.5, 4.0, 5.5, 0.05);
+    try std.testing.expect(ch.pressure_duty >= 900);
+    try std.testing.expect(ch.limited_by_cross_loop);
+    try std.testing.expect(ch.pump_duty < 300);
+
+    pp.reset();
+    fp.reset();
+    const fl = stepDualLoop(&pp, &fp, true, 2.0, 6.0, 8.5, 0.4, 0.05);
+    try std.testing.expect(fl.flow_duty > 300);
+    try std.testing.expect(fl.limited_by_cross_loop);
+    try std.testing.expectEqual(@as(u16, 0), fl.pump_duty);
 }

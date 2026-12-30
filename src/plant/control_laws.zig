@@ -142,16 +142,21 @@ pub const BrewController = struct {
 pub const PumpPsmConfig = struct {
     kp_bar: f64 = 0.22,
     ki_bar: f64 = 0.45,
+    kp_flow: f64 = 0.20,
+    ki_flow: f64 = 0.35,
+    ff_flow: f64 = 0.11,
     max_duty: f64 = 1.0,
 };
 
 pub const PumpPsmController = struct {
     cfg: PumpPsmConfig = .{},
     integral: f64 = 0.0,
+    flow_integral: f64 = 0.0,
     modulator: BresenhamModulator = .{},
 
     pub fn reset(self: *PumpPsmController) void {
         self.integral = 0.0;
+        self.flow_integral = 0.0;
         self.modulator.reset();
     }
 
@@ -184,6 +189,70 @@ pub const PumpPsmController = struct {
             self.cfg.max_duty,
         );
         return .{ .duty = duty, .fire = self.modulator.step(duty) };
+    }
+
+    fn computeFlowDuty(self: *PumpPsmController, target_flow_ml_s: f64, measured_flow_ml_s: f64, dt_s: f64) f64 {
+        if (target_flow_ml_s <= 0.0) {
+            self.flow_integral = 0.0;
+            return 0.0;
+        }
+        const err = target_flow_ml_s - @max(0.0, measured_flow_ml_s);
+        const ff = self.cfg.ff_flow * target_flow_ml_s;
+        const tentative = ff + self.cfg.kp_flow * err + self.flow_integral;
+        const sat_hi = tentative >= self.cfg.max_duty and err > 0.0;
+        const sat_lo = tentative <= 0.0 and err < 0.0;
+        if (!sat_hi and !sat_lo) {
+            self.flow_integral = std.math.clamp(self.flow_integral + self.cfg.ki_flow * err * dt_s, -0.35, 0.75);
+        }
+        return std.math.clamp(ff + self.cfg.kp_flow * err + self.flow_integral, 0.0, self.cfg.max_duty);
+    }
+
+    /// Track target flow (mL/s) directly with full-cycle Bresenham PSM.
+    pub fn stepFlow(
+        self: *PumpPsmController,
+        target_flow_ml_s: f64,
+        measured_flow_ml_s: f64,
+        dt_s: f64,
+    ) struct { duty: f64, fire: bool } {
+        const duty = self.computeFlowDuty(target_flow_ml_s, measured_flow_ml_s, dt_s);
+        return .{ .duty = duty, .fire = self.modulator.step(duty) };
+    }
+
+    /// Dual-loop min-select: pressure control with flow cap, or flow control with pressure cap.
+    pub fn stepDualLoop(
+        self: *PumpPsmController,
+        flow_mode: bool,
+        target: f64,
+        limit: f64,
+        measured_bar: f64,
+        measured_flow_ml_s: f64,
+        feedforward_duty: f64,
+        dt_s: f64,
+    ) struct { duty: f64, fire: bool, limited: bool } {
+        if (!flow_mode) {
+            const p_err = target - measured_bar;
+            const p_tent = feedforward_duty + self.cfg.kp_bar * p_err + self.integral;
+            if (!(p_tent >= self.cfg.max_duty and p_err > 0.0) and !(p_tent <= 0.0 and p_err < 0.0)) {
+                self.integral = std.math.clamp(self.integral + self.cfg.ki_bar * p_err * dt_s, -0.35, 0.85);
+            }
+            const p_duty = if (target <= 0.0) 0.0 else std.math.clamp(feedforward_duty + self.cfg.kp_bar * p_err + self.integral, 0.0, self.cfg.max_duty);
+            if (limit > 0.05) {
+                const f_duty = self.computeFlowDuty(limit, measured_flow_ml_s, dt_s);
+                const limited = f_duty < p_duty;
+                const d = @min(p_duty, f_duty);
+                return .{ .duty = d, .fire = self.modulator.step(d), .limited = limited };
+            }
+            return .{ .duty = p_duty, .fire = self.modulator.step(p_duty), .limited = false };
+        }
+        const f_duty = self.computeFlowDuty(target, measured_flow_ml_s, dt_s);
+        if (limit > 0.05) {
+            const p_err = limit - measured_bar;
+            const p_duty = std.math.clamp(feedforward_duty + self.cfg.kp_bar * p_err + self.integral, 0.0, self.cfg.max_duty);
+            const limited = p_duty < f_duty;
+            const d = @min(f_duty, p_duty);
+            return .{ .duty = d, .fire = self.modulator.step(d), .limited = limited };
+        }
+        return .{ .duty = f_duty, .fire = self.modulator.step(f_duty), .limited = false };
     }
 };
 

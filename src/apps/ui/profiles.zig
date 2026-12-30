@@ -6,6 +6,7 @@
 //! multi-stage pressure/flow/temperature curves and on-device editing helpers.
 
 const std = @import("std");
+const schedule = @import("schedule.zig");
 
 pub const profile_count: usize = 4;
 pub const max_stages: usize = 4;
@@ -211,6 +212,36 @@ pub const Profile = struct {
                 st.pressure_end_mbar > max_pressure_bar_x1000) return false;
         }
         return true;
+    }
+
+    /// Compile this UI profile into a multi-stage `ProfileProgramWire` with active flow limits.
+    pub fn toWireProgram(self: *const Profile) schedule.ProfileProgramWire {
+        var prog = schedule.ProfileProgramWire{
+            .stage_count = 0,
+            .profile_id = @backingInt(self.id),
+            .default_temp_c_x100 = self.brew_temp_c_x100,
+            .target_yield_g_x10 = self.target_yield_g_x10,
+            .max_shot_s = @max(self.target_time_s, @as(u16, 45)),
+        };
+        var n: u8 = 0;
+        for (self.stageSlice()) |st| {
+            if (st.duration_s == 0 or n >= 12) continue;
+            prog.stages[n] = .{
+                .duration_ms = @as(u32, st.duration_s) * 1000,
+                .target_start_x1000 = st.pressure_start_mbar,
+                .target_end_x1000 = st.pressure_end_mbar,
+                .limit_x1000 = @as(u32, st.flow_limit_ml_s_x100) * 10,
+                .temp_c_x100 = self.brew_temp_c_x100,
+                .mode = 0,
+                .curve = if (st.pressure_start_mbar == st.pressure_end_mbar) 3 else 0,
+                .exit_cond = 0,
+                .solenoid_open = 1,
+                .phase_hint = @backingInt(st.phase),
+            };
+            n += 1;
+        }
+        prog.stage_count = n;
+        return prog;
     }
 };
 

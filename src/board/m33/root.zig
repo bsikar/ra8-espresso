@@ -24,6 +24,7 @@ pub const ac_zero_cross = @import("ac_zero_cross.zig");
 pub const sensors = @import("sensors.zig");
 pub const switches = @import("switches.zig");
 pub const pid = @import("pid.zig");
+pub const profile_program = @import("profile_program.zig");
 pub const safety = @import("safety.zig");
 pub const rtc_schedule = @import("rtc_schedule.zig");
 pub const ipc = @import("ipc.zig");
@@ -72,6 +73,14 @@ pub const EspressoM33Controller = struct {
     sw: switches.SwitchManager = .{},
     boiler_pid: pid.BoilerPid = .{},
     pressure_pid: pid.PressurePid = .{},
+    flow_pid: pid.FlowPid = .{},
+    active_program: profile_program.ProfileProgram = .{},
+    has_custom_program: bool = false,
+    profile_runner: profile_program.ProfileRunner = .{},
+    last_stage_phase: ipc.ActivePhase = .idle,
+    last_flow_limited: bool = false,
+    profile_slot_ref: ?*const profile_program.ActiveProfileSlot = null,
+    scale_live_ref: ?*const profile_program.ScaleLiveBridge = null,
     slope_mon: safety.ThermalSlopeMonitor = .{},
     m85_hb: safety.M85HeartbeatMonitor = .{},
     wake: rtc_schedule.WakeScheduleController = .{},
@@ -162,6 +171,22 @@ pub const EspressoM33Controller = struct {
         }
     }
 
+    /// Attach shared-SRAM `ActiveProfileSlot` + `ScaleLiveBridge` view (`0x2218_0000`).
+    pub fn attachSharedIpcMemory(self: *EspressoM33Controller, mem: *const profile_program.SharedIpcMemory) void {
+        self.profile_slot_ref = &mem.profile_slot;
+        self.scale_live_ref = &mem.scale_live;
+    }
+
+    /// Latch a validated multi-stage `ProfileProgram` directly (returns false on invalid bounds).
+    pub fn loadProfileProgram(self: *EspressoM33Controller, prog: profile_program.ProfileProgram) bool {
+        if (!prog.isValid()) return false;
+        self.active_program = prog;
+        self.has_custom_program = true;
+        self.brew_temp_override_c = null;
+        self.pressure_override_bar = null;
+        return true;
+    }
+
     /// Initialize shared-SRAM mailbox and arm initial RTC wake alarm.
     pub fn start(self: *EspressoM33Controller, hw: ra8d2_hw.HardwareOps, mb: *ipc.SharedMailbox) void {
         mb.initM33(self.boot_count);
@@ -214,6 +239,10 @@ pub const EspressoM33Controller = struct {
         self.empty_tank_accum_ms = 0;
         self.boiler_pid.reset();
         self.pressure_pid.reset();
+        self.flow_pid.reset();
+        self.profile_runner.reset();
+        self.last_stage_phase = .idle;
+        self.last_flow_limited = false;
         self.slope_mon.reset();
         const cs = safety.CriticalSection.enter();
         const safe_out = self.ac.forceSafeState();
@@ -505,6 +534,20 @@ pub const EspressoM33Controller = struct {
         return prof;
     }
 
+    pub fn effectiveProgram(self: *const EspressoM33Controller) profile_program.ProfileProgram {
+        if (self.m85_hb.fallback_active) {
+            return profile_program.fromEspressoProfile(pid.curated_profiles[@backingInt(pid.ProfileId.flat_9bar)]);
+        }
+        if (self.has_custom_program and self.active_program.isValid()) {
+            var prog = self.active_program;
+            if (self.brew_temp_override_c) |t| {
+                prog.default_temp_c_x100 = pid.safeRoundToI32(t * 100.0, 8000.0, 10500.0);
+            }
+            return prog;
+        }
+        return profile_program.fromEspressoProfile(self.effectiveProfile());
+    }
+
     fn heaterGated(self: *const EspressoM33Controller, duty: u16, ceiling_c: f32) u16 {
         // Withhold heater during 2-tick transient SPI read glitches or above ceiling.
         if (self.rtd_transient_err or !self.rtd.has_good_sample) return 0;
@@ -540,6 +583,11 @@ pub const EspressoM33Controller = struct {
 
         const dt_s: f32 = @as(f32, @floatFromInt(self.cfg.control_tick_ms)) / 1000.0;
         const prof = self.effectiveProfile();
+        const prog = self.effectiveProgram();
+        const base_brew_temp_c = if (self.has_custom_program and !self.m85_hb.fallback_active)
+            prog.defaultTempC()
+        else
+            prof.brew_temp_c;
         const max_shot = self.cfg.safety_cfg.effectiveMaxShotMs();
 
         // Update grouphead thermal soak accumulator when boiler is near or above brew temperature.
@@ -610,6 +658,9 @@ pub const EspressoM33Controller = struct {
                 self.shot_elapsed_ms = 0;
                 self.backflush_cycle_num = 0;
                 self.pressure_pid.reset();
+                self.flow_pid.reset();
+                self.profile_runner.reset();
+                self.last_flow_limited = false;
             } else {
                 self.shot_elapsed_ms = safety.elapsedSince(now_ms, self.shot_start_ms);
             }
@@ -647,27 +698,57 @@ pub const EspressoM33Controller = struct {
                 return self.ac.setCommands(now_us, true, true, h_duty, 0, false);
             }
 
-            const target_bar = pid.profileTargetPressure(prof, self.shot_elapsed_ms);
-            self.last_target_temp_c = prof.brew_temp_c;
-            self.last_target_pressure_bar = target_bar;
+            var fb = profile_program.SensorFeedback{
+                .pressure_bar = self.last_pressure_bar,
+                .flow_ml_s = self.last_flow_ml_s,
+                .volume_ml = self.profile_runner.shot_volume_ml,
+            };
+            if (self.scale_live_ref) |sref| {
+                if (sref.read()) |s_snap| {
+                    if (s_snap.valid != 0 and s_snap.connected != 0) {
+                        fb.weight_g = @as(f32, @floatFromInt(s_snap.weight_g_x10)) / 10.0;
+                        fb.scale_valid = true;
+                    }
+                }
+            }
+            const sp = self.profile_runner.step(&prog, step_dt_ms, fb);
+            self.last_stage_phase = sp.phase;
+            self.last_target_temp_c = sp.target_temp_c;
+            self.last_target_pressure_bar = if (sp.mode == .pressure)
+                sp.target_value
+            else if (sp.limit_value > 0.0)
+                sp.limit_value
+            else
+                prof.peak_bar;
 
-            const pump_duty = self.pressure_pid.step(target_bar, self.last_pressure_bar, dt_s);
-            const est_flow = pid.estimateFlowMlPerS(
-                pump_duty,
+            const dual = pid.stepDualLoop(
+                &self.pressure_pid,
+                &self.flow_pid,
+                sp.mode == .flow,
+                sp.target_value,
+                sp.limit_value,
                 self.last_pressure_bar,
-                true,
+                self.last_flow_ml_s,
+                dt_s,
+            );
+            self.last_flow_limited = dual.limited_by_cross_loop;
+            const est_flow = pid.estimateFlowMlPerS(
+                dual.pump_duty,
+                self.last_pressure_bar,
+                sp.solenoid_open,
                 self.faults.empty_tank,
                 self.faults.pressure_fault,
                 false,
             );
+            self.profile_runner.addVolume(est_flow * dt_s);
             const heater_duty = self.heaterGated(
-                self.boiler_pid.stepWithFlow(prof.brew_temp_c, self.last_temp_c, dt_s, est_flow),
+                self.boiler_pid.stepWithFlow(sp.target_temp_c, self.last_temp_c, dt_s, est_flow),
                 self.cfg.safety_cfg.max_brew_boiler_c,
             );
-            self.last_pump_duty = pump_duty;
+            self.last_pump_duty = dual.pump_duty;
             self.last_flow_ml_s = est_flow;
             self.last_heater_duty = heater_duty;
-            return self.ac.setCommands(now_us, true, true, heater_duty, pump_duty, true);
+            return self.ac.setCommands(now_us, true, true, heater_duty, dual.pump_duty, sp.solenoid_open);
         }
 
         // Decay cumulative brew energy while not actively brewing.
@@ -797,9 +878,12 @@ pub const EspressoM33Controller = struct {
 
         // 7. Preheat / Ready thermal hold with tightened <= 0.5 C sustained ready band.
         self.shot_elapsed_ms = 0;
-        self.last_target_temp_c = prof.brew_temp_c;
-        self.last_target_pressure_bar = prof.peak_bar;
-        const temp_err = @abs(prof.brew_temp_c - self.last_temp_c);
+        self.last_target_temp_c = base_brew_temp_c;
+        self.last_target_pressure_bar = if (self.has_custom_program and !self.m85_hb.fallback_active)
+            prog.nominalPeakPressureBar()
+        else
+            prof.peak_bar;
+        const temp_err = @abs(base_brew_temp_c - self.last_temp_c);
         if (temp_err <= self.cfg.ready_band_c) {
             self.ready_in_band_ms = self.ready_in_band_ms +| step_dt_ms;
             if (self.ready_in_band_ms >= self.cfg.ready_sustain_ms) {
@@ -816,7 +900,7 @@ pub const EspressoM33Controller = struct {
         }
 
         const heater_duty = self.heaterGated(
-            self.boiler_pid.stepWithFlow(prof.brew_temp_c, self.last_temp_c, dt_s, 0.0),
+            self.boiler_pid.stepWithFlow(base_brew_temp_c, self.last_temp_c, dt_s, 0.0),
             self.cfg.safety_cfg.max_brew_boiler_c,
         );
         self.last_heater_duty = heater_duty;
@@ -851,6 +935,7 @@ pub const EspressoM33Controller = struct {
                     return;
                 };
                 self.active_profile = pid_enum;
+                self.has_custom_program = false;
                 self.brew_temp_override_c = null;
                 self.pressure_override_bar = null;
                 mb.writeAck(cmd.cmd_id, .ok);
@@ -1002,6 +1087,18 @@ pub const EspressoM33Controller = struct {
                 hw.program_rtc_alarm(hw.ctx, self.wake.nextAlarmAfter(self.last_rtc));
                 mb.writeAck(cmd.cmd_id, .ok);
             },
+            .load_profile => {
+                const slot = self.profile_slot_ref orelse {
+                    mb.writeAck(cmd.cmd_id, .rejected_interlock);
+                    return;
+                };
+                const latched = slot.latch() orelse {
+                    mb.writeAck(cmd.cmd_id, .rejected_range);
+                    return;
+                };
+                _ = self.loadProfileProgram(latched);
+                mb.writeAck(cmd.cmd_id, .ok);
+            },
         }
     }
 
@@ -1012,9 +1109,8 @@ pub const EspressoM33Controller = struct {
     }
 
     pub fn publishTelemetry(self: *const EspressoM33Controller, now_ms: u32, mb: *ipc.SharedMailbox) void {
-        const prof = self.effectiveProfile();
         const phase: ipc.ActivePhase = if (self.mode == .brewing)
-            pid.profileActivePhase(prof, self.shot_elapsed_ms)
+            self.last_stage_phase
         else if (self.shot_stop_requested)
             .complete
         else
@@ -1075,6 +1171,7 @@ test {
     _ = sensors;
     _ = switches;
     _ = pid;
+    _ = profile_program;
     _ = safety;
     _ = rtc_schedule;
     _ = ipc;
