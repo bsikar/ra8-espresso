@@ -7,7 +7,9 @@
 //!   - R_ref = 4300.0 Ohm, R0 = 1000.0 Ohm (PT1000)
 //!   - IEC 60751 Callendar-Van Dusen quadratic: R(T) = R0 * (1 + A*T + B*T^2)
 //!   - SPI read registers 0x00..0x07, write registers 0x80..0x86
-//!   - Fault injection: open RTD, shorted RTD, SPI bus dead (0xFF), high/low threshold
+//!   - Boots at real silicon POR CONFIG = 0x00 (VBIAS=0, AUTO=0), returning 0x0000
+//!     until firmware transmits the 0x80 -> 0xC0 configuration frame!
+//!   - Fault injection: open RTD, shorted RTD, SPI bus dead (0xFF), over-range
 
 const std = @import("std");
 
@@ -21,6 +23,15 @@ pub const Reg = struct {
     pub const low_fault_lsb: u8 = 0x06;
     pub const fault_status: u8 = 0x07;
     pub const write_mask: u8 = 0x80;
+};
+
+pub const CfgBits = struct {
+    pub const vbias_on: u8 = 1 << 7;
+    pub const conv_auto: u8 = 1 << 6;
+    pub const one_shot: u8 = 1 << 5;
+    pub const three_wire: u8 = 1 << 4;
+    pub const fault_clear: u8 = 1 << 1;
+    pub const filter_50hz: u8 = 1 << 0;
 };
 
 pub const FaultBits = struct {
@@ -44,8 +55,10 @@ pub const Max31865 = struct {
     r_ref_ohm: f64 = 4300.0,
     r0_ohm: f64 = 1000.0,
 
+    // Real silicon power-on reset state: CONFIG = 0x00 (VBIAS=0, AUTO=0).
+    // Firmware MUST transmit 0x80 -> 0xC0 (VBIAS | AUTO) to begin conversions.
     regs: [8]u8 = .{
-        0xC0, // config: VBIAS=1, AUTO=1, 60Hz notch
+        0x00, // config: POR default (VBIAS=0, AUTO=0)
         0x00, // rtd_msb
         0x00, // rtd_lsb
         0xFF, // high_fault_msb
@@ -57,7 +70,7 @@ pub const Max31865 = struct {
 
     injected_fault: InjectedFault = .none,
     temp_c: f64 = 22.0,
-    drdy_low: bool = true,
+    drdy_low: bool = false,
 
     // SPI frame parser state (reset on CS deassert or new address phase).
     in_frame: bool = false,
@@ -69,6 +82,11 @@ pub const Max31865 = struct {
         var self = Max31865{};
         self.setTemperatureC(initial_temp_c);
         return self;
+    }
+
+    pub fn isConversionEnabled(self: *const Max31865) bool {
+        const cfg = self.regs[Reg.config];
+        return (cfg & CfgBits.vbias_on) != 0 and (cfg & CfgBits.conv_auto) != 0;
     }
 
     pub fn celsiusToRtdOhm(temp_c: f64, r0_ohm: f64) f64 {
@@ -98,6 +116,14 @@ pub const Max31865 = struct {
     pub fn refreshRegisters(self: *Max31865) void {
         switch (self.injected_fault) {
             .none => {
+                if (!self.isConversionEnabled()) {
+                    // Before firmware writes CONFIG (VBIAS=1, AUTO=1), POR outputs 0x0000.
+                    self.regs[Reg.rtd_msb] = 0x00;
+                    self.regs[Reg.rtd_lsb] = 0x00;
+                    self.regs[Reg.fault_status] = 0x00;
+                    self.drdy_low = false;
+                    return;
+                }
                 const word = self.encodeRtdWord(self.temp_c);
                 self.regs[Reg.rtd_msb] = @intCast((word >> 8) & 0xFF);
                 self.regs[Reg.rtd_lsb] = @intCast(word & 0xFE);
@@ -119,10 +145,12 @@ pub const Max31865 = struct {
                 self.drdy_low = true;
             },
             .over_range => {
+                // Over-range boiler temp (190.0 C > 175.0 C valid band, below open-circuit threshold).
+                // Do NOT set rtd_high_thresh (which sensors.zig classifies as .open).
                 const word = self.encodeRtdWord(190.0);
                 self.regs[Reg.rtd_msb] = @intCast((word >> 8) & 0xFF);
-                self.regs[Reg.rtd_lsb] = @intCast((word & 0xFE) | 0x01);
-                self.regs[Reg.fault_status] = FaultBits.rtd_high_thresh;
+                self.regs[Reg.rtd_lsb] = @intCast(word & 0xFE);
+                self.regs[Reg.fault_status] = 0x00;
                 self.drdy_low = true;
             },
             .spi_dead => {
@@ -154,10 +182,11 @@ pub const Max31865 = struct {
         self.reg_cursor = (self.reg_cursor + 1) & 0x07;
         if (self.write_mode) {
             if (idx == Reg.config) {
-                if ((tx & (1 << 1)) != 0 and self.injected_fault == .none) {
+                if ((tx & CfgBits.fault_clear) != 0 and self.injected_fault == .none) {
                     self.regs[Reg.fault_status] = 0;
                 }
-                self.regs[Reg.config] = tx & ~@as(u8, (1 << 5) | (1 << 1));
+                self.regs[Reg.config] = tx & ~@as(u8, CfgBits.one_shot | CfgBits.fault_clear);
+                self.refreshRegisters();
             } else if (idx >= Reg.high_fault_msb and idx <= Reg.low_fault_lsb) {
                 self.regs[idx] = tx;
             }
@@ -180,11 +209,26 @@ pub const Max31865 = struct {
     }
 };
 
-test "MAX31865 encodes 93 C PT1000 and serves SPI register bursts + open/short/dead faults" {
+test "MAX31865 boots at POR 0x00, requires 0x80->0xC0 init, and serves open/short/over_range/dead faults" {
     var ic = Max31865.init(93.0);
 
-    // Burst read starting at RTD MSB (0x01) -> [MSB, LSB, ...]
+    // At POR (CONFIG = 0x00), RTD reads 0x0000 and DRDY is inactive.
+    try std.testing.expectEqual(@as(u8, 0x00), ic.regs[Reg.config]);
+    try std.testing.expect(!ic.isConversionEnabled());
+    try std.testing.expect(!ic.drdy_low);
+    _ = ic.exchangeByte(Reg.rtd_msb);
+    try std.testing.expectEqual(@as(u8, 0x00), ic.exchangeByte(0x00));
+    try std.testing.expectEqual(@as(u8, 0x00), ic.exchangeByte(0x00));
     ic.chipSelectDeassert();
+
+    // Transmit MAX31865 POR init frame: 0x80 -> 0xC0 (VBIAS=1, AUTO=1, 60Hz notch).
+    _ = ic.exchangeByte(Reg.config | Reg.write_mask);
+    _ = ic.exchangeByte(CfgBits.vbias_on | CfgBits.conv_auto);
+    ic.chipSelectDeassert();
+    try std.testing.expect(ic.isConversionEnabled());
+    try std.testing.expect(ic.drdy_low);
+
+    // Burst read starting at RTD MSB (0x01) -> [MSB, LSB, ...]
     _ = ic.exchangeByte(Reg.rtd_msb);
     const msb = ic.exchangeByte(0x00);
     const lsb = ic.exchangeByte(0x00);
@@ -194,6 +238,19 @@ test "MAX31865 encodes 93 C PT1000 and serves SPI register bursts + open/short/d
     const r_ohm = (@as(f64, @floatFromInt(adc15)) * 4300.0) / 32768.0;
     try std.testing.expectApproxEqAbs(Max31865.celsiusToRtdOhm(93.0, 1000.0), r_ohm, 0.25);
     try std.testing.expectEqual(@as(u8, 0), lsb & 1);
+
+    // Over-range fault encodes 190 C without setting rtd_high_thresh (not misclassified as .open).
+    ic.injectFault(.over_range);
+    _ = ic.exchangeByte(Reg.rtd_msb);
+    const oor_msb = ic.exchangeByte(0x00);
+    const oor_lsb = ic.exchangeByte(0x00);
+    ic.chipSelectDeassert();
+    _ = ic.exchangeByte(Reg.fault_status);
+    try std.testing.expectEqual(@as(u8, 0x00), ic.exchangeByte(0x00));
+    ic.chipSelectDeassert();
+    const oor_adc15: u15 = @intCast(((@as(u16, oor_msb) << 8) | oor_lsb) >> 1);
+    const oor_ohm = (@as(f64, @floatFromInt(oor_adc15)) * 4300.0) / 32768.0;
+    try std.testing.expectApproxEqAbs(Max31865.celsiusToRtdOhm(190.0, 1000.0), oor_ohm, 0.5);
 
     // Open fault -> 0xFF, 0xFF, fault_status = 0x80
     ic.injectFault(.open);

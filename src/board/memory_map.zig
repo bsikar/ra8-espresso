@@ -6,8 +6,9 @@
 //! - 1,664 KiB contiguous on-chip system SRAM (`0x2200_0000..0x221A_0000`, SRAM0 1024 KiB +
 //!   SRAM1 640 KiB per R01UH1065EJ) partitioned across CPU0 M85 OS, NOINIT crashlog,
 //!   on-chip display framebuffers, shared IPC mailbox, and CPU1 M33 safety core.
-//! - 1 MiB on-chip MRAM (`0x0200_0000..0x0210_0000`) with symmetric A/B slots for `fw_ota`
-//!   plus dedicated CPU1 M33 safety/AC-control firmware slot.
+//! - 1 MiB on-chip MRAM (`0x0200_0000..0x0210_0000`) with symmetric 448 KiB A/B slots for
+//!   `fw_ota`, dedicated 48 KiB CPU1 M33 safety firmware slot, and 16 KiB MRAM NVS
+//!   (dual 8 KiB ping-pong persistence slots at `0x020F_C000..0x0210_0000`).
 //! - Cortex-M85 64 KiB ITCM + 64 KiB DTCM.
 
 const std = @import("std");
@@ -61,6 +62,11 @@ pub const on_chip = struct {
     pub const m85_icache_bytes: u32 = 16 * 1024;
     pub const m85_dcache_bytes: u32 = 16 * 1024;
     pub const mram_total_bytes: u32 = 1024 * 1024;
+    pub const mram_nvs_bytes: u32 = 16 * 1024;
+    pub const mram_nvs_base: u32 = 0x020F_C000;
+    pub const mram_nvs_slot_bytes: u32 = 8 * 1024;
+    pub const mram_nvs_slot_a_base: u32 = 0x020F_C000;
+    pub const mram_nvs_slot_b_base: u32 = 0x020F_E000;
     pub const sram_total_bytes: u32 = 1664 * 1024;
 
     pub const itcm: Region = .{ .name = "ITCM", .base = 0x0000_0000, .size = m85_itcm_bytes, .access = .rwx, .kind = .internal_tcm };
@@ -114,6 +120,7 @@ test "RA8D2 physical memory map is strictly ordered, non-overlapping, 1664 KiB S
     }
     try std.testing.expectEqual(@as(u64, 1664 * 1024), sram_sum);
     try std.testing.expectEqual(@as(u64, 0x221A_0000), on_chip.sram_cpu1.endExclusive());
+    try std.testing.expect(on_chip.mram.containsRange(on_chip.mram_nvs_base, on_chip.mram_nvs_bytes));
     try std.testing.expectEqual(@as(?Region, null), findPhysicalRegion(0x221A_0000));
     try std.testing.expectEqual(@as(?Region, null), findPhysicalRegion(0x6800_0000));
     const ipc = findPhysicalRegion(0x2218_0000) orelse return error.TestUnexpectedResult;

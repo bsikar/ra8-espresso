@@ -9,3 +9,8 @@ zig-pkg/
 __pycache__/
 *.pyc
 .DS_Store
+.vscode/
+.idea/
+Thumbs.db
+*.swp
+.env*

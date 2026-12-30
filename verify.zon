@@ -8,15 +8,14 @@
     .shared = .{
         .lanes = .{"ek-ra8d2"},
         .mode = .alive,
+        // Never allow CPU exception traps or a blown 184 C one-shot thermal fuse;
+        // intentional fault-injection scenarios assert safe-state cutoffs before 155 C.
         .expect_negative = .{
             "HardFault",
             "MemManage",
             "BusFault",
-            "HEATER_RUNAWAY",
-            "SSR_STUCK_ON",
-            "DRY_FIRE_TRIP",
+            "UsageFault",
             "THERMAL_FUSE_OPEN",
-            "TPS3823_HV_EN_KILL",
         },
         .hil_timeout_s = 30,
         .elf_rel = "zig-out/bin/ra8_espresso_cpu0_m85.elf",
@@ -28,8 +27,8 @@
         .bus_errors = true,
         .idle_skip = true,
         .budgets = .{
-            .max_virtual_ms = 5000,
-            .max_instructions = 4_000_000,
+            .max_virtual_ms = 20_000,
+            .max_instructions = 25_000_000,
         },
         .hardware_truth = .{
             .mpu_violations = .{ .exact = 0 },
@@ -37,7 +36,6 @@
             .bus_faults = .{ .exact = 0 },
             .ecc_single_bit = .{ .exact = 0 },
             .ecc_double_bit = .{ .exact = 0 },
-            .poeg_trips = .{ .exact = 0 },
             .wdt_underflows = .{ .exact = 0 },
             .iwdt_underflows = .{ .exact = 0 },
             .mipi_phy_errors = .{ .exact = 0 },
@@ -47,79 +45,141 @@
         .fault_scenarios = .{
             .{
                 .name = "rtd_open_short_mid_shot",
-                .checkpoint = .{ .at_virtual_ms = 100 },
+                .checkpoint = .{ .at_virtual_ms = 50 },
                 .actions = .{
-                    .{ .at_offset_ms = 10, .kind = .{ .part_control = .{ .cmd = "fault.rtd", .arg = "open" } } },
+                    .{ .at_offset_ms = 10, .kind = .{ .part_control = .{ .cmd = "sw.power", .arg = "1" } } },
+                    .{ .at_offset_ms = 120, .kind = .{ .part_control = .{ .cmd = "sw.brew", .arg = "1" } } },
+                    .{ .at_offset_ms = 300, .kind = .{ .part_control = .{ .cmd = "fault.rtd", .arg = "open" } } },
                 },
                 .expect = .{
                     .no_crash = true,
-                    .max_virtual_ms = 500,
+                    .max_virtual_ms = 1_500,
+                    .expect_fault_code = "RTD_SENSOR_FAULT",
+                    .safe_state = .{
+                        .relay_closed = false,
+                        .heater_on = false,
+                        .pump_on = false,
+                        .solenoid_open = false,
+                        .fault_latched = true,
+                    },
                 },
             },
             .{
                 .name = "ac_zero_cross_lost",
-                .checkpoint = .{ .at_virtual_ms = 100 },
+                .checkpoint = .{ .at_virtual_ms = 50 },
                 .actions = .{
-                    .{ .at_offset_ms = 10, .kind = .{ .part_control = .{ .cmd = "fault.zcd_lost", .arg = "1" } } },
+                    .{ .at_offset_ms = 10, .kind = .{ .part_control = .{ .cmd = "sw.power", .arg = "1" } } },
+                    .{ .at_offset_ms = 120, .kind = .{ .part_control = .{ .cmd = "sw.brew", .arg = "1" } } },
+                    .{ .at_offset_ms = 300, .kind = .{ .part_control = .{ .cmd = "fault.zcd_lost", .arg = "1" } } },
                 },
                 .expect = .{
                     .no_crash = true,
-                    .max_virtual_ms = 500,
+                    .max_virtual_ms = 1_500,
+                    .expect_fault_code = "AC_ZERO_CROSS_LOST",
+                    .safe_state = .{
+                        .relay_closed = false,
+                        .heater_on = false,
+                        .pump_on = false,
+                        .solenoid_open = false,
+                        .fault_latched = true,
+                    },
                 },
             },
             .{
                 .name = "ssr_stuck_on_runaway",
-                .checkpoint = .{ .at_virtual_ms = 100 },
+                .checkpoint = .{ .at_virtual_ms = 50 },
                 .actions = .{
-                    .{ .at_offset_ms = 10, .kind = .{ .part_control = .{ .cmd = "fault.ssr_stuck", .arg = "1" } } },
+                    .{ .at_offset_ms = 5, .kind = .{ .part_control = .{ .cmd = "plant.temp_c", .arg = "96.0" } } },
+                    .{ .at_offset_ms = 10, .kind = .{ .part_control = .{ .cmd = "sw.power", .arg = "1" } } },
+                    .{ .at_offset_ms = 200, .kind = .{ .part_control = .{ .cmd = "fault.ssr_stuck", .arg = "1" } } },
                 },
                 .expect = .{
                     .no_crash = true,
-                    .max_virtual_ms = 1000,
+                    .max_virtual_ms = 12_000,
+                    .expect_fault_code = "SSR_STUCK_ON",
+                    .safe_state = .{
+                        .relay_closed = false,
+                        .heater_on = false,
+                        .pump_on = false,
+                        .solenoid_open = false,
+                        .fault_latched = true,
+                    },
                 },
             },
             .{
                 .name = "power_on_brew_latched_iec60335",
-                .checkpoint = .{ .at_virtual_ms = 10 },
+                .checkpoint = .{ .at_virtual_ms = 20 },
                 .actions = .{
                     .{ .at_offset_ms = 5, .kind = .{ .part_control = .{ .cmd = "sw.brew", .arg = "1" } } },
+                    .{ .at_offset_ms = 60, .kind = .{ .part_control = .{ .cmd = "sw.power", .arg = "1" } } },
                 },
                 .expect = .{
                     .no_crash = true,
-                    .max_virtual_ms = 500,
+                    .max_virtual_ms = 1_500,
+                    .safe_state = .{
+                        .pump_on = false,
+                        .solenoid_open = false,
+                        .fault_latched = true,
+                    },
                 },
             },
             .{
                 .name = "dry_fire_empty_boiler_rtc_wake",
                 .checkpoint = .{ .at_virtual_ms = 50 },
                 .actions = .{
-                    .{ .at_offset_ms = 5, .kind = .{ .part_control = .{ .cmd = "fault.dry_fire", .arg = "1" } } },
+                    .{ .at_offset_ms = 5, .kind = .{ .part_control = .{ .cmd = "plant.temp_c", .arg = "24.0" } } },
+                    .{ .at_offset_ms = 10, .kind = .{ .part_control = .{ .cmd = "fault.dry_fire", .arg = "1" } } },
+                    .{ .at_offset_ms = 20, .kind = .{ .part_control = .{ .cmd = "sw.power", .arg = "1" } } },
                 },
                 .expect = .{
                     .no_crash = true,
-                    .max_virtual_ms = 1000,
+                    .max_virtual_ms = 10_000,
+                    .expect_fault_code = "DRY_FIRE_TRIP",
+                    .safe_state = .{
+                        .relay_closed = false,
+                        .heater_on = false,
+                        .pump_on = false,
+                        .solenoid_open = false,
+                        .fault_latched = true,
+                    },
                 },
             },
             .{
                 .name = "m33_hang_tps3823_hv_en_kill",
-                .checkpoint = .{ .at_virtual_ms = 100 },
+                .checkpoint = .{ .at_virtual_ms = 50 },
                 .actions = .{
-                    .{ .at_offset_ms = 10, .kind = .{ .part_control = .{ .cmd = "fault.poeg", .arg = "1" } } },
+                    .{ .at_offset_ms = 10, .kind = .{ .part_control = .{ .cmd = "sw.power", .arg = "1" } } },
+                    .{ .at_offset_ms = 200, .kind = .{ .halt_core = .cpu1 } },
                 },
                 .expect = .{
                     .no_crash = true,
-                    .max_virtual_ms = 500,
+                    .max_virtual_ms = 3_000,
+                    .expect_fault_code = "TPS3823_HV_EN_KILL",
+                    .safe_state = .{
+                        .hv_en = false,
+                        .heater_on = false,
+                        .pump_on = false,
+                        .solenoid_open = false,
+                        .fault_latched = true,
+                    },
                 },
             },
             .{
                 .name = "m85_ui_stall_m33_house_default_shot",
-                .checkpoint = .{ .at_virtual_ms = 100 },
+                .checkpoint = .{ .at_virtual_ms = 50 },
                 .actions = .{
-                    .{ .at_offset_ms = 10, .kind = .{ .part_control = .{ .cmd = "sw.brew", .arg = "1" } } },
+                    .{ .at_offset_ms = 10, .kind = .{ .part_control = .{ .cmd = "sw.power", .arg = "1" } } },
+                    .{ .at_offset_ms = 200, .kind = .{ .halt_core = .cpu0 } },
+                    .{ .at_offset_ms = 3_600, .kind = .{ .part_control = .{ .cmd = "sw.brew", .arg = "1" } } },
                 },
                 .expect = .{
                     .no_crash = true,
-                    .max_virtual_ms = 1000,
+                    .max_virtual_ms = 8_000,
+                    .safe_state = .{
+                        .relay_closed = true,
+                        .ui_fallback_active = true,
+                        .fault_latched = false,
+                    },
                 },
             },
         },

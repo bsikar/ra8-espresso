@@ -36,6 +36,7 @@ pub const cpu0_memory_entries = [_]MemoryEntry{
 
 pub const cpu1_memory_entries = [_]MemoryEntry{
     .{ .ld_name = "MRAM_CPU1", .attrs = "rx", .base = linker_contract.mram_cpu1_safety.base, .size = linker_contract.mram_cpu1_safety.size },
+    .{ .ld_name = "MRAM_NVS", .attrs = "rw", .base = linker_contract.mram_nvs.base, .size = linker_contract.mram_nvs.size },
     .{ .ld_name = "SRAM_IPC", .attrs = "rw", .base = linker_contract.sram_ipc_mailbox.base, .size = linker_contract.sram_ipc_mailbox.size },
     .{ .ld_name = "SRAM_CPU1", .attrs = "rwx", .base = linker_contract.sram_cpu1_safety.base, .size = linker_contract.sram_cpu1_safety.size },
 };
@@ -95,6 +96,11 @@ pub const ra8d2_cpu0_m85_ld: []const u8 = blk: {
         \\        *(.text*)
         \\        *(.rodata*)
         \\    } > MRAM_APP_A
+        \\
+        \\    .ofs_cfg ORIGIN(OFS_CFG) : ALIGN(4)
+        \\    {
+        \\        KEEP(*(.ofs_cfg*))
+        \\    } > OFS_CFG
         \\
         \\    .itcm_code : ALIGN(4)
         \\    {
@@ -172,6 +178,8 @@ pub const ra8d2_cpu1_m33_ld: []const u8 = blk: {
         \\_stack_limit           = g_ra8_cpu1_stack_limit;
         \\g_ra8_ipc_mailbox_base = ORIGIN(SRAM_IPC);
         \\g_ra8_ipc_mailbox_size = LENGTH(SRAM_IPC);
+        \\g_ra8_mram_nvs_base    = ORIGIN(MRAM_NVS);
+        \\g_ra8_mram_nvs_size    = LENGTH(MRAM_NVS);
         \\
         \\SECTIONS
         \\{
@@ -185,6 +193,11 @@ pub const ra8d2_cpu1_m33_ld: []const u8 = blk: {
         \\        *(.text*)
         \\        *(.rodata*)
         \\    } > MRAM_CPU1
+        \\
+        \\    .mram_nvs (NOLOAD) : ALIGN(4)
+        \\    {
+        \\        KEEP(*(.mram_nvs*))
+        \\    } > MRAM_NVS
         \\
         \\    .data : ALIGN(4)
         \\    {
@@ -336,7 +349,9 @@ test "generated RA8D2 CPU0 M85 and CPU1 M33 linker scripts match contract with z
     try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu0_m85_ld, "MRAM_APP_A (rx) : ORIGIN = 0x02010000, LENGTH = 0x00070000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu0_m85_ld, "SRAM_DISPLAY_FB (rw) : ORIGIN = 0x22050000, LENGTH = 0x00130000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu0_m85_ld, "SRAM_IPC (rw) : ORIGIN = 0x22180000, LENGTH = 0x00010000") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu1_m33_ld, "MRAM_CPU1 (rx) : ORIGIN = 0x020F0000, LENGTH = 0x00010000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu0_m85_ld, ".ofs_cfg ORIGIN(OFS_CFG)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu1_m33_ld, "MRAM_CPU1 (rx) : ORIGIN = 0x020F0000, LENGTH = 0x0000C000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu1_m33_ld, "MRAM_NVS (rw) : ORIGIN = 0x020FC000, LENGTH = 0x00004000") != null);
     try std.testing.expect(std.mem.indexOf(u8, ra8d2_cpu1_m33_ld, "SRAM_CPU1 (rwx) : ORIGIN = 0x22190000, LENGTH = 0x00010000") != null);
 }
 
