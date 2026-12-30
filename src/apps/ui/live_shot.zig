@@ -2,8 +2,8 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Real-time 20 Hz horizontal time-series ring buffer (1200 samples = 60 s @ 20 Hz),
-//! dynamic X-window (40s->60s) & weight Y-axis (>60g), numeric X/Y axis ticks,
-//! dashed target pressure curve overlay, and bounded 20-shot history ring buffer.
+//! dynamic X-window & weight Y-axis, hairline Swiss instrumentation plot, profile
+//! curve preview, post-shot manual grinder feedback advisor, and 20-shot history.
 
 const std = @import("std");
 const fb = @import("framebuffer.zig");
@@ -13,12 +13,71 @@ const profiles = @import("profiles.zig");
 pub const max_samples: usize = 1200; // 60 s @ 20 Hz (~14.4 KiB)
 pub const max_history: usize = 20;
 
+/// Universal Decent DE1 / Visualizer.coffee telemetry color convention:
+/// Pressure = Green, Flow = Blue, Cup Weight = Bronze/Brown, Temperature = Red.
+pub const col_pressure: fb.ColorId = .ok_green;
+pub const col_flow: fb.ColorId = .ble_blue;
+pub const col_weight: fb.ColorId = .weight_gold;
+pub const col_temp: fb.ColorId = .temp_coral;
+
 pub const ShotSample = struct {
     elapsed_ms: u32 = 0,
     pressure_bar_x100: u16 = 0,
     flow_ml_s_x100: u16 = 0,
     weight_g_x10: u16 = 0,
     temp_c_x10: u16 = 930,
+};
+
+pub const GrindVerdict = enum(u8) {
+    none = 0,
+    on_target = 1,
+    grind_finer = 2,
+    grind_coarser = 3,
+    channeling = 4,
+
+    pub fn label(self: GrindVerdict) []const u8 {
+        return switch (self) {
+            .none => "",
+            .on_target => "ON TARGET",
+            .grind_finer => "GRIND FINER",
+            .grind_coarser => "GRIND COARSER",
+            .channeling => "CHANNELING",
+        };
+    }
+
+    pub fn color(self: GrindVerdict) fb.ColorId {
+        return switch (self) {
+            .none => .text_muted,
+            .on_target => .ok_green,
+            .grind_finer => .warn_amber,
+            .grind_coarser => .pressure_cyan,
+            .channeling => .fault_red,
+        };
+    }
+};
+
+pub const GrindSeverity = enum(u8) {
+    none = 0,
+    slight = 1,
+    moderate = 2,
+    large = 3,
+
+    pub fn label(self: GrindSeverity) []const u8 {
+        return switch (self) {
+            .none => "",
+            .slight => "SLIGHT",
+            .moderate => "MODERATE",
+            .large => "LARGE",
+        };
+    }
+};
+
+pub const GrindAdvice = struct {
+    verdict: GrindVerdict = .none,
+    severity: GrindSeverity = .none,
+    delta_s: i16 = 0,
+    peak_bar_x10: u16 = 0,
+    avg_flow_x10: u16 = 0,
 };
 
 pub const ShotSummary = struct {
@@ -35,6 +94,7 @@ pub const ShotSummary = struct {
     max_temp_c_x10: u16 = 930,
     rtc_hour: u8 = 0,
     rtc_minute: u8 = 0,
+    grind_advice: GrindAdvice = .{},
 
     pub fn brewRatioX10(self: ShotSummary) u16 {
         if (self.dose_g_x10 == 0) return 0;
@@ -70,6 +130,124 @@ pub const ShotHistory = struct {
         return self.entries[newest_pos];
     }
 };
+
+/// Draws a physically coupled pressure (green, 0-12 bar) + flow (blue, 0-6 mL/s,
+/// mapped 1 mL/s = 2 bar) + optional thermal-offset curve preview from a Profile.
+pub fn renderProfileCurvePreview(
+    comptime mode: fb.BufferMode,
+    surf: *fb.Surface(mode),
+    rect: fb.Rect,
+    prof: *const profiles.Profile,
+    accent: fb.ColorId,
+    bg_color: fb.ColorId,
+    show_grid: bool,
+    selected_stage: ?usize,
+    drw: ?gfx.DrwAccel,
+) void {
+    _ = accent;
+    if (rect.w < 32 or rect.h < 20) return;
+    gfx.fillRect(mode, surf, rect, bg_color, drw);
+    if (show_grid) {
+        gfx.drawRectOutline(mode, surf, rect, 1, .border, drw);
+    }
+
+    const pad_x: u16 = if (show_grid) 36 else 4;
+    const pad_r: u16 = if (show_grid) 40 else 4;
+    const pad_t: u16 = if (show_grid) 24 else 4;
+    const pad_b: u16 = if (show_grid) 8 else 4;
+    const plot: fb.Rect = .{
+        .x = rect.x + pad_x,
+        .y = rect.y + pad_t,
+        .w = rect.w -| (pad_x + pad_r),
+        .h = rect.h -| (pad_t + pad_b),
+    };
+    if (plot.w < 12 or plot.h < 8) return;
+
+    const total_s: u32 = @max(@as(u32, 1), prof.totalDurationS());
+    const total_ms: u32 = total_s * 1000;
+
+    // Check if any stage has a thermal decline/offset so we only overlay Temp when meaningful
+    var has_temp_ramp = false;
+    for (prof.stageSlice()) |st| {
+        if (st.temp_delta_c_x100 != 0) has_temp_ramp = true;
+    }
+
+    // Highlight selected stage band & draw vertical stage boundaries when in Studio
+    if (show_grid) {
+        var cur_s: u32 = 0;
+        for (prof.stageSlice(), 0..) |st, s_idx| {
+            const x0 = plot.x + @as(u16, @intCast((@as(u64, plot.w) * cur_s) / total_s));
+            cur_s += st.duration_s;
+            const x1 = plot.x + @as(u16, @intCast((@as(u64, plot.w) * cur_s) / total_s));
+            const sw = x1 -| x0;
+            if (selected_stage != null and selected_stage.? == s_idx and sw > 2) {
+                gfx.fillRect(mode, surf, .{ .x = x0, .y = rect.y + 1, .w = sw, .h = rect.h -| 2 }, .panel, drw);
+                gfx.fillRect(mode, surf, .{ .x = x0, .y = rect.y + 1, .w = sw, .h = 3 }, .text_primary, drw);
+            }
+            if (s_idx > 0) {
+                gfx.drawVLine(mode, surf, x0, rect.y + 1, rect.h -| 2, .border, drw);
+            }
+            if (sw >= 56) {
+                var sbuf: [20]u8 = undefined;
+                const slbl = std.fmt.bufPrint(&sbuf, "{d}:{s} {d}s", .{ s_idx + 1, st.phase.shortLabel(), st.duration_s }) catch "";
+                gfx.drawTextStyle(mode, surf, x0 + 6, rect.y + 6, .caption, if (selected_stage != null and selected_stage.? == s_idx) .text_primary else .text_muted, slbl);
+            }
+        }
+
+        const marks = [_]struct { bar: i32, p_lbl: []const u8, f_lbl: []const u8, dy: i32 }{
+            .{ .bar = 1200, .p_lbl = "12", .f_lbl = "6", .dy = -2 },
+            .{ .bar = 600, .p_lbl = "6", .f_lbl = "3", .dy = -7 },
+            .{ .bar = 0, .p_lbl = "0", .f_lbl = "0", .dy = -12 },
+        };
+        for (marks) |m| {
+            const gy = SeriesRing.mapY(plot, m.bar, 0, 1200);
+            if (m.bar == 600) {
+                gfx.drawHLine(mode, surf, plot.x, @intCast(gy), plot.w, .grid_line, drw);
+            }
+            const ty: u16 = @intCast(@max(0, gy + m.dy));
+            gfx.drawTextRightStyle(mode, surf, plot.x -| 6, ty, .caption, col_pressure, m.p_lbl);
+            gfx.drawTextStyle(mode, surf, plot.right() + 6, ty, .caption, col_flow, m.f_lbl);
+        }
+        gfx.drawTextStyle(mode, surf, rect.x + 4, rect.y + 3, .caption, col_pressure, "bar");
+        gfx.drawTextRightStyle(mode, surf, rect.right() -| 4, rect.y + 3, .caption, col_flow, "mL/s");
+    } else {
+        gfx.drawHLine(mode, surf, plot.x, plot.bottom() -| 1, plot.w, .grid_line, drw);
+    }
+
+    const steps: u32 = @min(@as(u32, 120), @max(@as(u32, 48), plot.w / 2));
+    const ev0 = prof.simulateExpectedAt(0);
+    var prev_x: i32 = @intCast(plot.x);
+    var prev_py: i32 = SeriesRing.mapY(plot, @intCast(ev0.pressure_bar_x100), 0, 1200);
+    var prev_fy: i32 = SeriesRing.mapY(plot, @intCast(ev0.flow_ml_s_x100), 0, 600);
+    var prev_ty: i32 = SeriesRing.mapY(plot, ev0.temp_c_x100 - prof.brew_temp_c_x100, -500, 50);
+    const base_y: i32 = @intCast(plot.bottom() -| 1);
+
+    var s: u32 = 1;
+    while (s <= steps) : (s += 1) {
+        const t_ms: u32 = (total_ms * s) / steps;
+        const ev = prof.simulateExpectedAt(if (t_ms > 0) t_ms - 1 else 0);
+        const nx: i32 = @as(i32, plot.x) + @as(i32, @intCast((@as(u64, plot.w -| 1) * s) / steps));
+        const npy: i32 = SeriesRing.mapY(plot, @intCast(ev.pressure_bar_x100), 0, 1200);
+        const nfy: i32 = SeriesRing.mapY(plot, @intCast(ev.flow_ml_s_x100), 0, 600);
+        const nty: i32 = SeriesRing.mapY(plot, ev.temp_c_x100 - prof.brew_temp_c_x100, -500, 50);
+        if (show_grid) {
+            gfx.fillUnderSegment(mode, surf, prev_x, prev_py, nx, npy, base_y, col_pressure, 2);
+            if (has_temp_ramp) {
+                gfx.drawLine(mode, surf, prev_x, prev_ty, nx, nty, 1, col_temp);
+            }
+            gfx.drawLine(mode, surf, prev_x, prev_fy, nx, nfy, 2, col_flow);
+            gfx.drawLine(mode, surf, prev_x, prev_py, nx, npy, 2, col_pressure);
+        } else {
+            gfx.fillUnderSegment(mode, surf, prev_x, prev_py, nx, npy, base_y, col_pressure, 1);
+            gfx.drawLine(mode, surf, prev_x, prev_fy, nx, nfy, 1, col_flow);
+            gfx.drawLine(mode, surf, prev_x, prev_py, nx, npy, 2, col_pressure);
+        }
+        prev_x = nx;
+        prev_py = npy;
+        prev_fy = nfy;
+        prev_ty = nty;
+    }
+}
 
 pub const SeriesRing = struct {
     samples: [max_samples]ShotSample = @splat(.{}),
@@ -120,6 +298,92 @@ pub const SeriesRing = struct {
         return 1200;
     }
 
+    /// Analyzes shot telemetry against the active profile's target envelope to
+    /// produce direct manual grinder guidance (finer / coarser / channeling / on target).
+    pub fn analyzeGrind(self: *const SeriesRing, prof: *const profiles.Profile, sum: ShotSummary) GrindAdvice {
+        if (!sum.valid or self.len < 5) return .{};
+
+        const elapsed_s: i32 = @intCast(sum.elapsed_ms / 1000);
+        const target_mid: i32 = @intCast(prof.target_time_s);
+        const delta_s: i16 = @intCast(std.math.clamp(elapsed_s - target_mid, -99, 99));
+        const peak_bar_x10: u16 = @intCast(sum.peak_pressure_bar_x100 / 10);
+
+        // Compute main-extraction average flow and detect sudden mid-shot channeling
+        const main_start_ms: u32 = (@as(u32, prof.preinfuse_s) + @as(u32, prof.bloom_s) + 2) * 1000;
+        var flow_sum: u64 = 0;
+        var flow_n: u64 = 0;
+        var channeling_hits: u32 = 0;
+
+        var i: usize = 1;
+        while (i < self.len) : (i += 1) {
+            const prev = self.get(i - 1);
+            const cur = self.get(i);
+            if (cur.elapsed_ms >= main_start_ms) {
+                flow_sum += cur.flow_ml_s_x100;
+                flow_n += 1;
+                const dt_ms = cur.elapsed_ms -| prev.elapsed_ms;
+                if (dt_ms >= 50 and dt_ms <= 500) {
+                    const dp: i32 = @as(i32, cur.pressure_bar_x100) - @as(i32, prev.pressure_bar_x100);
+                    const dq: i32 = @as(i32, cur.flow_ml_s_x100) - @as(i32, prev.flow_ml_s_x100);
+                    // Rapid pressure drop paired with sudden flow surge during main extraction
+                    if (dp <= -60 and dq >= 45) {
+                        channeling_hits += 1;
+                    }
+                }
+            }
+        }
+        const avg_flow_x10: u16 = if (flow_n > 0) @intCast((flow_sum / flow_n) / 10) else 0;
+        const target_peak_x10: u16 = @intCast(prof.peak_pressure_mbar / 100);
+
+        if (channeling_hits >= 2) {
+            return .{
+                .verdict = .channeling,
+                .severity = .moderate,
+                .delta_s = delta_s,
+                .peak_bar_x10 = peak_bar_x10,
+                .avg_flow_x10 = avg_flow_x10,
+            };
+        }
+
+        // Too coarse: finished faster than profile window OR failed to build pressure
+        const fast_by: i32 = @as(i32, prof.target_time_min_s) - elapsed_s;
+        const pressure_short: bool = target_peak_x10 >= 65 and peak_bar_x10 + 18 < target_peak_x10;
+        if (fast_by > 0 or pressure_short) {
+            const mag = @max(fast_by, if (pressure_short) @as(i32, 5) else @as(i32, 0));
+            const sev: GrindSeverity = if (mag >= 9) .large else if (mag >= 5) .moderate else .slight;
+            return .{
+                .verdict = .grind_finer,
+                .severity = sev,
+                .delta_s = delta_s,
+                .peak_bar_x10 = peak_bar_x10,
+                .avg_flow_x10 = avg_flow_x10,
+            };
+        }
+
+        // Too fine: ran slower than profile window OR choked flow < 0.8 mL/s
+        const slow_by: i32 = elapsed_s - @as(i32, prof.target_time_max_s);
+        const choked: bool = flow_n > 8 and avg_flow_x10 < 8 and prof.id != .ristretto;
+        if (slow_by > 0 or choked) {
+            const mag = @max(slow_by, if (choked) @as(i32, 6) else @as(i32, 0));
+            const sev: GrindSeverity = if (mag >= 10) .large else if (mag >= 5) .moderate else .slight;
+            return .{
+                .verdict = .grind_coarser,
+                .severity = sev,
+                .delta_s = delta_s,
+                .peak_bar_x10 = peak_bar_x10,
+                .avg_flow_x10 = avg_flow_x10,
+            };
+        }
+
+        return .{
+            .verdict = .on_target,
+            .severity = .none,
+            .delta_s = delta_s,
+            .peak_bar_x10 = peak_bar_x10,
+            .avg_flow_x10 = avg_flow_x10,
+        };
+    }
+
     pub fn summarize(self: *const SeriesRing, profile_id: u8, dose_g_x10: u16, rtc_hour: u8, rtc_minute: u8) ShotSummary {
         if (self.len == 0) return .{};
         var sum_p: u64 = 0;
@@ -139,7 +403,7 @@ pub const SeriesRing = struct {
             if (first_drip == 0 and s.weight_g_x10 >= 5) first_drip = s.elapsed_ms;
         }
         const last = self.latest().?;
-        return .{
+        var sum: ShotSummary = .{
             .valid = true,
             .profile_id = profile_id,
             .elapsed_ms = last.elapsed_ms,
@@ -154,23 +418,30 @@ pub const SeriesRing = struct {
             .rtc_hour = rtc_hour,
             .rtc_minute = rtc_minute,
         };
+        const prof = profiles.getDefault(profiles.ProfileId.fromIndex(profile_id));
+        sum.grind_advice = self.analyzeGrind(&prof, sum);
+        return sum;
     }
 
     pub fn mapY(plot_rect: fb.Rect, value: i32, min_val: i32, max_val: i32) i32 {
         const clamped = @max(min_val, @min(max_val, value));
         const span: i64 = @max(1, @as(i64, max_val - min_val));
         const norm: i64 = @as(i64, clamped - min_val);
-        const h: i64 = @as(i64, plot_rect.h -| 2);
+        const h: i64 = @as(i64, plot_rect.h -| 4);
         const from_bottom = @divTrunc(norm * h, span);
-        return @as(i32, plot_rect.bottom() -| 1) - @as(i32, @intCast(from_bottom));
+        return @as(i32, plot_rect.bottom() -| 2) - @as(i32, @intCast(from_bottom));
+    }
+
+    pub fn mapXWin(plot_rect: fb.Rect, elapsed_ms: u32, win_ms: u32) i32 {
+        const win: u32 = @max(1000, win_ms);
+        const t = @min(elapsed_ms, win);
+        const w: u64 = plot_rect.w -| 4;
+        const dx: u32 = @intCast((@as(u64, t) * w) / win);
+        return @as(i32, plot_rect.x + 2) + @as(i32, @intCast(dx));
     }
 
     pub fn mapX(self: *const SeriesRing, plot_rect: fb.Rect, elapsed_ms: u32) i32 {
-        const win: u32 = @max(1000, self.window_ms);
-        const t = @min(elapsed_ms, win);
-        const w: u64 = plot_rect.w -| 2;
-        const dx: u32 = @intCast((@as(u64, t) * w) / win);
-        return @as(i32, plot_rect.x + 1) + @as(i32, @intCast(dx));
+        return mapXWin(plot_rect, elapsed_ms, self.window_ms);
     }
 
     pub fn render(
@@ -192,83 +463,179 @@ pub const SeriesRing = struct {
         target_temp_c_x10: i32,
         drw: ?gfx.DrwAccel,
     ) void {
-        gfx.drawCard(mode, surf, outer_rect, .panel, .border, false, drw);
-        if (outer_rect.w < 100 or outer_rect.h < 90) return;
+        gfx.fillRect(mode, surf, outer_rect, .bg, drw);
+        if (outer_rect.w < 140 or outer_rect.h < 150) return;
 
-        gfx.drawText(mode, surf, outer_rect.x + 14, outer_rect.y + 10, 2, .pressure_cyan, "bar");
-        gfx.drawText(mode, surf, outer_rect.x + 86, outer_rect.y + 10, 2, .flow_emerald, "mL/s");
-        gfx.drawText(mode, surf, outer_rect.x + 178, outer_rect.y + 10, 2, .weight_gold, "g");
-        gfx.drawText(mode, surf, outer_rect.x + 220, outer_rect.y + 10, 2, .temp_coral, "Temp \x7FC");
-        gfx.drawText(mode, surf, outer_rect.x + 340, outer_rect.y + 10, 2, .accent_crema, "--Target");
-
-        const plot: fb.Rect = .{
-            .x = outer_rect.x + 42,
-            .y = outer_rect.y + 34,
-            .w = outer_rect.w - 54,
-            .h = outer_rect.h - 62,
-        };
-        gfx.fillRect(mode, surf, plot, .bg, drw);
-        gfx.drawRectOutline(mode, surf, plot, 1, .grid_line, drw);
-
-        const y_labels = [_][]const u8{ "12", "9", "6", "3", "0" };
-        for (y_labels, 0..) |lbl, idx| {
-            const gy = plot.y + @as(u16, @intCast((@as(u32, plot.h) * idx) / 4));
-            if (idx > 0 and idx < 4) {
-                gfx.fillRect(mode, surf, .{ .x = plot.x + 1, .y = gy, .w = plot.w - 2, .h = 1 }, .grid_line, drw);
-            }
-            const ly = gy -| 4;
-            gfx.drawText(mode, surf, outer_rect.x + 10, ly, 1, .text_muted, lbl);
+        // Effective X-window expands cleanly to fit long profiles (Blooming 45s, Slayer 44s)
+        var eff_win_ms: u32 = self.window_ms;
+        if (target_profile) |prof| {
+            const prof_win = ((@as(u32, prof.totalDurationS()) + 9) / 10) * 10_000;
+            eff_win_ms = @min(@as(u32, 60_000), @max(eff_win_ms, prof_win));
         }
 
-        const win_s: u32 = self.window_ms / 1000;
+        // Inline Decent/Visualizer color-coded legend (Green P, Blue Q, Bronze W, Red T, Dashed Goal)
+        const leg_y: u16 = outer_rect.y + 12;
+        const sw_y: i32 = @as(i32, leg_y) + 8;
+        var lx: u16 = outer_rect.x + 20;
+
+        const legend_items = [_]struct { color: fb.ColorId, label: []const u8, dashed: bool }{
+            .{ .color = col_pressure, .label = "P (bar)", .dashed = false },
+            .{ .color = col_flow, .label = "Q (mL/s)", .dashed = false },
+            .{ .color = col_weight, .label = "W (g)", .dashed = false },
+            .{ .color = col_temp, .label = "T (\x7FC)", .dashed = false },
+            .{ .color = .text_muted, .label = "GOAL", .dashed = true },
+        };
+        for (legend_items) |item| {
+            if (item.dashed) {
+                gfx.drawDashedLine(mode, surf, @as(i32, lx), sw_y, @as(i32, lx) + 14, sw_y, 2, item.color);
+                lx += 22;
+            } else {
+                gfx.drawLine(mode, surf, @as(i32, lx), sw_y, @as(i32, lx) + 12, sw_y, 2, item.color);
+                lx += 18;
+            }
+            gfx.drawTextStyle(mode, surf, lx, leg_y, .caption, .text_muted, item.label);
+            lx += gfx.textWidthStyle(.caption, item.label) + 18;
+        }
+
+        // Dual-panel synchronized layout: Main Hydraulic Plot (P, Q, W) + Dedicated Bottom Temp Strip (T)
+        const temp_h: u16 = 50;
+        const gap_h: u16 = 8;
+        const plot: fb.Rect = .{
+            .x = outer_rect.x + 46,
+            .y = outer_rect.y + 38,
+            .w = outer_rect.w - 92,
+            .h = outer_rect.h -| (38 + temp_h + gap_h + 28),
+        };
+        const temp_plot: fb.Rect = .{
+            .x = plot.x,
+            .y = plot.bottom() + gap_h,
+            .w = plot.w,
+            .h = temp_h,
+        };
+
+        gfx.fillRect(mode, surf, plot, .panel_alt, drw);
+        gfx.drawRectOutline(mode, surf, plot, 1, .border, drw);
+        gfx.fillRect(mode, surf, temp_plot, .panel_alt, drw);
+        gfx.drawRectOutline(mode, surf, temp_plot, 1, .border, drw);
+
+        const weight_max = self.effectiveWeightMaxX10();
+        const y_labels = [_][]const u8{ "12", "9", "6", "3", "0" };
+        for (y_labels, 0..) |lbl, idx| {
+            const gy = plot.y + @as(u16, @intCast((@as(u32, plot.h -| 4) * idx) / 4)) + 2;
+            if (idx > 0 and idx < 4) {
+                gfx.drawHLine(mode, surf, plot.x + 1, gy, plot.w -| 2, .grid_line, drw);
+            }
+            const ly = gy -| 8;
+            gfx.drawTextRightStyle(mode, surf, plot.x -| 8, ly, .caption, col_pressure, lbl);
+
+            // Right Y-axis for Yield (g)
+            const w_val: u32 = @intCast(@divTrunc(weight_max * @as(i32, @intCast(4 - idx)), 40));
+            var rbuf: [8]u8 = undefined;
+            const rlbl = if (idx == 0)
+                (std.fmt.bufPrint(&rbuf, "{d}g", .{w_val}) catch "g")
+            else
+                (std.fmt.bufPrint(&rbuf, "{d}", .{w_val}) catch "");
+            gfx.drawTextStyle(mode, surf, plot.right() + 6, ly, .caption, col_weight, rlbl);
+        }
+
+        // Synchronized temperature subplot Y-axis (target - 4C .. target + 4C)
+        const t_min: i32 = target_temp_c_x10 - 40;
+        const t_max: i32 = target_temp_c_x10 + 40;
+        var th_buf: [8]u8 = undefined;
+        var tl_buf: [8]u8 = undefined;
+        const th_lbl = std.fmt.bufPrint(&th_buf, "{d}", .{@divTrunc(t_max + 5, 10)}) catch "";
+        const tl_lbl = std.fmt.bufPrint(&tl_buf, "{d}", .{@divTrunc(t_min, 10)}) catch "";
+        gfx.drawTextRightStyle(mode, surf, temp_plot.x -| 8, temp_plot.y + 1, .caption, col_temp, th_lbl);
+        gfx.drawTextRightStyle(mode, surf, temp_plot.x -| 8, temp_plot.bottom() -| 16, .caption, col_temp, tl_lbl);
+        gfx.drawTextStyle(mode, surf, temp_plot.right() + 6, temp_plot.y + 16, .caption, col_temp, "\x7FC");
+        const t_mid_y = mapY(temp_plot, target_temp_c_x10, t_min, t_max);
+        gfx.drawDashedLine(mode, surf, @intCast(temp_plot.x + 1), t_mid_y, @intCast(temp_plot.right() -| 2), t_mid_y, 1, .border);
+
+        // Shared X-axis grid across both hydraulic & thermal panels
+        const win_s: u32 = eff_win_ms / 1000;
         const steps: u32 = if (win_s <= 40) 4 else if (win_s <= 50) 5 else 6;
         var gx_idx: u32 = 0;
         while (gx_idx <= steps) : (gx_idx += 1) {
-            const gx = plot.x + @as(u16, @intCast((@as(u32, plot.w) * gx_idx) / steps));
+            const gx = plot.x + @as(u16, @intCast((@as(u32, plot.w -| 4) * gx_idx) / steps)) + 2;
             if (gx_idx > 0 and gx_idx < steps) {
-                gfx.fillRect(mode, surf, .{ .x = gx, .y = plot.y + 1, .w = 1, .h = plot.h - 2 }, .grid_line, drw);
+                gfx.drawVLine(mode, surf, gx, plot.y + 1, plot.h -| 2, .grid_line, drw);
+                gfx.drawVLine(mode, surf, gx, temp_plot.y + 1, temp_plot.h -| 2, .grid_line, drw);
             }
             var tbuf: [8]u8 = undefined;
             const sec_val = (win_s * gx_idx) / steps;
             const label = formatSeconds(&tbuf, sec_val);
-            const lx = if (gx_idx == steps) gx -| 20 else gx -| 6;
-            gfx.drawText(mode, surf, lx, plot.bottom() + 6, 1, .text_muted, label);
+            const lw = gfx.textWidthStyle(.caption, label);
+            const lx_pos = if (gx_idx == 0) gx else if (gx_idx == steps) gx -| lw else gx -| (lw / 2);
+            gfx.drawTextStyle(mode, surf, lx_pos, temp_plot.bottom() + 6, .caption, .text_muted, label);
         }
 
+        // Profile stage markers + dashed physically-coupled goal curves (stops smoothly at totalDurationS)
         if (target_profile) |prof| {
-            var t_ms: u32 = 0;
-            const dt_step: u32 = 1_000;
-            var prev_x = self.mapX(plot, 0);
-            var prev_y = mapY(plot, @intCast(prof.evaluateAt(0).target_mbar / 10), 0, 1200);
-            while (t_ms < self.window_ms) {
-                t_ms += dt_step;
-                const ev = prof.evaluateAt(t_ms);
-                if (ev.phase == .done and t_ms > @as(u32, prof.target_time_s) * 1000) break;
-                const nx = self.mapX(plot, t_ms);
-                const ny = mapY(plot, @intCast(ev.target_mbar / 10), 0, 1200);
-                gfx.drawDashedLine(mode, surf, prev_x, prev_y, nx, ny, 2, .accent_crema);
+            var cur_s: u32 = 0;
+            for (prof.stageSlice(), 0..) |st, s_idx| {
+                const sx: u16 = @intCast(mapXWin(plot, cur_s * 1000, eff_win_ms));
+                if (s_idx > 0 and sx > plot.x + 2 and sx + 2 < plot.right()) {
+                    gfx.drawDashedLine(mode, surf, @intCast(sx), @intCast(plot.y + 2), @intCast(sx), @intCast(plot.bottom() -| 2), 1, .border);
+                }
+                const next_sx: u16 = @intCast(mapXWin(plot, (cur_s + st.duration_s) * 1000, eff_win_ms));
+                if (next_sx -| sx >= 44) {
+                    gfx.drawTextStyle(mode, surf, sx + 5, plot.y + 5, .caption, .dim_text, st.phase.shortLabel());
+                }
+                cur_s += st.duration_s;
+            }
+
+            const max_prof_ms: u32 = @min(eff_win_ms, @as(u32, prof.totalDurationS()) * 1000);
+            const dt_step: u32 = 500;
+            const ev0 = prof.simulateExpectedAt(0);
+            var prev_x = mapXWin(plot, 0, eff_win_ms);
+            var prev_py = mapY(plot, @intCast(ev0.pressure_bar_x100), 0, 1200);
+            var prev_fy = mapY(plot, @intCast(ev0.flow_ml_s_x100), 0, 600);
+            var t_ms: u32 = dt_step;
+            while (t_ms <= max_prof_ms) : (t_ms += dt_step) {
+                const ev = prof.simulateExpectedAt(t_ms - 1);
+                const nx = mapXWin(plot, t_ms, eff_win_ms);
+                const npy = mapY(plot, @intCast(ev.pressure_bar_x100), 0, 1200);
+                const nfy = mapY(plot, @intCast(ev.flow_ml_s_x100), 0, 600);
+                gfx.drawDashedLine(mode, surf, prev_x, prev_py, nx, npy, 1, .text_muted);
+                if (ev.control == .flow) {
+                    gfx.drawDashedLine(mode, surf, prev_x, prev_fy, nx, nfy, 1, col_flow);
+                }
                 prev_x = nx;
-                prev_y = ny;
+                prev_py = npy;
+                prev_fy = nfy;
             }
         }
 
-        if (self.len < 2) return;
+        if (self.len < 2) {
+            gfx.drawTextCenteredStyle(mode, surf, plot, .body, .dim_text, "NO ACTIVE SHOT DATA");
+            return;
+        }
 
-        const weight_max = self.effectiveWeightMaxX10();
-        const t_min = target_temp_c_x10 - 50;
-        const t_max = target_temp_c_x10 + 50;
+        const base_y: i32 = @intCast(plot.bottom() -| 2);
 
+        // Subtle green tint under actual pressure trace
         var i: usize = 1;
         while (i < self.len) : (i += 1) {
             const a = self.get(i - 1);
             const b = self.get(i);
-            const x0 = self.mapX(plot, a.elapsed_ms);
-            const x1 = self.mapX(plot, b.elapsed_ms);
+            const x0 = mapXWin(plot, a.elapsed_ms, eff_win_ms);
+            const x1 = mapXWin(plot, b.elapsed_ms, eff_win_ms);
+            gfx.fillUnderSegment(mode, surf, x0, mapY(plot, a.pressure_bar_x100, 0, 1200), x1, mapY(plot, b.pressure_bar_x100, 0, 1200), base_y, col_pressure, 1);
+        }
 
-            gfx.drawLine(mode, surf, x0, mapY(plot, a.temp_c_x10, t_min, t_max), x1, mapY(plot, b.temp_c_x10, t_min, t_max), 2, .temp_coral);
-            gfx.drawLine(mode, surf, x0, mapY(plot, a.weight_g_x10, 0, weight_max), x1, mapY(plot, b.weight_g_x10, 0, weight_max), 2, .weight_gold);
-            gfx.drawLine(mode, surf, x0, mapY(plot, a.flow_ml_s_x100, 0, 800), x1, mapY(plot, b.flow_ml_s_x100, 0, 800), 2, .flow_emerald);
-            gfx.drawLine(mode, surf, x0, mapY(plot, a.pressure_bar_x100, 0, 1200), x1, mapY(plot, b.pressure_bar_x100, 0, 1200), 3, .pressure_cyan);
+        // Crisp AA telemetry traces: W (Bronze), Q (Blue, 0-6 mL/s), P (Green, 0-12 bar), T (Red in bottom strip)
+        i = 1;
+        while (i < self.len) : (i += 1) {
+            const a = self.get(i - 1);
+            const b = self.get(i);
+            const x0 = mapXWin(plot, a.elapsed_ms, eff_win_ms);
+            const x1 = mapXWin(plot, b.elapsed_ms, eff_win_ms);
+
+            gfx.drawLine(mode, surf, x0, mapY(plot, a.weight_g_x10, 0, weight_max), x1, mapY(plot, b.weight_g_x10, 0, weight_max), 2, col_weight);
+            gfx.drawLine(mode, surf, x0, mapY(plot, a.flow_ml_s_x100, 0, 600), x1, mapY(plot, b.flow_ml_s_x100, 0, 600), 2, col_flow);
+            gfx.drawLine(mode, surf, x0, mapY(plot, a.pressure_bar_x100, 0, 1200), x1, mapY(plot, b.pressure_bar_x100, 0, 1200), 3, col_pressure);
+
+            gfx.drawLine(mode, surf, x0, mapY(temp_plot, a.temp_c_x10, t_min, t_max), x1, mapY(temp_plot, b.temp_c_x10, t_min, t_max), 2, col_temp);
         }
     }
 };
@@ -328,4 +695,51 @@ test "SeriesRing holds 1200 samples (60s @ 20Hz), expands X/Y dynamically, and s
     ring.renderWithProfile(.clut8_double, surf, .{ .x = 20, .y = 80, .w = 720, .h = 440 }, &prof, 930, null);
     _ = surf.commitOnVsync();
     try std.testing.expect(surf.frontCrc32() != crc_empty);
+}
+
+test "GrindAdvisor distinguishes fast/coarse, choked/fine, channeling, and on-target Turbo shots" {
+    // 1) Fast coarse 9-bar shot (19s, peaked 6.1 bar) -> GRIND FINER
+    var fast_ring: SeriesRing = .{};
+    var t: u32 = 0;
+    while (t <= 190) : (t += 10) {
+        fast_ring.push(.{
+            .elapsed_ms = t * 100,
+            .pressure_bar_x100 = 610,
+            .flow_ml_s_x100 = 330,
+            .weight_g_x10 = @intCast(t * 2),
+            .temp_c_x10 = 930,
+        });
+    }
+    const fast_sum = fast_ring.summarize(@backingInt(profiles.ProfileId.flat_9bar), 180, 7, 15);
+    try std.testing.expectEqual(GrindVerdict.grind_finer, fast_sum.grind_advice.verdict);
+
+    // 2) 18s Turbo shot @ 6.0 bar -> ON TARGET (not falsely "grind finer")
+    var turbo_ring: SeriesRing = .{};
+    t = 0;
+    while (t <= 180) : (t += 10) {
+        turbo_ring.push(.{
+            .elapsed_ms = t * 100,
+            .pressure_bar_x100 = 590,
+            .flow_ml_s_x100 = 360,
+            .weight_g_x10 = @intCast(t * 2 + 100),
+            .temp_c_x10 = 915,
+        });
+    }
+    const turbo_sum = turbo_ring.summarize(@backingInt(profiles.ProfileId.turbo), 180, 7, 15);
+    try std.testing.expectEqual(GrindVerdict.on_target, turbo_sum.grind_advice.verdict);
+
+    // 3) Slow choked 9-bar shot (44s, flow 0.6 mL/s) -> GRIND COARSER
+    var slow_ring: SeriesRing = .{};
+    t = 0;
+    while (t <= 440) : (t += 10) {
+        slow_ring.push(.{
+            .elapsed_ms = t * 100,
+            .pressure_bar_x100 = 900,
+            .flow_ml_s_x100 = 60,
+            .weight_g_x10 = @intCast(t),
+            .temp_c_x10 = 930,
+        });
+    }
+    const slow_sum = slow_ring.summarize(@backingInt(profiles.ProfileId.flat_9bar), 180, 7, 15);
+    try std.testing.expectEqual(GrindVerdict.grind_coarser, slow_sum.grind_advice.verdict);
 }
