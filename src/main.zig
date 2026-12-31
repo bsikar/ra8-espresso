@@ -14,6 +14,7 @@ const plant = @import("plant");
 const ui = @import("ui");
 const ble = @import("ble");
 const net = @import("net");
+pub const cpu0_drivers = @import("cpu0_drivers.zig");
 
 pub const firmware_version: []const u8 = "0.1.0";
 
@@ -63,6 +64,13 @@ var g_dashboard: ui.dashboard.Dashboard = undefined;
 var g_rotary: ui.input.RotaryDecoder = .{};
 var g_cpu0_ms: u32 = 0;
 
+/// Bare-metal CPU0 peripheral drivers (RIIC0/1, GLCDC, DRW, GT911 touch).
+var g_riic0: cpu0_drivers.RiicMaster = cpu0_drivers.RiicMaster.initStruct(Cpu0Hw.riic0_base, false);
+var g_riic1: cpu0_drivers.RiicMaster = cpu0_drivers.RiicMaster.initStruct(Cpu0Hw.riic1_base, true);
+var g_glcdc: cpu0_drivers.GlcdcDriver = .{};
+var g_drw: cpu0_drivers.DrwDriver = .{};
+var g_touch: cpu0_drivers.Gt911TouchDriver = .{};
+
 /// Linked BLE + ESP32-C6 networking & dual-chip OTA runtime (zero heap, static BSS).
 var g_c6_spi: net.c6_transport.Ra8d2C6Spi = .{};
 var g_runtime: Cpu0CommsRuntime = undefined;
@@ -71,6 +79,8 @@ var g_runtime: Cpu0CommsRuntime = undefined;
 pub var g_backlight_dimmed: bool = false;
 pub var g_last_scale_raw: i32 = 0;
 pub var g_last_touch_pressed: bool = false;
+pub var g_glcdc_vsync_irqs: u32 = 0;
+pub var g_touch_irqs: u32 = 0;
 
 /// Minimal zero-heap MRAM OTA backend wired to CPU0 hardware safe-standby check.
 const Cpu0MramOtaBackend = struct {
@@ -122,9 +132,10 @@ const Cpu0MramOtaBackend = struct {
     }
 };
 
-/// Integrated CPU0 BLE + ESP32-C6 HTTP/WS/MQTT/SNTP/mDNS/Provisioning/OTA + IPC bridge.
+/// Integrated CPU0 BLE + wired NAU7802 + ESP32-C6 HTTP/WS/MQTT/SNTP/mDNS/Provisioning/OTA + IPC bridge.
 pub const Cpu0CommsRuntime = struct {
     ble_mgr: ble.EspressoBleScaleManager = .{},
+    wired_scale: cpu0_drivers.Nau7802ScaleDriver = .{},
     net_state: net.state.EspressoNetState = .{},
     c6: net.c6_transport.C6HostTransport = .{},
     web: net.http1_server.EspressoWebServer = undefined,
@@ -151,6 +162,7 @@ pub const Cpu0CommsRuntime = struct {
         hal: net.c6_transport.SpiHal,
     ) void {
         self.ble_mgr = ble.EspressoBleScaleManager.init(.{}, .{});
+        self.wired_scale = .{};
         self.net_state = net.state.EspressoNetState.init();
         self.c6 = net.c6_transport.C6HostTransport.init(hal);
         self.mqtt = net.mqtt_ha.HaMqttBridge.init("ra8_espresso") catch .{};
@@ -174,6 +186,75 @@ pub const Cpu0CommsRuntime = struct {
         self.initialized = true;
     }
 
+    pub fn activeScaleReading(self: *const Cpu0CommsRuntime, now_ms: u32) ?ble.scale_adapter.ScaleReading {
+        if (self.ble_mgr.client.isReady()) {
+            if (self.ble_mgr.adapter.currentReading(now_ms)) |r| return r;
+        }
+        return self.wired_scale.currentReading(now_ms);
+    }
+
+    pub fn dispatchUiAction(
+        self: *Cpu0CommsRuntime,
+        action: ui.dashboard.UiAction,
+        now_ms: u32,
+        ipc_mem: *ui.schedule.SharedIpcMemory,
+        dash: *ui.dashboard.Dashboard,
+    ) bool {
+        switch (action) {
+            .none => return false,
+            .send_m33_command => {
+                return dash.flushPendingCommand(&ipc_mem.mailbox, if (now_ms == 0) 1 else now_ms);
+            },
+            .ble_tare => {
+                self.wired_scale.tare();
+                var tbuf: [16]u8 = undefined;
+                if (self.ble_mgr.adapter.encodeAutoTare(&tbuf)) |cmd_bytes| {
+                    _ = self.ble_mgr.client.writeCharacteristic(
+                        self.ble_mgr.client.cfg.handles.command_write_handle,
+                        cmd_bytes,
+                        true,
+                    );
+                }
+                return false;
+            },
+            .ble_scan_toggle => {
+                if (self.ble_mgr.client.state == .scanning) {
+                    self.ble_mgr.client.state = .idle;
+                } else {
+                    _ = self.ble_mgr.client.startScan();
+                }
+                return false;
+            },
+            .ota_check_or_reboot => {
+                switch (self.ra8_ota.phase) {
+                    .receiving => {
+                        if (ui.schedule.readTelemetryStable(&ipc_mem.mailbox, 2)) |snap| {
+                            const in_standby = ui.schedule.MachineMode.fromRaw(snap.mode) == .standby;
+                            const relay_open = snap.relay_closed == 0;
+                            self.ra8_ota.finalizeAndCommitIfSafe(in_standby, relay_open) catch {};
+                        }
+                    },
+                    .reboot_pending => {
+                        if (ui.schedule.readTelemetryStable(&ipc_mem.mailbox, 2)) |snap| {
+                            const in_standby = ui.schedule.MachineMode.fromRaw(snap.mode) == .standby;
+                            const relay_open = snap.relay_closed == 0;
+                            if (in_standby and relay_open) {
+                                self.ra8_ota.reboots_requested +%= 1;
+                                self.ra8_ota.backend.requestReboot(self.ra8_ota.backend.ctx);
+                            }
+                        }
+                    },
+                    .pending_confirm => {
+                        _ = self.ra8_ota.postBootSelfCheck(true, true) catch .failed;
+                    },
+                    else => {},
+                }
+                dash.updateOtaStatus(self.buildUiOtaStatus());
+                return false;
+            },
+        }
+    }
+
     pub fn buildUiBleScaleState(self: *const Cpu0CommsRuntime, now_ms: u32) ui.schedule.BleScaleState {
         var out = ui.schedule.BleScaleState{};
         out.status = switch (self.ble_mgr.client.state) {
@@ -193,6 +274,19 @@ pub const Cpu0CommsRuntime = struct {
             out.weight_g_x10 = @intFromFloat(@round(std.math.clamp(r.weight_g * 10.0, -5000.0, 50000.0)));
             out.flow_g_s_x10 = @intFromFloat(@round(std.math.clamp(r.flow_g_per_s * 10.0, -500.0, 500.0)));
             out.battery_pct = r.battery_pct orelse 0;
+            return out;
+        }
+        if (self.wired_scale.currentReading(now_ms)) |r| {
+            if (out.status == .disconnected) {
+                out.status = .connected;
+                const wname = "NAU7802 Wired";
+                const n = @min(wname.len, out.device_name_buf.len);
+                @memcpy(out.device_name_buf[0..n], wname[0..n]);
+                out.device_name_len = @intCast(n);
+            }
+            out.weight_g_x10 = @intFromFloat(@round(std.math.clamp(r.weight_g * 10.0, -5000.0, 50000.0)));
+            out.flow_g_s_x10 = @intFromFloat(@round(std.math.clamp(r.flow_g_per_s * 10.0, -500.0, 500.0)));
+            out.battery_pct = r.battery_pct orelse 100;
         }
         return out;
     }
@@ -261,7 +355,7 @@ pub const Cpu0CommsRuntime = struct {
         ui.schedule.writeCommandSeqlock(&ipc_mem.mailbox, cmd);
     }
 
-    /// One deterministic non-blocking tick of ESP32-C6 SPI, BLE GATT/BBW, HTTP/WS, MQTT, mDNS, SNTP & IPC bridge.
+    /// One deterministic non-blocking tick of ESP32-C6 SPI, BLE/NAU7802 BBW, HTTP/WS, MQTT, mDNS, SNTP & IPC bridge.
     pub fn step(
         self: *Cpu0CommsRuntime,
         now_ms: u32,
@@ -305,22 +399,32 @@ pub const Cpu0CommsRuntime = struct {
             }
         }
 
-        // 3. Synchronize shot lifecycle with BLE auto-tare / BBW predictive stop & M33 ScaleLiveBridge.
+        // 3. Synchronize shot lifecycle with BLE/NAU7802 auto-tare, BBW predictive stop & M33 ScaleLiveBridge.
         if (snap) |s| {
             const is_brewing = ui.schedule.MachineMode.fromRaw(s.mode) == .brewing;
             if (is_brewing and !self.was_brewing) {
                 const prof = dash.profile_table[@backingInt(dash.selected_profile)];
                 self.ble_mgr.syncFromProfile(prof.target_yield_g_x10, prof.target_time_s);
+                self.wired_scale.tare();
                 _ = self.ble_mgr.onShotStart(now_ms);
+                if (!self.ble_mgr.client.isReady() and self.wired_scale.currentReading(now_ms) != null) {
+                    self.ble_mgr.bbw.startShot(now_ms, true);
+                }
             } else if (!is_brewing and self.was_brewing) {
                 self.ble_mgr.bbw.endShot();
             }
             self.was_brewing = is_brewing;
         }
 
-        const bbw_res = self.ble_mgr.tick(now_ms);
+        const bbw_res = if (self.ble_mgr.client.isReady())
+            self.ble_mgr.tick(now_ms)
+        else blk: {
+            _ = self.ble_mgr.client.tickReconnect(now_ms);
+            break :blk self.ble_mgr.bbw.step(now_ms, self.wired_scale.currentReading(now_ms));
+        };
+
         const ui_scale = self.buildUiBleScaleState(now_ms);
-        const scale_valid = self.ble_mgr.adapter.currentReading(now_ms) != null;
+        const scale_valid = self.activeScaleReading(now_ms) != null;
         ipc_mem.scale_live.write(
             ui_scale.weight_g_x10,
             @as(i16, ui_scale.flow_g_s_x10) * 10,
@@ -335,7 +439,7 @@ pub const Cpu0CommsRuntime = struct {
             sent_ipc = true;
         }
 
-        // 4. Sync M33 telemetry into EspressoNetState + dashboard (with REAL BLE scale state!).
+        // 4. Sync M33 telemetry into EspressoNetState + dashboard (with BLE or wired NAU7802 scale state).
         if (snap) |s| {
             self.sync_tracker.syncTelemetry(&self.net_state, s, ui_scale.weight_g_x10);
             dash.onTelemetry(s, ui_scale);
@@ -424,6 +528,7 @@ pub const Cpu0CommsRuntime = struct {
                     sent_ipc = true;
                 },
                 .ble_tare => {
+                    self.wired_scale.tare();
                     var tbuf: [16]u8 = undefined;
                     if (self.ble_mgr.adapter.encodeAutoTare(&tbuf)) |cmd_bytes| {
                         _ = self.ble_mgr.client.writeCharacteristic(
@@ -453,15 +558,13 @@ const Cpu0Hw = struct {
     const sysc_prcr: usize = 0x4001_E3FA;
     const sysc_cpu1ctrl: usize = 0x4001_EC40;
     const sysc_cpu1initvtor: usize = 0x4001_EC44;
-    const mstp_base: usize = 0x4020_3000;
-    const glcdc_base: usize = 0x4034_2000;
-    const drw_base: usize = 0x4034_4000;
-    const riic0_base: usize = 0x4035_E000;
-    const riic1_base: usize = 0x4035_E100;
-    const port1_base: usize = 0x4040_0020;
-    const port3_base: usize = 0x4040_0060;
-    const port5_base: usize = 0x4040_00A0;
-    const port6_base: usize = 0x4040_00C0;
+    const glcdc_base: usize = cpu0_drivers.HwBase.glcdc;
+    const drw_base: usize = cpu0_drivers.HwBase.drw;
+    const riic0_base: usize = cpu0_drivers.HwBase.riic0;
+    const riic1_base: usize = cpu0_drivers.HwBase.riic1;
+    const port1_base: usize = cpu0_drivers.HwBase.port1;
+    const port3_base: usize = cpu0_drivers.HwBase.port3;
+    const port4_base: usize = cpu0_drivers.HwBase.port4;
     const systick_1ms_reload: u32 = 480_000 - 1;
 
     inline fn dmb() void {
@@ -525,10 +628,8 @@ const Cpu0Hw = struct {
         sckscr.* = 0x00;
         prcr.* = 0xA500; // Re-lock PRCR
 
-        // Un-gate RIIC0 (NAU7802), RIIC1 (GT911), and SPI1 (ESP32-C6) in MSTPCRB.
-        const mstpcrb: *volatile u32 = @ptrFromInt(mstp_base + 0x04);
-        mstpcrb.* &= ~((@as(u32, 1) << 18) | (@as(u32, 1) << 9) | (@as(u32, 1) << 8));
-        _ = mstpcrb.*;
+        cpu0_drivers.ungateCpu0Peripherals();
+        cpu0_drivers.initCpu0PinmuxAndIrqs();
     }
 
     fn releaseCpu1SafetyCore() void {
@@ -553,63 +654,61 @@ const Cpu0Hw = struct {
     }
 
     fn initDisplayPanel(fb_addr: usize) void {
-        const p6_pcntr1: *volatile u32 = @ptrFromInt(port6_base + 0x00);
-        const p6_pcntr3: *volatile u32 = @ptrFromInt(port6_base + 0x08);
-        p6_pcntr1.* |= (@as(u32, 1) << 6);
-        p6_pcntr3.* = (@as(u32, 1) << 6);
-
-        const p5_pcntr1: *volatile u32 = @ptrFromInt(port5_base + 0x00);
-        const p5_pcntr3: *volatile u32 = @ptrFromInt(port5_base + 0x08);
-        p5_pcntr1.* |= (@as(u32, 1) << 14);
-        p5_pcntr3.* = (@as(u32, 1) << 14);
-
-        const glcdc_gr1_flm2: *volatile u32 = @ptrFromInt(glcdc_base + 0x0104);
-        glcdc_gr1_flm2.* = @truncate(fb_addr);
-        const drw_status: *const volatile u32 = @ptrFromInt(drw_base + 0x00);
-        _ = drw_status.*;
+        g_drw.init(&g_display_surface, drw_base);
+        g_glcdc.init(ui.framebuffer.er_tft070_6_timing, fb_addr, &g_display_surface.storage.clut);
     }
 
-    fn updateBacklight(standby: bool) void {
-        const p5_pcntr3: *volatile u32 = @ptrFromInt(port5_base + 0x08);
-        const bit: u32 = @as(u32, 1) << 14;
-        p5_pcntr3.* = if (standby) (bit << 16) else bit;
-        g_backlight_dimmed = standby;
+    fn updateBacklight(standby: bool, active_pct: u8) void {
+        const target_pct: u8 = if (standby) 0 else active_pct;
+        if (g_glcdc.backlight_pct != target_pct) {
+            g_glcdc.setBacklightPct(target_pct);
+        }
+        g_backlight_dimmed = target_pct == 0;
     }
 
-    fn pollRotary(now_ms: u32) void {
+    fn pollRotary(now_ms: u32) bool {
         const p3_pcntr2: *const volatile u32 = @ptrFromInt(port3_base + 0x04);
         const pidr = p3_pcntr2.*;
         const a = (pidr & (@as(u32, 1) << 0)) != 0;
         const b = (pidr & (@as(u32, 1) << 1)) != 0;
         const pressed = (pidr & (@as(u32, 1) << 2)) == 0;
+        var sent_ipc = false;
+
         const delta = g_rotary.sampleQuadrature(a, b);
         if (delta != 0) {
-            _ = g_dashboard.handleInput(.{ .rotary = .{ .rotate = delta } });
+            const act = g_dashboard.handleInput(.{ .rotary = .{ .rotate = delta } });
+            if (g_runtime.dispatchUiAction(act, now_ms, &g_ipc_mem, &g_dashboard)) {
+                sent_ipc = true;
+            }
         }
         if (g_rotary.sampleButton(pressed, now_ms)) |ev| {
-            _ = g_dashboard.handleInput(.{ .rotary = ev });
+            const act = g_dashboard.handleInput(.{ .rotary = ev });
+            if (g_runtime.dispatchUiAction(act, now_ms, &g_ipc_mem, &g_dashboard)) {
+                sent_ipc = true;
+            }
         }
+        return sent_ipc;
     }
 
-    fn pollTouch(now_ms: u32) void {
+    fn pollTouch(now_ms: u32) bool {
         const p1_pcntr2: *const volatile u32 = @ptrFromInt(port1_base + 0x04);
         const tp_int_low = (p1_pcntr2.* & (@as(u32, 1) << 11)) == 0;
-        if (tp_int_low and !g_last_touch_pressed) {
-            const iccr1: *const volatile u8 = @ptrFromInt(riic1_base + 0x00);
-            _ = iccr1.*;
-            g_last_touch_pressed = true;
-            _ = g_dashboard.handleInput(.{ .touch = .{ .kind = .press, .x = 512, .y = 300, .timestamp_ms = now_ms } });
-        } else if (!tp_int_low and g_last_touch_pressed) {
-            g_last_touch_pressed = false;
-            _ = g_dashboard.handleInput(.{ .touch = .{ .kind = .release, .x = 512, .y = 300, .timestamp_ms = now_ms } });
+        var sent_ipc = false;
+        if (g_touch.poll(g_riic1.bus(), tp_int_low, now_ms)) |ev| {
+            const act = g_dashboard.handleInput(.{ .touch = ev });
+            if (g_runtime.dispatchUiAction(act, now_ms, &g_ipc_mem, &g_dashboard)) {
+                sent_ipc = true;
+            }
         }
+        g_last_touch_pressed = g_touch.pressed;
+        return sent_ipc;
     }
 
-    fn pollNau7802Scale() void {
-        const iccr1: *const volatile u8 = @ptrFromInt(riic0_base + 0x00);
-        const status = iccr1.*;
-        if (status != 0) {
-            g_last_scale_raw = @as(i32, status);
+    fn pollNau7802Scale(now_ms: u32) void {
+        const p4_pcntr2: *const volatile u32 = @ptrFromInt(port4_base + 0x04);
+        const drdy_high = (p4_pcntr2.* & (@as(u32, 1) << 9)) != 0;
+        if (g_runtime.wired_scale.poll(g_riic0.bus(), drdy_high, now_ms)) |_| {
+            g_last_scale_raw = g_runtime.wired_scale.last_raw_counts;
         }
     }
 
@@ -638,6 +737,18 @@ fn defaultIrqHandler() callconv(.c) void {}
 
 fn sysTickHandler() callconv(.c) void {
     const ptr: *volatile u32 = &g_cpu0_ms;
+    ptr.* = ptr.* +% 1;
+}
+
+fn glcdcVsyncIrqHandler() callconv(.c) void {
+    g_glcdc.onVsyncIrq();
+    const ptr: *volatile u32 = &g_glcdc_vsync_irqs;
+    ptr.* = ptr.* +% 1;
+}
+
+fn touchIntIrqHandler() callconv(.c) void {
+    g_touch.onIrq();
+    const ptr: *volatile u32 = &g_touch_irqs;
     ptr.* = ptr.* +% 1;
 }
 
@@ -686,14 +797,18 @@ fn resetHandler() callconv(.c) noreturn {
             crashlog.reset_count +%= 1;
         }
 
-        // Initialize ESP32-C6 SPI, BLE scale manager, networking stack, display, and dashboard.
+        // Initialize RIIC0/1, NAU7802 scale, ESP32-C6 SPI, BLE scale manager, networking, GLCDC+DRW, and dashboard.
+        g_riic0.initHardware();
+        g_riic1.initHardware();
         g_c6_spi.initHardware();
         g_runtime.initInPlace(&g_ipc_mem, g_c6_spi.hal());
+        _ = g_runtime.wired_scale.init(g_riic0.bus());
         g_display_surface.initInPlace();
-        Cpu0Hw.initDisplayPanel(@intFromPtr(&g_display_surface));
+        Cpu0Hw.initDisplayPanel(@intFromPtr(&g_display_surface.storage.buffers[0]));
         g_dashboard = ui.dashboard.Dashboard.init();
-        g_dashboard.render(.clut8_double, &g_display_surface, null);
+        g_dashboard.render(.clut8_double, &g_display_surface, g_drw.accel());
         _ = g_display_surface.commitOnVsync();
+        g_glcdc.swapFramebuffer(@intFromPtr(&g_display_surface.storage.buffers[g_display_surface.storage.front_idx]));
 
         Cpu0Hw.initSysTick();
         asm volatile ("cpsie i" ::: .{ .memory = true });
@@ -703,8 +818,12 @@ fn resetHandler() callconv(.c) noreturn {
         var last_hb_ms: u32 = 0;
         while (true) {
             const now_ms: u32 = @as(*const volatile u32, &g_cpu0_ms).*;
-            Cpu0Hw.pollRotary(now_ms);
-            Cpu0Hw.pollTouch(now_ms);
+            const rot_sent = Cpu0Hw.pollRotary(now_ms);
+            const touch_sent = Cpu0Hw.pollTouch(now_ms);
+            if (rot_sent or touch_sent) {
+                last_hb_ms = now_ms;
+                Cpu0Hw.dmb();
+            }
 
             if ((now_ms -% last_frame_ms) >= 50) {
                 last_frame_ms = now_ms;
@@ -712,9 +831,9 @@ fn resetHandler() callconv(.c) noreturn {
                 const snap = ui.schedule.readTelemetryStable(&g_ipc_mem.mailbox, 2);
                 if (snap) |s| {
                     const in_standby = ui.schedule.MachineMode.fromRaw(s.mode) == .standby;
-                    Cpu0Hw.updateBacklight(in_standby);
+                    Cpu0Hw.updateBacklight(in_standby, g_dashboard.backlightLevelPct());
                 }
-                Cpu0Hw.pollNau7802Scale();
+                Cpu0Hw.pollNau7802Scale(now_ms);
 
                 const ui_sent = g_dashboard.flushPendingCommand(&g_ipc_mem.mailbox, if (now_ms == 0) 1 else now_ms);
                 const comms_sent = g_runtime.step(now_ms, &g_ipc_mem, &g_dashboard, snap);
@@ -725,8 +844,9 @@ fn resetHandler() callconv(.c) noreturn {
                     last_hb_ms = now_ms;
                     Cpu0Hw.sendKeepaliveHeartbeat(now_ms);
                 }
-                g_dashboard.render(.clut8_double, &g_display_surface, null);
+                g_dashboard.render(.clut8_double, &g_display_surface, g_drw.accel());
                 _ = g_display_surface.commitOnVsync();
+                g_glcdc.swapFramebuffer(@intFromPtr(&g_display_surface.storage.buffers[g_display_surface.storage.front_idx]));
             }
             asm volatile ("wfi");
         }
@@ -752,6 +872,8 @@ const g_vectors: [48]VectorEntry = if (is_freestanding) blk: {
     vecs[13] = null;
     vecs[14] = @ptrCast(&faultLoop);
     vecs[15] = @ptrCast(&sysTickHandler);
+    vecs[16] = @ptrCast(&glcdcVsyncIrqHandler); // NVIC IRQ0: GLCDC VSYNC line detect
+    vecs[17] = @ptrCast(&touchIntIrqHandler); // NVIC IRQ1: GT911 P111 TP_INT_N
     break :blk vecs;
 } else @splat(null);
 
@@ -763,6 +885,10 @@ comptime {
         @export(&g_crashlog, .{ .name = "g_crashlog", .section = ".noinit" });
         @export(&g_ipc_mem, .{ .name = "g_ipc_shared", .section = ".ipc_mailbox" });
     }
+}
+
+test {
+    _ = cpu0_drivers;
 }
 
 test "CPU0 links BLE + Net + ESP32-C6 transport + IPC bridge + ProfileProgram upload cleanly" {
@@ -818,4 +944,41 @@ test "CPU0 links BLE + Net + ESP32-C6 transport + IPC bridge + ProfileProgram up
     try std.testing.expect(sent_prof);
     try std.testing.expectEqual(@as(u8, @backingInt(ui.schedule.CommandType.load_profile)), ipc_mem.mailbox.command.cmd_type);
     try std.testing.expectEqual(@as(u32, 1), ipc_mem.profile_slot.generation);
+}
+
+test "CPU0 dispatches all UiAction variants and bridges wired NAU7802 scale to UI, IPC, and BBW" {
+    var ipc_mem = ui.schedule.SharedIpcMemory{};
+    var dash = ui.dashboard.Dashboard.init();
+    var spi = net.c6_transport.Ra8d2C6Spi{};
+    var rt: Cpu0CommsRuntime = undefined;
+    rt.initInPlace(&ipc_mem, spi.hal());
+
+    // 1. ble_scan_toggle transitions idle -> scanning -> idle.
+    try std.testing.expectEqual(ble.gatt_client.ClientState.idle, rt.ble_mgr.client.state);
+    try std.testing.expect(!rt.dispatchUiAction(.ble_scan_toggle, 100, &ipc_mem, &dash));
+    try std.testing.expectEqual(ble.gatt_client.ClientState.scanning, rt.ble_mgr.client.state);
+    try std.testing.expect(!rt.dispatchUiAction(.ble_scan_toggle, 150, &ipc_mem, &dash));
+    try std.testing.expectEqual(ble.gatt_client.ClientState.idle, rt.ble_mgr.client.state);
+
+    // 2. Wired NAU7802 scale reading feeds UI + ScaleLiveBridge when no BLE scale is connected.
+    rt.wired_scale.counts_per_gram = 1_000.0;
+    _ = rt.wired_scale.ingestRawCounts(12_500, 200);
+    var tel = ui.schedule.Telemetry{};
+    tel.mode = @backingInt(ui.schedule.MachineMode.ready);
+    _ = rt.step(250, &ipc_mem, &dash, tel);
+    try std.testing.expectEqual(ui.schedule.BleScaleStatus.connected, dash.scale.status);
+    try std.testing.expectEqual(@as(i32, 125), dash.scale.weight_g_x10);
+    try std.testing.expect(ipc_mem.scale_live.valid != 0);
+
+    // 3. ble_tare zeros wired NAU7802 scale cleanly.
+    try std.testing.expect(!rt.dispatchUiAction(.ble_tare, 300, &ipc_mem, &dash));
+    try std.testing.expectEqual(@as(i32, 12_500), rt.wired_scale.tare_counts);
+
+    // 4. ota_check_or_reboot confirms pending_confirm boot safely.
+    rt.ra8_ota.meta.pending_confirm = 1;
+    rt.ra8_ota.meta.staged_version = 2;
+    rt.ra8_ota.meta.seal();
+    rt.ra8_ota.phase = .pending_confirm;
+    try std.testing.expect(!rt.dispatchUiAction(.ota_check_or_reboot, 400, &ipc_mem, &dash));
+    try std.testing.expectEqual(net.ota_dualchip.Ra8Phase.confirmed, rt.ra8_ota.phase);
 }
