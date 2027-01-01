@@ -129,6 +129,11 @@ pub const ShotHistory = struct {
         const newest_pos = (self.head + self.count - 1 - rev_idx) % max_history;
         return self.entries[newest_pos];
     }
+
+    pub fn clear(self: *ShotHistory) void {
+        self.head = 0;
+        self.count = 0;
+    }
 };
 
 /// Draws a physically coupled pressure (green, 0-12 bar) + flow (blue, 0-6 mL/s,
@@ -473,28 +478,36 @@ pub const SeriesRing = struct {
             eff_win_ms = @min(@as(u32, 60_000), @max(eff_win_ms, prof_win));
         }
 
-        // Inline Decent/Visualizer color-coded legend (Green P, Blue Q, Bronze W, Red T, Dashed Goal)
+        // Inline Decent/Visualizer color-coded legend with explicit axis scales for P, Q, W, T
         const leg_y: u16 = outer_rect.y + 12;
         const sw_y: i32 = @as(i32, leg_y) + 8;
-        var lx: u16 = outer_rect.x + 20;
+        var lx: u16 = outer_rect.x + 16;
+
+        const weight_max_g: u32 = @intCast(@divTrunc(self.effectiveWeightMaxX10(), 10));
+        const t_min_leg: i32 = @divTrunc(target_temp_c_x10 - 40, 10);
+        const t_max_leg: i32 = @divTrunc(target_temp_c_x10 + 45, 10);
+        var w_leg_buf: [20]u8 = undefined;
+        var t_leg_buf: [24]u8 = undefined;
+        const w_leg = std.fmt.bufPrint(&w_leg_buf, "W 0-{d}g", .{weight_max_g}) catch "W 0-60g";
+        const t_leg = std.fmt.bufPrint(&t_leg_buf, "T {d}-{d}\x7FC", .{ t_min_leg, t_max_leg }) catch "T \x7FC";
 
         const legend_items = [_]struct { color: fb.ColorId, label: []const u8, dashed: bool }{
-            .{ .color = col_pressure, .label = "P (bar)", .dashed = false },
-            .{ .color = col_flow, .label = "Q (mL/s)", .dashed = false },
-            .{ .color = col_weight, .label = "W (g)", .dashed = false },
-            .{ .color = col_temp, .label = "T (\x7FC)", .dashed = false },
+            .{ .color = col_pressure, .label = "P 0-12b", .dashed = false },
+            .{ .color = col_flow, .label = "Q 0-6mL/s", .dashed = false },
+            .{ .color = col_weight, .label = w_leg, .dashed = false },
+            .{ .color = col_temp, .label = t_leg, .dashed = false },
             .{ .color = .text_muted, .label = "GOAL", .dashed = true },
         };
         for (legend_items) |item| {
             if (item.dashed) {
-                gfx.drawDashedLine(mode, surf, @as(i32, lx), sw_y, @as(i32, lx) + 14, sw_y, 2, item.color);
-                lx += 22;
+                gfx.drawDashedLine(mode, surf, @as(i32, lx), sw_y, @as(i32, lx) + 12, sw_y, 2, item.color);
+                lx += 16;
             } else {
-                gfx.drawLine(mode, surf, @as(i32, lx), sw_y, @as(i32, lx) + 12, sw_y, 2, item.color);
-                lx += 18;
+                gfx.drawLine(mode, surf, @as(i32, lx), sw_y, @as(i32, lx) + 10, sw_y, 2, item.color);
+                lx += 14;
             }
             gfx.drawTextStyle(mode, surf, lx, leg_y, .caption, .text_muted, item.label);
-            lx += gfx.textWidthStyle(.caption, item.label) + 18;
+            lx += gfx.textWidthStyle(.caption, item.label) + 12;
         }
 
         // Dual-panel synchronized layout: Main Hydraulic Plot (P, Q, W) + Dedicated Bottom Temp Strip (T)

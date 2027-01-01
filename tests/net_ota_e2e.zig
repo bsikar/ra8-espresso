@@ -34,7 +34,7 @@ const SimMram = struct {
     startup_bank: u8 = 0,
     meta: ota.BankMetadata = .{},
     meta_ready: bool = false,
-    allow_sig: bool = true,
+    pubkey: [ota.ed25519_pubkey_len]u8 = @splat(0),
     reboots: u32 = 0,
 
     fn backend(self: *SimMram) ota.MramBankBackend {
@@ -69,9 +69,9 @@ const SimMram = struct {
         const self: *SimMram = @ptrCast(@alignCast(ctx));
         self.startup_bank = bank;
     }
-    fn verifySignature(ctx: *anyopaque, _: *const [ota.sha256_len]u8, _: []const u8) bool {
+    fn verifySignature(ctx: *anyopaque, digest: *const [ota.sha256_len]u8, sig: []const u8) bool {
         const self: *SimMram = @ptrCast(@alignCast(ctx));
-        return self.allow_sig;
+        return ota.verifyEd25519Manifest(&self.pubkey, digest, sig);
     }
     fn saveMetadata(ctx: *anyopaque, meta: *const ota.BankMetadata) ota.OtaError!void {
         const self: *SimMram = @ptrCast(@alignCast(ctx));
@@ -100,6 +100,7 @@ const SimC6 = struct {
     crc_acc: std.hash.Crc32 = std.hash.Crc32.init(),
     unresponsive_after_boot: bool = false,
     recovery_resets: u32 = 0,
+    pubkey: [ota.ed25519_pubkey_len]u8 = @splat(0),
 
     fn transport(self: *SimC6) ota.C6Transport {
         return .{
@@ -109,7 +110,13 @@ const SimC6 = struct {
             .otaEnd = endFn,
             .queryVersion = verFn,
             .hardwareReset = resetFn,
+            .verifySignature = verifyFn,
         };
+    }
+
+    fn verifyFn(ctx: *anyopaque, digest: *const [ota.sha256_len]u8, sig: []const u8) bool {
+        const s: *SimC6 = @ptrCast(@alignCast(ctx));
+        return ota.verifyEd25519Manifest(&s.pubkey, digest, sig);
     }
 
     fn beginFn(ctx: *anyopaque, _: u32) ota.OtaError!void {
@@ -157,6 +164,7 @@ test "E2E: HTTP/1.1 SPA + REST profiles/schedule/shots/commands + WS 20Hz teleme
     var st = state.EspressoNetState.init();
     st.recordShot(.{ .profile_id = 1, .elapsed_ms = 34500, .weight_g_x10 = 420, .peak_pressure_mbar = 8500, .avg_temp_c_x100 = 9350 });
     var web = http.EspressoWebServer.init(&st, null, null);
+    web.setAuthToken("6300");
     var pipe: state.MemoryPipe(12288) = .{};
 
     // 1) Serve SPA HTML
@@ -175,7 +183,7 @@ test "E2E: HTTP/1.1 SPA + REST profiles/schedule/shots/commands + WS 20Hz teleme
     pipe.reset();
     const prof_body = "{\"profiles\":[{\"id\":1,\"name\":\"Nordic Bloom\",\"temp_c_x100\":9450,\"pressure_mbar\":7500},{\"id\":3,\"name\":\"Fast Turbo\",\"temp_c_x100\":9100}]}";
     var req_buf: [512]u8 = undefined;
-    const req = try std.fmt.bufPrint(&req_buf, "POST /api/profiles/import HTTP/1.1\r\nHost: espresso.local\r\nContent-Length: {d}\r\n\r\n{s}", .{ prof_body.len, prof_body });
+    const req = try std.fmt.bufPrint(&req_buf, "POST /api/profiles/import HTTP/1.1\r\nHost: espresso.local\r\nContent-Type: application/json\r\nX-Espresso-Pin: 6300\r\nContent-Length: {d}\r\n\r\n{s}", .{ prof_body.len, prof_body });
     try pipe.feedRx(req);
     _ = try web.serveOne(pipe.transport());
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "{\"ok\":true}") != null);
@@ -185,7 +193,7 @@ test "E2E: HTTP/1.1 SPA + REST profiles/schedule/shots/commands + WS 20Hz teleme
     // 4) set_target_temp via POST /api/command
     pipe.reset();
     const cmd_t = "{\"action\":\"set_target_temp\",\"temp_c_x100\":9400}";
-    const treq = try std.fmt.bufPrint(&req_buf, "POST /api/command HTTP/1.1\r\nHost: espresso.local\r\nContent-Length: {d}\r\n\r\n{s}", .{ cmd_t.len, cmd_t });
+    const treq = try std.fmt.bufPrint(&req_buf, "POST /api/command HTTP/1.1\r\nHost: espresso.local\r\nContent-Type: application/json\r\nX-Espresso-Pin: 6300\r\nContent-Length: {d}\r\n\r\n{s}", .{ cmd_t.len, cmd_t });
     try pipe.feedRx(treq);
     _ = try web.serveOne(pipe.transport());
     try std.testing.expectEqual(@as(i32, 9400), st.telemetry.target_temp_c_x100);
@@ -206,27 +214,55 @@ test "E2E: HTTP/1.1 SPA + REST profiles/schedule/shots/commands + WS 20Hz teleme
     try std.testing.expect(std.mem.indexOf(u8, f1.payload, "\"mode\":\"brewing\"") != null);
 }
 
-test "E2E: Streaming dual-chip OTA over /api/ota/{ra8,c6}/{begin,chunk,finalize} + safe-standby guard" {
+test "E2E: Streaming signed dual-chip OTA over /api/ota/{ra8,c6}/{begin,chunk,finalize} + auth + safe-standby guard" {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x55));
+    const pk_bytes = kp.public_key.toBytes();
+
     var st = state.EspressoNetState.init();
-    var mram: SimMram = .{};
+    var mram: SimMram = .{ .pubkey = pk_bytes };
     var ra8_mgr = try ota.Ra8OtaManager.init(mram.backend());
-    var sim_c6: SimC6 = .{};
+    var sim_c6: SimC6 = .{ .pubkey = pk_bytes };
     var c6_ota = ota.C6CoprocessorOta.init(sim_c6.transport());
     var web = http.EspressoWebServer.init(&st, &ra8_mgr, &c6_ota);
+    web.setAuthToken("6300");
 
     // 5120-byte image (exceeds 4096-byte single HTTP body cap -> proves streaming works!)
     const good_img = &repeatBytes("RA8D2_STREAM_V2_", 320); // 5120 bytes
     const good_crc = std.hash.Crc32.hash(good_img);
     var good_sha: [ota.sha256_len]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(good_img, &good_sha, .{});
+    const ra8_man = ota.computeManifestDigest(.ra8_firmware, 2, good_img.len, &good_sha);
+    const ra8_sig = (try kp.sign(&ra8_man, null)).toBytes();
     var sha_hex_buf: [64]u8 = undefined;
+    var sig_hex_buf: [128]u8 = undefined;
     const sha_hex = hexEncode(&good_sha, &sha_hex_buf);
+    const sig_hex = hexEncode(&ra8_sig, &sig_hex_buf);
 
     var pipe: state.MemoryPipe(4096) = .{};
     var buf: [512]u8 = undefined;
-    const begin_body = try std.fmt.bufPrint(&buf, "{{\"size\":{d},\"version\":2,\"crc32\":{d},\"sha256\":\"{s}\"}}", .{ good_img.len, good_crc, sha_hex });
-    var hdr_buf: [256]u8 = undefined;
-    const bhdr = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/ra8/begin HTTP/1.1\r\nHost: e24.local\r\nContent-Length: {d}\r\n\r\n", .{begin_body.len});
+    var hdr_buf: [320]u8 = undefined;
+
+    // 0) Unauthenticated OTA begin MUST fail 401; forged version with valid v2 sig MUST fail 403!
+    const begin_body = try std.fmt.bufPrint(&buf, "{{\"size\":{d},\"version\":2,\"crc32\":{d},\"sha256\":\"{s}\",\"sig\":\"{s}\"}}", .{ good_img.len, good_crc, sha_hex, sig_hex });
+    const unauth_hdr = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/ra8/begin HTTP/1.1\r\nHost: e24.local\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{begin_body.len});
+    try pipe.feedRx(unauth_hdr);
+    try pipe.feedRx(begin_body);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 401 Unauthorized"));
+
+    pipe.reset();
+    var forged_buf: [512]u8 = undefined;
+    const forged_body = try std.fmt.bufPrint(&forged_buf, "{{\"size\":{d},\"version\":4294967295,\"crc32\":{d},\"sha256\":\"{s}\",\"sig\":\"{s}\"}}", .{ good_img.len, good_crc, sha_hex, sig_hex });
+    const fhdr = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/ra8/begin HTTP/1.1\r\nHost: e24.local\r\nContent-Type: application/json\r\nX-Espresso-Pin: 6300\r\nContent-Length: {d}\r\n\r\n", .{forged_body.len});
+    try pipe.feedRx(fhdr);
+    try pipe.feedRx(forged_body);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 403 Forbidden"));
+
+    // Valid authenticated signed RA8 OTA begin
+    pipe.reset();
+    const bhdr = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/ra8/begin HTTP/1.1\r\nHost: e24.local\r\nContent-Type: application/json\r\nX-Espresso-Pin: 6300\r\nContent-Length: {d}\r\n\r\n", .{begin_body.len});
     try pipe.feedRx(bhdr);
     try pipe.feedRx(begin_body);
     _ = try web.serveOne(pipe.transport());
@@ -237,7 +273,7 @@ test "E2E: Streaming dual-chip OTA over /api/ota/{ra8,c6}/{begin,chunk,finalize}
     while (off < good_img.len) : (off += 1024) {
         pipe.reset();
         const chunk = good_img[off .. off + 1024];
-        const chdr = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/ra8/chunk?offset={d} HTTP/1.1\r\nHost: e24.local\r\nContent-Length: {d}\r\n\r\n", .{ off, chunk.len });
+        const chdr = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/ra8/chunk?offset={d} HTTP/1.1\r\nHost: e24.local\r\nContent-Type: application/octet-stream\r\nX-Espresso-Pin: 6300\r\nContent-Length: {d}\r\n\r\n", .{ off, chunk.len });
         try pipe.feedRx(chdr);
         try pipe.feedRx(chunk);
         _ = try web.serveOne(pipe.transport());
@@ -248,7 +284,7 @@ test "E2E: Streaming dual-chip OTA over /api/ota/{ra8,c6}/{begin,chunk,finalize}
     st.telemetry.mode = .brewing;
     st.telemetry.relay_closed = true;
     pipe.reset();
-    try pipe.feedRx("POST /api/ota/ra8/finalize HTTP/1.1\r\nHost: e24.local\r\nContent-Length: 2\r\n\r\n{}");
+    try pipe.feedRx("POST /api/ota/ra8/finalize HTTP/1.1\r\nHost: e24.local\r\nContent-Type: application/json\r\nX-Espresso-Pin: 6300\r\nContent-Length: 2\r\n\r\n{}");
     _ = try web.serveOne(pipe.transport());
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "unsafe_machine_state") != null);
     try std.testing.expectEqual(@as(u32, 0), mram.reboots);
@@ -257,31 +293,46 @@ test "E2E: Streaming dual-chip OTA over /api/ota/{ra8,c6}/{begin,chunk,finalize}
     st.telemetry.mode = .standby;
     st.telemetry.relay_closed = false;
     pipe.reset();
-    try pipe.feedRx("POST /api/ota/ra8/finalize HTTP/1.1\r\nHost: e24.local\r\nContent-Length: 2\r\n\r\n{}");
+    try pipe.feedRx("POST /api/ota/ra8/finalize HTTP/1.1\r\nHost: e24.local\r\nContent-Type: application/json\r\nX-Espresso-Pin: 6300\r\nContent-Length: 2\r\n\r\n{}");
     _ = try web.serveOne(pipe.transport());
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "{\"ok\":true}") != null);
     try std.testing.expectEqual(@as(u8, 1), mram.startup_bank);
     try std.testing.expectEqual(@as(u32, 1), mram.reboots);
 
-    // Streaming ESP32-C6 OTA via begin/chunk/finalize
+    // Streaming signed ESP32-C6 OTA via begin/chunk/finalize (rejects unsigned first!)
     const c6_img = &repeatBytes("ESP32C6_STREAM__", 100); // 1600 bytes
+    var c6_sha: [ota.sha256_len]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(c6_img, &c6_sha, .{});
+    const c6_man = ota.computeManifestDigest(.c6_coprocessor, 205, c6_img.len, &c6_sha);
+    const c6_sig = (try kp.sign(&c6_man, null)).toBytes();
+    const c6_sha_hex = hexEncode(&c6_sha, &sha_hex_buf);
+    const c6_sig_hex = hexEncode(&c6_sig, &sig_hex_buf);
+
     pipe.reset();
-    const c6_beg = try std.fmt.bufPrint(&buf, "{{\"size\":{d},\"version\":205}}", .{c6_img.len});
-    const c6_bh = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/c6/begin HTTP/1.1\r\nHost: e24.local\r\nContent-Length: {d}\r\n\r\n", .{c6_beg.len});
+    const c6_unsigned = try std.fmt.bufPrint(&buf, "{{\"size\":{d},\"version\":205}}", .{c6_img.len});
+    const c6_uh = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/c6/begin HTTP/1.1\r\nHost: e24.local\r\nContent-Type: application/json\r\nX-Espresso-Pin: 6300\r\nContent-Length: {d}\r\n\r\n", .{c6_unsigned.len});
+    try pipe.feedRx(c6_uh);
+    try pipe.feedRx(c6_unsigned);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 400 Bad Request"));
+
+    pipe.reset();
+    const c6_beg = try std.fmt.bufPrint(&buf, "{{\"size\":{d},\"version\":205,\"sha256\":\"{s}\",\"sig\":\"{s}\"}}", .{ c6_img.len, c6_sha_hex, c6_sig_hex });
+    const c6_bh = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/c6/begin HTTP/1.1\r\nHost: e24.local\r\nContent-Type: application/json\r\nX-Espresso-Pin: 6300\r\nContent-Length: {d}\r\n\r\n", .{c6_beg.len});
     try pipe.feedRx(c6_bh);
     try pipe.feedRx(c6_beg);
     _ = try web.serveOne(pipe.transport());
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "{\"ok\":true}") != null);
 
     pipe.reset();
-    const c6_ch = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/c6/chunk HTTP/1.1\r\nHost: e24.local\r\nContent-Length: {d}\r\n\r\n", .{c6_img.len});
+    const c6_ch = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/c6/chunk HTTP/1.1\r\nHost: e24.local\r\nContent-Type: application/octet-stream\r\nX-Espresso-Pin: 6300\r\nContent-Length: {d}\r\n\r\n", .{c6_img.len});
     try pipe.feedRx(c6_ch);
     try pipe.feedRx(c6_img);
     _ = try web.serveOne(pipe.transport());
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "{\"ok\":true}") != null);
 
     pipe.reset();
-    try pipe.feedRx("POST /api/ota/c6/finalize HTTP/1.1\r\nHost: e24.local\r\nContent-Length: 2\r\n\r\n{}");
+    try pipe.feedRx("POST /api/ota/c6/finalize HTTP/1.1\r\nHost: e24.local\r\nContent-Type: application/json\r\nX-Espresso-Pin: 6300\r\nContent-Length: 2\r\n\r\n{}");
     _ = try web.serveOne(pipe.transport());
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "{\"ok\":true}") != null);
     try std.testing.expectEqual(ota.C6Phase.complete, c6_ota.phase);

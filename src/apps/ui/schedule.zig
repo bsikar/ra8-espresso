@@ -350,8 +350,8 @@ comptime {
 }
 
 inline fn memoryBarrier() void {
-    if (builtin.target.os.tag == .freestanding and
-        (builtin.cpu.arch == .thumb or builtin.cpu.arch == .arm))
+    if (comptime builtin.target.os.tag == .freestanding and
+        (builtin.target.cpu.arch.isArm() or builtin.target.cpu.arch.isThumb()))
     {
         asm volatile ("dmb sy" ::: .{ .memory = true });
     } else {
@@ -359,8 +359,42 @@ inline fn memoryBarrier() void {
     }
 }
 
+inline fn copyPayloadAfterSeqWrite(comptime T: type, dst: *T, src: *const T) void {
+    comptime {
+        std.debug.assert(@offsetOf(T, "seq") == 0);
+        std.debug.assert(@sizeOf(T) > @sizeOf(u32));
+        std.debug.assert((@sizeOf(T) % 4) == 0);
+    }
+    const dst_words: [*]volatile u32 = @ptrCast(dst);
+    const src_words: [*]const u32 = @ptrCast(src);
+    const word_count = @sizeOf(T) / @sizeOf(u32);
+    var i: usize = 1;
+    while (i < word_count) : (i += 1) {
+        dst_words[i] = src_words[i];
+    }
+}
+
+inline fn copyPayloadAfterSeqRead(comptime T: type, src: *const T, seq: u32) T {
+    comptime {
+        std.debug.assert(@offsetOf(T, "seq") == 0);
+        std.debug.assert(@sizeOf(T) > @sizeOf(u32));
+        std.debug.assert((@sizeOf(T) % 4) == 0);
+    }
+    var out: T = undefined;
+    const dst_words: [*]u32 = @ptrCast(&out);
+    const src_words: [*]const volatile u32 = @ptrCast(src);
+    const word_count = @sizeOf(T) / @sizeOf(u32);
+    dst_words[0] = seq;
+    var i: usize = 1;
+    while (i < word_count) : (i += 1) {
+        dst_words[i] = src_words[i];
+    }
+    return out;
+}
+
 pub fn readTelemetryStable(block: *const SharedBlock, max_retries: u32) ?Telemetry {
-    const magic = @as(*const volatile u32, &block.header.magic).*;
+    const magic = @atomicLoad(u32, &block.header.magic, .acquire);
+    memoryBarrier();
     const version = @as(*const volatile u16, &block.header.version).*;
     if (magic != magic_esp1 or version != protocol_version) {
         return null;
@@ -370,7 +404,7 @@ pub fn readTelemetryStable(block: *const SharedBlock, max_retries: u32) ?Telemet
         const s1 = @atomicLoad(u32, &block.telemetry.seq, .acquire);
         if ((s1 & 1) != 0) continue;
         memoryBarrier();
-        const snap = @as(*const volatile Telemetry, &block.telemetry).*;
+        const snap = copyPayloadAfterSeqRead(Telemetry, &block.telemetry, s1);
         memoryBarrier();
         const s2 = @atomicLoad(u32, &block.telemetry.seq, .acquire);
         if (s1 == s2) return snap;
@@ -379,10 +413,14 @@ pub fn readTelemetryStable(block: *const SharedBlock, max_retries: u32) ?Telemet
 }
 
 pub fn readAck(block: *const SharedBlock) Ack {
+    const cmd_id = @atomicLoad(u32, &block.ack.last_cmd_id, .acquire);
     memoryBarrier();
-    const ack = @as(*const volatile Ack, &block.ack).*;
+    const status = @as(*const volatile u8, &block.ack.last_status).*;
     memoryBarrier();
-    return ack;
+    return .{
+        .last_cmd_id = cmd_id,
+        .last_status = status,
+    };
 }
 
 pub fn writeCommandSeqlock(block: *SharedBlock, next_cmd: Command) void {
@@ -390,9 +428,7 @@ pub fn writeCommandSeqlock(block: *SharedBlock, next_cmd: Command) void {
     const odd = (cur & ~@as(u32, 1)) +% 1;
     @atomicStore(u32, &block.command.seq, odd, .release);
     memoryBarrier();
-    var copy = next_cmd;
-    copy.seq = odd;
-    @as(*volatile Command, &block.command).* = copy;
+    copyPayloadAfterSeqWrite(Command, &block.command, &next_cmd);
     memoryBarrier();
     @atomicStore(u32, &block.command.seq, odd +% 1, .release);
     memoryBarrier();
@@ -560,8 +596,7 @@ pub const ScaleLiveBridgeWire = extern struct {
         const odd = (cur & ~@as(u32, 1)) +% 1;
         @atomicStore(u32, &self.seq, odd, .release);
         memoryBarrier();
-        const dst: *volatile ScaleLiveBridgeWire = self;
-        dst.* = .{
+        const next: ScaleLiveBridgeWire = .{
             .seq = odd,
             .weight_g_x10 = weight_g_x10,
             .flow_g_s_x100 = flow_g_s_x100,
@@ -569,6 +604,7 @@ pub const ScaleLiveBridgeWire = extern struct {
             .connected = if (connected) 1 else 0,
             .timestamp_ms = now_ms,
         };
+        copyPayloadAfterSeqWrite(ScaleLiveBridgeWire, self, &next);
         memoryBarrier();
         @atomicStore(u32, &self.seq, odd +% 1, .release);
         memoryBarrier();

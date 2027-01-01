@@ -15,12 +15,36 @@ const profiles = @import("profiles.zig");
 const input = @import("input.zig");
 const chart = @import("live_shot.zig");
 const backflush = @import("backflush.zig");
+const icons = @import("icons.zig");
 
 pub const Screen = enum(u8) {
     home = 0,
     live_shot = 1,
     settings = 2,
     profile_edit = 3,
+    shot_history = 4,
+};
+
+pub const PidProfile = enum(u8) {
+    conservative = 0,
+    balanced = 1,
+    aggressive = 2,
+
+    pub fn next(self: PidProfile) PidProfile {
+        return switch (self) {
+            .conservative => .balanced,
+            .balanced => .aggressive,
+            .aggressive => .conservative,
+        };
+    }
+
+    pub fn label(self: PidProfile) []const u8 {
+        return switch (self) {
+            .conservative => "PID: GENTLE",
+            .balanced => "PID: BALANCED",
+            .aggressive => "PID: FAST",
+        };
+    }
 };
 
 pub const ProfileEditMode = enum(u8) {
@@ -137,6 +161,26 @@ pub const ControlId = enum(u8) {
     pe_profile_rename = 90,
     pe_stage_exit_minus = 91,
     pe_stage_exit_plus = 92,
+    home_steam_water = 93,
+    live_history = 94,
+    live_clear_summary = 95,
+    hist_back = 96,
+    hist_clear = 97,
+    hist_prev_page = 98,
+    hist_next_page = 99,
+    hist_row_0 = 100,
+    hist_row_1 = 101,
+    hist_row_2 = 102,
+    hist_row_3 = 103,
+    hist_row_4 = 104,
+    hist_row_5 = 105,
+    sys_pressure_unit = 106,
+    sys_beeper_toggle = 107,
+    sys_brightness_minus = 108,
+    sys_brightness_plus = 109,
+    sys_pid_cycle = 110,
+    sys_descale_int_minus = 111,
+    sys_descale_int_plus = 112,
 };
 
 pub const HitTarget = struct {
@@ -177,9 +221,10 @@ pub const layout = struct {
     pub const home_yield_minus: fb.Rect = .{ .x = 236, .y = 406, .w = 56, .h = 52 };
     pub const home_yield_plus: fb.Rect = .{ .x = 424, .y = 406, .w = 56, .h = 52 };
 
-    pub const home_power_btn: fb.Rect = .{ .x = 24, .y = 506, .w = 148, .h = 62 };
-    pub const home_backflush_btn: fb.Rect = .{ .x = 184, .y = 506, .w = 148, .h = 62 };
-    pub const home_ble_tare_btn: fb.Rect = .{ .x = 344, .y = 506, .w = 136, .h = 62 };
+    pub const home_power_btn: fb.Rect = .{ .x = 16, .y = 506, .w = 112, .h = 62 };
+    pub const home_steam_water_btn: fb.Rect = .{ .x = 136, .y = 506, .w = 112, .h = 62 };
+    pub const home_backflush_btn: fb.Rect = .{ .x = 256, .y = 506, .w = 112, .h = 62 };
+    pub const home_ble_tare_btn: fb.Rect = .{ .x = 376, .y = 506, .w = 112, .h = 62 };
 
     pub const home_new_profile_btn: fb.Rect = .{ .x = 716, .y = 56, .w = 104, .h = 48 };
     pub const home_profile_page_btn: fb.Rect = .{ .x = 828, .y = 56, .w = 176, .h = 48 };
@@ -196,7 +241,23 @@ pub const layout = struct {
     pub const live_chart_summary: fb.Rect = .{ .x = 0, .y = 52, .w = 735, .h = 442 };
     pub const live_grind_bar: fb.Rect = .{ .x = 0, .y = 496, .w = 735, .h = 96 };
     pub const live_tare_btn: fb.Rect = .{ .x = 756, .y = 442, .w = 244, .h = 54 };
+    pub const live_history_btn: fb.Rect = .{ .x = 756, .y = 442, .w = 118, .h = 54 };
+    pub const live_clear_btn: fb.Rect = .{ .x = 882, .y = 442, .w = 118, .h = 54 };
     pub const live_stop_btn: fb.Rect = .{ .x = 756, .y = 506, .w = 244, .h = 62 };
+
+    // Screen 4: Touchscreen Shot History browser
+    pub const hist_prev_page: fb.Rect = .{ .x = 556, .y = 54, .w = 96, .h = 48 };
+    pub const hist_next_page: fb.Rect = .{ .x = 660, .y = 54, .w = 96, .h = 48 };
+    pub const hist_clear: fb.Rect = .{ .x = 768, .y = 54, .w = 112, .h = 48 };
+    pub const hist_back: fb.Rect = .{ .x = 892, .y = 54, .w = 112, .h = 48 };
+    pub const hist_rows = [6]fb.Rect{
+        .{ .x = 16, .y = 114, .w = 568, .h = 72 },
+        .{ .x = 16, .y = 192, .w = 568, .h = 72 },
+        .{ .x = 16, .y = 270, .w = 568, .h = 72 },
+        .{ .x = 16, .y = 348, .w = 568, .h = 72 },
+        .{ .x = 16, .y = 426, .w = 568, .h = 72 },
+        .{ .x = 16, .y = 504, .w = 568, .h = 72 },
+    };
 
     // Screen 2: Settings flat sub-tabs
     pub const set_tab_sched: fb.Rect = .{ .x = 16, .y = 53, .w = 168, .h = 48 };
@@ -230,19 +291,26 @@ pub const layout = struct {
     pub const maint_backflush_btn: fb.Rect = .{ .x = 536, .y = 506, .w = 224, .h = 62 };
     pub const maint_descale_btn: fb.Rect = .{ .x = 776, .y = 506, .w = 224, .h = 62 };
 
-    // Settings Tab 2: System & Wi-Fi
-    pub const sys_unit_btn: fb.Rect = .{ .x = 24, .y = 158, .w = 224, .h = 62 };
-    pub const sys_clock_fmt_btn: fb.Rect = .{ .x = 264, .y = 158, .w = 224, .h = 62 };
-    pub const sys_guest_btn: fb.Rect = .{ .x = 24, .y = 240, .w = 224, .h = 62 };
-    pub const sys_lock_btn: fb.Rect = .{ .x = 264, .y = 240, .w = 224, .h = 62 };
-    pub const sys_dim_btn: fb.Rect = .{ .x = 24, .y = 322, .w = 464, .h = 62 };
+    // Settings Tab 2: System & Wi-Fi (Display, Units, Beeper, PID, Descale interval, OTA)
+    pub const sys_unit_btn: fb.Rect = .{ .x = 24, .y = 152, .w = 148, .h = 52 };
+    pub const sys_pressure_unit_btn: fb.Rect = .{ .x = 182, .y = 152, .w = 148, .h = 52 };
+    pub const sys_clock_fmt_btn: fb.Rect = .{ .x = 340, .y = 152, .w = 148, .h = 52 };
+    pub const sys_guest_btn: fb.Rect = .{ .x = 24, .y = 214, .w = 148, .h = 52 };
+    pub const sys_lock_btn: fb.Rect = .{ .x = 182, .y = 214, .w = 148, .h = 52 };
+    pub const sys_beeper_btn: fb.Rect = .{ .x = 340, .y = 214, .w = 148, .h = 52 };
+    pub const sys_dim_btn: fb.Rect = .{ .x = 24, .y = 276, .w = 226, .h = 52 };
+    pub const sys_pid_btn: fb.Rect = .{ .x = 262, .y = 276, .w = 226, .h = 52 };
+    pub const sys_bright_minus: fb.Rect = .{ .x = 24, .y = 338, .w = 56, .h = 52 };
+    pub const sys_bright_plus: fb.Rect = .{ .x = 432, .y = 338, .w = 56, .h = 52 };
+    pub const sys_descale_int_minus: fb.Rect = .{ .x = 24, .y = 400, .w = 56, .h = 52 };
+    pub const sys_descale_int_plus: fb.Rect = .{ .x = 432, .y = 400, .w = 56, .h = 52 };
     pub const ota_btn: fb.Rect = .{ .x = 536, .y = 506, .w = 464, .h = 62 };
 
     // Screen 3: Granular Profile Studio (Header + Curve + Stages/Recipe + Footer)
-    pub const pe_profile_rename: fb.Rect = .{ .x = 486, .y = 53, .w = 116, .h = 48 };
-    pub const pe_mode_stages: fb.Rect = .{ .x = 616, .y = 53, .w = 132, .h = 48 };
-    pub const pe_mode_overview: fb.Rect = .{ .x = 756, .y = 53, .w = 132, .h = 48 };
-    pub const pe_profile_new: fb.Rect = .{ .x = 900, .y = 53, .w = 100, .h = 48 };
+    pub const pe_profile_rename: fb.Rect = .{ .x = 474, .y = 53, .w = 112, .h = 48 };
+    pub const pe_mode_stages: fb.Rect = .{ .x = 598, .y = 53, .w = 124, .h = 48 };
+    pub const pe_mode_overview: fb.Rect = .{ .x = 734, .y = 53, .w = 124, .h = 48 };
+    pub const pe_profile_new: fb.Rect = .{ .x = 870, .y = 53, .w = 130, .h = 48 };
 
     pub const pe_preview: fb.Rect = .{ .x = 24, .y = 112, .w = 976, .h = 114 };
 
@@ -307,6 +375,7 @@ pub const layout = struct {
         .{ .id = .home_new_profile, .rect = home_new_profile_btn },
         .{ .id = .profile_page_toggle, .rect = home_profile_page_btn },
         .{ .id = .toggle_power, .rect = home_power_btn },
+        .{ .id = .home_steam_water, .rect = home_steam_water_btn },
         .{ .id = .auto_backflush, .rect = home_backflush_btn },
         .{ .id = .brew_temp_minus, .rect = home_temp_minus },
         .{ .id = .brew_temp_plus, .rect = home_temp_plus },
@@ -321,6 +390,7 @@ pub const layout = struct {
 
     pub const home_steaming_targets = [_]HitTarget{
         .{ .id = .toggle_power, .rect = home_power_btn },
+        .{ .id = .home_steam_water, .rect = home_steam_water_btn },
         .{ .id = .brew_temp_minus, .rect = home_temp_minus },
         .{ .id = .brew_temp_plus, .rect = home_temp_plus },
         .{ .id = .ble_tare, .rect = home_ble_tare_btn },
@@ -332,6 +402,39 @@ pub const layout = struct {
     pub const live_targets = [_]HitTarget{
         .{ .id = .manual_stop, .rect = live_stop_btn },
         .{ .id = .live_tare, .rect = live_tare_btn },
+        .{ .id = .nav_home, .rect = nav_home },
+        .{ .id = .nav_live, .rect = nav_live },
+        .{ .id = .nav_settings, .rect = nav_settings },
+    };
+
+    pub const live_summary_targets = [_]HitTarget{
+        .{ .id = .manual_stop, .rect = live_stop_btn },
+        .{ .id = .live_history, .rect = live_history_btn },
+        .{ .id = .live_clear_summary, .rect = live_clear_btn },
+        .{ .id = .nav_home, .rect = nav_home },
+        .{ .id = .nav_live, .rect = nav_live },
+        .{ .id = .nav_settings, .rect = nav_settings },
+    };
+
+    pub const live_idle_targets = [_]HitTarget{
+        .{ .id = .live_history, .rect = live_stop_btn },
+        .{ .id = .live_tare, .rect = live_tare_btn },
+        .{ .id = .nav_home, .rect = nav_home },
+        .{ .id = .nav_live, .rect = nav_live },
+        .{ .id = .nav_settings, .rect = nav_settings },
+    };
+
+    pub const shot_history_targets = [_]HitTarget{
+        .{ .id = .hist_row_0, .rect = hist_rows[0] },
+        .{ .id = .hist_row_1, .rect = hist_rows[1] },
+        .{ .id = .hist_row_2, .rect = hist_rows[2] },
+        .{ .id = .hist_row_3, .rect = hist_rows[3] },
+        .{ .id = .hist_row_4, .rect = hist_rows[4] },
+        .{ .id = .hist_row_5, .rect = hist_rows[5] },
+        .{ .id = .hist_prev_page, .rect = hist_prev_page },
+        .{ .id = .hist_next_page, .rect = hist_next_page },
+        .{ .id = .hist_clear, .rect = hist_clear },
+        .{ .id = .hist_back, .rect = hist_back },
         .{ .id = .nav_home, .rect = nav_home },
         .{ .id = .nav_live, .rect = nav_live },
         .{ .id = .nav_settings, .rect = nav_settings },
@@ -382,10 +485,17 @@ pub const layout = struct {
         .{ .id = .set_tab_machine, .rect = set_tab_machine },
         .{ .id = .set_tab_system, .rect = set_tab_system },
         .{ .id = .sys_unit_toggle, .rect = sys_unit_btn },
+        .{ .id = .sys_pressure_unit, .rect = sys_pressure_unit_btn },
         .{ .id = .sys_clock_fmt, .rect = sys_clock_fmt_btn },
         .{ .id = .sys_guest_mode, .rect = sys_guest_btn },
         .{ .id = .sys_settings_lock, .rect = sys_lock_btn },
+        .{ .id = .sys_beeper_toggle, .rect = sys_beeper_btn },
         .{ .id = .sys_dim_standby, .rect = sys_dim_btn },
+        .{ .id = .sys_pid_cycle, .rect = sys_pid_btn },
+        .{ .id = .sys_brightness_minus, .rect = sys_bright_minus },
+        .{ .id = .sys_brightness_plus, .rect = sys_bright_plus },
+        .{ .id = .sys_descale_int_minus, .rect = sys_descale_int_minus },
+        .{ .id = .sys_descale_int_plus, .rect = sys_descale_int_plus },
         .{ .id = .ota_action, .rect = ota_btn },
         .{ .id = .nav_home, .rect = nav_home },
         .{ .id = .nav_live, .rect = nav_live },
@@ -554,7 +664,14 @@ pub const Dashboard = struct {
     edit_clock_min: u8 = 30,
     tz_idx: usize = 0,
     use_fahrenheit: bool = false,
+    use_psi: bool = false,
     use_12h_clock: bool = false,
+    beeper_enabled: bool = true,
+    brightness_pct: u8 = 100,
+    pid_profile: PidProfile = .balanced,
+    descale_interval_shots: u16 = 200,
+    history_selected_idx: usize = 0,
+    history_page: u8 = 0,
     guest_mode: bool = false,
     settings_locked: bool = false,
     standby_screensaver_enabled: bool = true,
@@ -652,7 +769,7 @@ pub const Dashboard = struct {
         if (self.standby_dimmed and ipc.MachineMode.fromRaw(self.telemetry.mode) == .standby) {
             return 5;
         }
-        return 100;
+        return self.brightness_pct;
     }
 
     pub fn toastMessage(self: *const Dashboard) []const u8 {
@@ -776,7 +893,13 @@ pub const Dashboard = struct {
             &layout.maint_active_targets
         else switch (self.screen) {
             .home => if (mode == .steaming) &layout.home_steaming_targets else &layout.home_targets,
-            .live_shot => &layout.live_targets,
+            .live_shot => if (mode == .brewing)
+                &layout.live_targets
+            else if (self.last_shot_summary.valid)
+                &layout.live_summary_targets
+            else
+                &layout.live_idle_targets,
+            .shot_history => &layout.shot_history_targets,
             .profile_edit => switch (self.profile_edit_mode) {
                 .stages => &layout.profile_edit_stages_targets,
                 .overview => &layout.profile_edit_overview_targets,
@@ -1063,13 +1186,13 @@ pub const Dashboard = struct {
             },
             .set_tab_machine => {
                 self.settings_tab = .machine;
-                self.focus_idx = 0;
+                self.focus_idx = 1;
                 self.markFullRedraw();
                 return .none;
             },
             .set_tab_system => {
                 self.settings_tab = .system;
-                self.focus_idx = 0;
+                self.focus_idx = 2;
                 self.markFullRedraw();
                 return .none;
             },
@@ -1095,13 +1218,13 @@ pub const Dashboard = struct {
             },
             .pe_mode_stages => {
                 self.profile_edit_mode = .stages;
-                self.focus_idx = 0;
+                self.focus_idx = 1;
                 self.markFullRedraw();
                 return .none;
             },
             .pe_mode_overview => {
                 self.profile_edit_mode = .overview;
-                self.focus_idx = 0;
+                self.focus_idx = 2;
                 self.markFullRedraw();
                 return .none;
             },
@@ -1650,6 +1773,121 @@ pub const Dashboard = struct {
                 self.markFullRedraw();
                 return .none;
             },
+            .home_steam_water => {
+                const cur = ipc.MachineMode.fromRaw(self.telemetry.mode);
+                const next_mode: ipc.MachineMode = switch (cur) {
+                    .steaming => .hot_water,
+                    .hot_water => .ready,
+                    else => .steaming,
+                };
+                self.queueCommand(.{
+                    .cmd_type = @backingInt(ipc.CommandType.set_mode),
+                    .requested_mode = @backingInt(next_mode),
+                    .target_brew_temp_c_x100 = 0,
+                    .target_pressure_bar_x1000 = 0,
+                    .target_steam_temp_c_x100 = self.steam_target_c_x100,
+                    .auto_sleep_min = self.auto_sleep_min,
+                });
+                self.setToast(switch (next_mode) {
+                    .steaming => "STEAM MODE REQUESTED",
+                    .hot_water => "HOT WATER MODE REQUESTED",
+                    else => "BREW READY MODE REQUESTED",
+                }, false);
+                self.markFullRedraw();
+                return .send_m33_command;
+            },
+            .live_history => {
+                self.screen = .shot_history;
+                self.history_page = 0;
+                self.history_selected_idx = 0;
+                self.focus_idx = 0;
+                self.markFullRedraw();
+                return .none;
+            },
+            .live_clear_summary => {
+                self.last_shot_summary = .{};
+                self.shot_chart.clear();
+                self.focus_idx = 0;
+                self.setToast("SHOT SUMMARY CLEARED", false);
+                self.markFullRedraw();
+                return .none;
+            },
+            .hist_back => {
+                self.screen = .live_shot;
+                self.focus_idx = 0;
+                self.markFullRedraw();
+                return .none;
+            },
+            .hist_clear => {
+                self.shot_history.clear();
+                self.history_selected_idx = 0;
+                self.history_page = 0;
+                self.setToast("SHOT HISTORY CLEARED", false);
+                self.markFullRedraw();
+                return .none;
+            },
+            .hist_prev_page => {
+                if (self.history_page > 0) {
+                    self.history_page -= 1;
+                    self.history_selected_idx = @as(usize, self.history_page) * 6;
+                }
+                self.markFullRedraw();
+                return .none;
+            },
+            .hist_next_page => {
+                const max_page: u8 = if (self.shot_history.count == 0) 0 else @intCast((self.shot_history.count - 1) / 6);
+                if (self.history_page < max_page) {
+                    self.history_page += 1;
+                    self.history_selected_idx = @as(usize, self.history_page) * 6;
+                }
+                self.markFullRedraw();
+                return .none;
+            },
+            .hist_row_0, .hist_row_1, .hist_row_2, .hist_row_3, .hist_row_4, .hist_row_5 => {
+                const row_off: usize = @backingInt(cid) - @backingInt(ControlId.hist_row_0);
+                const idx = @as(usize, self.history_page) * 6 + row_off;
+                if (idx < self.shot_history.count) {
+                    self.history_selected_idx = idx;
+                    self.markFullRedraw();
+                }
+                return .none;
+            },
+            .sys_pressure_unit => {
+                self.use_psi = !self.use_psi;
+                self.markFullRedraw();
+                return .none;
+            },
+            .sys_beeper_toggle => {
+                self.beeper_enabled = !self.beeper_enabled;
+                self.markFullRedraw();
+                return .none;
+            },
+            .sys_brightness_minus => {
+                self.brightness_pct = if (self.brightness_pct > 20) self.brightness_pct - 10 else 20;
+                self.markFullRedraw();
+                return .none;
+            },
+            .sys_brightness_plus => {
+                self.brightness_pct = if (self.brightness_pct < 100) self.brightness_pct + 10 else 100;
+                self.markFullRedraw();
+                return .none;
+            },
+            .sys_pid_cycle => {
+                self.pid_profile = self.pid_profile.next();
+                self.setToast(self.pid_profile.label(), false);
+                self.markFullRedraw();
+                return .none;
+            },
+            .sys_descale_int_minus => {
+                self.descale_interval_shots = if (self.descale_interval_shots > 50) self.descale_interval_shots - 50 else 50;
+                self.markFullRedraw();
+                return .none;
+            },
+            .sys_descale_int_plus => {
+                self.descale_interval_shots = if (self.descale_interval_shots < 500) self.descale_interval_shots + 50 else 500;
+                self.markFullRedraw();
+                return .none;
+            },
             .ota_action => return .ota_check_or_reboot,
             .fault_clear => {
                 const rec = ipc.FaultFlags.recoveryKind(self.telemetry.fault_flags);
@@ -1741,12 +1979,13 @@ pub const Dashboard = struct {
                 .live_shot => self.renderLiveShot(mode, surf, drw),
                 .settings => self.renderSettings(mode, surf, drw),
                 .profile_edit => self.renderProfileEdit(mode, surf, drw),
+                .shot_history => self.renderShotHistory(mode, surf, drw),
             }
         } else {
             switch (self.screen) {
                 .home => self.renderHomeTempCard(mode, surf, drw),
                 .live_shot => self.renderLiveShot(mode, surf, drw),
-                .settings, .profile_edit => {},
+                .settings, .profile_edit, .shot_history => {},
             }
         }
 
@@ -1798,7 +2037,9 @@ pub const Dashboard = struct {
             .{ .scr = .settings, .cid = .nav_settings, .rect = layout.nav_settings, .label = "SETTINGS" },
         };
         for (tabs) |tab| {
-            const active = self.screen == tab.scr or (tab.scr == .home and self.screen == .profile_edit);
+            const active = self.screen == tab.scr or
+                (tab.scr == .home and self.screen == .profile_edit) or
+                (tab.scr == .live_shot and self.screen == .shot_history);
             if (self.isFocused(tab.cid)) {
                 gfx.drawRectOutline(mode, surf, tab.rect, 1, .focus_ring, drw);
             }
@@ -1828,9 +2069,28 @@ pub const Dashboard = struct {
         var clk_buf: [16]u8 = undefined;
         const clk = formatClock(&clk_buf, self.telemetry.rtc_hour, self.telemetry.rtc_minute, self.use_12h_clock);
         gfx.drawTextRightStyle(mode, surf, rx, 15, .label, .text_primary, clk);
-        rx -|= gfx.textWidthStyle(.label, clk) + 18;
+        rx -|= gfx.textWidthStyle(.label, clk) + 14;
         gfx.drawVLine(mode, surf, rx, 16, 20, .border, drw);
-        rx -|= 18;
+        rx -|= 14;
+
+        // Wi-Fi status icon (green = connected, amber = setup AP, muted = offline)
+        const wifi_col: fb.ColorId = if (self.wifi_connected)
+            .ok_green
+        else if (self.wifi_status.provisioning_ap)
+            .warn_amber
+        else
+            .dim_text;
+        icons.drawIcon(mode, surf, @intCast(rx -| 10), 26, .wifi, wifi_col);
+        rx -|= 26;
+        gfx.drawVLine(mode, surf, rx, 16, 20, .border, drw);
+        rx -|= 12;
+
+        // Water-tank droplet status icon (red = low/empty tank, cyan = ok)
+        const tank_low = (self.telemetry.fault_flags & ipc.FaultFlags.empty_tank) != 0;
+        icons.drawIcon(mode, surf, @intCast(rx -| 8), 26, .droplet, if (tank_low) .fault_red else .pressure_cyan);
+        rx -|= 22;
+        gfx.drawVLine(mode, surf, rx, 16, 20, .border, drw);
+        rx -|= 14;
 
         var ble_buf: [24]u8 = undefined;
         const ble_lbl = if (self.scale.status == .connected and self.scale.battery_pct > 0)
@@ -1878,10 +2138,16 @@ pub const Dashboard = struct {
         const duty_pct: u8 = @intCast(@min(@as(u16, 100), self.telemetry.heater_duty_permille / 10));
         if (duty_pct > 0) {
             var dbuf: [20]u8 = undefined;
-            const dstr = std.fmt.bufPrint(&dbuf, "HEATER {d}%", .{duty_pct}) catch "HEATING";
-            gfx.drawTextRightStyle(mode, surf, 480, 66, .caption, .temp_coral, dstr);
+            const dstr = std.fmt.bufPrint(&dbuf, "PWR {d}%", .{duty_pct}) catch "PWR";
+            gfx.drawTextRightStyle(mode, surf, 480, 64, .caption, .temp_coral, dstr);
+            gfx.drawProgressBar(mode, surf, .{ .x = 344, .y = 84, .w = 136, .h = 10 }, duty_pct, .temp_coral, drw);
+        } else if (m == .ready and !self.telemetry.isHeatSoaked() and self.telemetry.soakPct() > 0) {
+            var sbuf: [20]u8 = undefined;
+            const sstr = std.fmt.bufPrint(&sbuf, "SOAK {d}%", .{self.telemetry.soakPct()}) catch "SOAK";
+            gfx.drawTextRightStyle(mode, surf, 480, 64, .caption, .warn_amber, sstr);
+            gfx.drawProgressBar(mode, surf, .{ .x = 344, .y = 84, .w = 136, .h = 10 }, self.telemetry.soakPct(), .warn_amber, drw);
         } else if (m == .ready and self.telemetry.isHeatSoaked()) {
-            gfx.drawTextRightStyle(mode, surf, 480, 66, .caption, .ok_green, "HEAT SOAKED");
+            gfx.drawTextRightStyle(mode, surf, 480, 66, .caption, .ok_green, "READY");
         } else if (self.telemetry.isShotStopLatched()) {
             gfx.drawTextRightStyle(mode, surf, 480, 66, .caption, .warn_amber, "SWITCH RESET REQ");
         }
@@ -1908,7 +2174,7 @@ pub const Dashboard = struct {
 
         gfx.drawTextStyle(mode, surf, 190, 202, .caption, .text_muted, "PRESSURE");
         var pbuf: [16]u8 = undefined;
-        gfx.drawTextStyle(mode, surf, 190, 224, .heading, chart.col_pressure, formatTenths(&pbuf, @intCast(self.telemetry.pressure_bar_x1000 / 100), " bar"));
+        gfx.drawTextStyle(mode, surf, 190, 224, .heading, chart.col_pressure, self.formatPressure(&pbuf, self.telemetry.pressure_bar_x1000));
         var fbuf: [16]u8 = undefined;
         gfx.drawTextStyle(mode, surf, 190, 260, .caption, chart.col_flow, formatTenths(&fbuf, @intCast(self.telemetry.flow_ml_s_x100 / 10), " mL/s"));
 
@@ -1982,7 +2248,20 @@ pub const Dashboard = struct {
             self.isFocused(.toggle_power),
             drw,
         );
-        gfx.drawTextCenteredStyle(mode, surf, layout.home_power_btn, .label, if (is_standby) .white else .text_primary, if (is_standby) "PREHEAT" else "STANDBY");
+        gfx.drawTextCenteredStyle(mode, surf, layout.home_power_btn, .caption, if (is_standby) .white else .text_primary, if (is_standby) "PREHEAT" else "STANDBY");
+
+        const sw_active = m == .steaming or m == .hot_water;
+        const sw_lbl: []const u8 = if (m == .steaming) "HOT H2O" else if (m == .hot_water) "BREW" else "STEAM/H2O";
+        drawFlatBtn(
+            mode,
+            surf,
+            layout.home_steam_water_btn,
+            if (sw_active) .warn_bg else .panel_alt,
+            if (sw_active) .warn_amber else .border,
+            self.isFocused(.home_steam_water),
+            drw,
+        );
+        gfx.drawTextCenteredStyle(mode, surf, layout.home_steam_water_btn, .caption, if (sw_active) .warn_amber else .text_primary, sw_lbl);
 
         if (m != .steaming) {
             drawFlatBtn(
@@ -1994,14 +2273,14 @@ pub const Dashboard = struct {
                 self.isFocused(.auto_backflush),
                 drw,
             );
-            gfx.drawTextCenteredStyle(mode, surf, layout.home_backflush_btn, .label, if (self.backflush_active) .white else .text_primary, if (self.backflush_active) "ABORT" else "BACKFLUSH");
+            gfx.drawTextCenteredStyle(mode, surf, layout.home_backflush_btn, .caption, if (self.backflush_active) .white else .text_primary, if (self.backflush_active) "ABORT" else "BACKFLUSH");
         } else {
             drawFlatBtn(mode, surf, layout.home_backflush_btn, .warn_bg, .warn_amber, false, drw);
-            gfx.drawTextCenteredStyle(mode, surf, layout.home_backflush_btn, .label, .warn_amber, "STEAM");
+            gfx.drawTextCenteredStyle(mode, surf, layout.home_backflush_btn, .caption, .warn_amber, "STEAM");
         }
 
         drawFlatBtn(mode, surf, layout.home_ble_tare_btn, .panel_alt, .border, self.isFocused(.ble_tare), drw);
-        gfx.drawTextCenteredStyle(mode, surf, layout.home_ble_tare_btn, .label, .text_primary, "TARE");
+        gfx.drawTextCenteredStyle(mode, surf, layout.home_ble_tare_btn, .caption, .text_primary, "TARE");
 
         if (m == .steaming) {
             gfx.drawTextStyle(mode, surf, 528, 74, .heading, .warn_amber, "STEAM MODE");
@@ -2127,13 +2406,13 @@ pub const Dashboard = struct {
         const rows: [4]MetricRow = if (is_summary) blk: {
             const s = self.last_shot_summary;
             break :blk .{
-                .{ .k = "PEAK BAR", .v = formatTenths(&pbuf, @intCast(s.peak_pressure_bar_x100 / 10), " bar"), .col = chart.col_pressure },
+                .{ .k = if (self.use_psi) "PEAK PSI" else "PEAK BAR", .v = self.formatPressure(&pbuf, @as(u32, s.peak_pressure_bar_x100) * 10), .col = chart.col_pressure },
                 .{ .k = "RATIO", .v = formatRatio(&fbuf, s.brewRatioX10()), .col = chart.col_flow },
                 .{ .k = "YIELD", .v = formatTenths(&wbuf, s.final_weight_g_x10, " g"), .col = chart.col_weight },
                 .{ .k = "AVG TEMP", .v = self.formatTemp(&tbuf, @as(i32, s.avg_temp_c_x10) * 10), .col = chart.col_temp },
             };
         } else .{
-            .{ .k = "PRESSURE", .v = formatTenths(&pbuf, @intCast(self.telemetry.pressure_bar_x1000 / 100), " bar"), .col = chart.col_pressure },
+            .{ .k = "PRESSURE", .v = self.formatPressure(&pbuf, self.telemetry.pressure_bar_x1000), .col = chart.col_pressure },
             .{ .k = "FLOW", .v = formatTenths(&fbuf, @intCast(self.telemetry.flow_ml_s_x100 / 10), " mL/s"), .col = chart.col_flow },
             .{ .k = "YIELD", .v = formatTenths(&wbuf, self.scale.weight_g_x10, " g"), .col = chart.col_weight },
             .{ .k = "TEMP", .v = self.formatTemp(&tbuf, self.telemetry.temp_c_x100), .col = chart.col_temp },
@@ -2146,15 +2425,27 @@ pub const Dashboard = struct {
             gfx.drawHLine(mode, surf, 756, ry + 59, 244, .grid_line, drw);
         }
 
-        drawFlatBtn(mode, surf, layout.live_tare_btn, .panel_alt, .border, self.isFocused(.live_tare), drw);
-        gfx.drawTextCenteredStyle(mode, surf, layout.live_tare_btn, .label, .text_primary, "TARE SCALE");
+        if (is_brewing) {
+            drawFlatBtn(mode, surf, layout.live_tare_btn, .panel_alt, .border, self.isFocused(.live_tare), drw);
+            gfx.drawTextCenteredStyle(mode, surf, layout.live_tare_btn, .label, .text_primary, "TARE SCALE");
 
-        if (is_summary) {
+            drawFlatBtn(mode, surf, layout.live_stop_btn, .btn_danger, .fault_red, self.isFocused(.manual_stop), drw);
+            gfx.drawTextCenteredStyle(mode, surf, layout.live_stop_btn, .label, .white, "STOP SHOT");
+        } else if (is_summary) {
+            drawFlatBtn(mode, surf, layout.live_history_btn, .panel_alt, .border, self.isFocused(.live_history), drw);
+            gfx.drawTextCenteredStyle(mode, surf, layout.live_history_btn, .label, .text_primary, "HISTORY");
+
+            drawFlatBtn(mode, surf, layout.live_clear_btn, .panel_alt, .border, self.isFocused(.live_clear_summary), drw);
+            gfx.drawTextCenteredStyle(mode, surf, layout.live_clear_btn, .label, .text_muted, "CLEAR");
+
             drawFlatBtn(mode, surf, layout.live_stop_btn, .text_primary, .text_primary, self.isFocused(.manual_stop), drw);
             gfx.drawTextCenteredStyle(mode, surf, layout.live_stop_btn, .label, .white, "DONE");
         } else {
-            drawFlatBtn(mode, surf, layout.live_stop_btn, .btn_danger, .fault_red, self.isFocused(.manual_stop), drw);
-            gfx.drawTextCenteredStyle(mode, surf, layout.live_stop_btn, .label, .white, "STOP SHOT");
+            drawFlatBtn(mode, surf, layout.live_tare_btn, .panel_alt, .border, self.isFocused(.live_tare), drw);
+            gfx.drawTextCenteredStyle(mode, surf, layout.live_tare_btn, .label, .text_primary, "TARE SCALE");
+
+            drawFlatBtn(mode, surf, layout.live_stop_btn, .panel_alt, .border, self.isFocused(.live_history), drw);
+            gfx.drawTextCenteredStyle(mode, surf, layout.live_stop_btn, .label, .text_primary, "SHOT HISTORY");
         }
     }
 
@@ -2202,6 +2493,144 @@ pub const Dashboard = struct {
         gfx.drawTextRightStyle(mode, surf, bar.right() - 20, bar.y + 48, .body, .text_primary, diag);
     }
 
+    fn renderShotHistory(
+        self: *Dashboard,
+        comptime mode: fb.BufferMode,
+        surf: *fb.Surface(mode),
+        drw: ?gfx.DrwAccel,
+    ) void {
+        gfx.drawHLine(mode, surf, 0, 106, fb.width, .border, drw);
+        gfx.drawVLine(mode, surf, 594, 106, 494, .border, drw);
+
+        var hdr_buf: [40]u8 = undefined;
+        const hdr = std.fmt.bufPrint(&hdr_buf, "SHOT HISTORY ({d})", .{self.shot_history.count}) catch "SHOT HISTORY";
+        gfx.drawTextStyle(mode, surf, 24, 64, .heading, .text_primary, hdr);
+
+        const max_page: u8 = if (self.shot_history.count == 0) 0 else @intCast((self.shot_history.count - 1) / 6);
+        var pg_buf: [20]u8 = undefined;
+        const pg_str = std.fmt.bufPrint(&pg_buf, "PAGE {d}/{d}", .{ self.history_page + 1, max_page + 1 }) catch "";
+        gfx.drawTextStyle(mode, surf, 340, 70, .caption, .text_muted, pg_str);
+
+        drawFlatBtn(mode, surf, layout.hist_prev_page, .panel_alt, .border, self.isFocused(.hist_prev_page), drw);
+        gfx.drawTextCenteredStyle(mode, surf, layout.hist_prev_page, .caption, if (self.history_page > 0) .text_primary else .dim_text, "< PREV");
+
+        drawFlatBtn(mode, surf, layout.hist_next_page, .panel_alt, .border, self.isFocused(.hist_next_page), drw);
+        gfx.drawTextCenteredStyle(mode, surf, layout.hist_next_page, .caption, if (self.history_page < max_page) .text_primary else .dim_text, "NEXT >");
+
+        drawFlatBtn(mode, surf, layout.hist_clear, .panel_alt, .border, self.isFocused(.hist_clear), drw);
+        gfx.drawTextCenteredStyle(mode, surf, layout.hist_clear, .caption, if (self.shot_history.count > 0) .fault_red else .dim_text, "CLEAR");
+
+        drawFlatBtn(mode, surf, layout.hist_back, .text_primary, .text_primary, self.isFocused(.hist_back), drw);
+        gfx.drawTextCenteredStyle(mode, surf, layout.hist_back, .caption, .white, "BACK");
+
+        if (self.shot_history.count == 0) {
+            gfx.drawTextCenteredStyle(mode, surf, .{ .x = 16, .y = 140, .w = 568, .h = 360 }, .body, .dim_text, "NO SHOTS RECORDED YET");
+            gfx.drawTextCenteredStyle(mode, surf, .{ .x = 604, .y = 140, .w = 400, .h = 360 }, .caption, .text_muted, "Pull a shot to log curves, ratio & grind feedback");
+            return;
+        }
+
+        if (self.history_selected_idx >= self.shot_history.count) {
+            self.history_selected_idx = 0;
+        }
+
+        const base_idx: usize = @as(usize, self.history_page) * 6;
+        var slot: usize = 0;
+        while (slot < 6) : (slot += 1) {
+            const idx = base_idx + slot;
+            const r = layout.hist_rows[slot];
+            const cid: ControlId = @fromBackingInt(@intCast(@backingInt(ControlId.hist_row_0) + slot));
+            if (self.shot_history.getFromNewest(idx)) |shot| {
+                const selected = idx == self.history_selected_idx;
+                drawFlatBtn(mode, surf, r, if (selected) .btn_active else .bg, if (selected) .text_primary else .border, self.isFocused(cid), drw);
+                if (selected) {
+                    gfx.fillRect(mode, surf, .{ .x = r.x, .y = r.y + 1, .w = 4, .h = r.h - 2 }, .text_primary, drw);
+                }
+
+                const p_name = self.profile_table[@min(@as(usize, shot.profile_id), profiles.max_profiles - 1)].displayName();
+                var top_buf: [48]u8 = undefined;
+                var clk_buf: [16]u8 = undefined;
+                const clk = formatClock(&clk_buf, shot.rtc_hour, shot.rtc_minute, self.use_12h_clock);
+                const shot_num = self.shot_history.count - idx;
+                const top_line = std.fmt.bufPrint(&top_buf, "#{d}  {s}  ({s})", .{ shot_num, p_name, clk }) catch p_name;
+                gfx.drawTextStyle(mode, surf, r.x + 16, r.y + 12, .label, .text_primary, top_line);
+
+                var tm_b: [16]u8 = undefined;
+                var w_b: [16]u8 = undefined;
+                var r_b: [16]u8 = undefined;
+                var p_b: [16]u8 = undefined;
+                var sub_buf: [64]u8 = undefined;
+                const sub = std.fmt.bufPrint(&sub_buf, "{s} | {s} | {s} | {s}", .{
+                    formatShotTimer(&tm_b, shot.elapsed_ms),
+                    formatTenths(&w_b, shot.final_weight_g_x10, "g"),
+                    formatRatio(&r_b, shot.brewRatioX10()),
+                    self.formatPressure(&p_b, @as(u32, shot.peak_pressure_bar_x100) * 10),
+                }) catch "";
+                gfx.drawTextStyle(mode, surf, r.x + 16, r.y + 42, .caption, .text_muted, sub);
+
+                const v_lbl = shot.grind_advice.verdict.label();
+                if (v_lbl.len > 0) {
+                    gfx.drawTextRightStyle(mode, surf, r.right() - 14, r.y + 14, .caption, shot.grind_advice.verdict.color(), v_lbl);
+                }
+            }
+        }
+
+        // Right-side selected shot details + delta vs previous shot
+        if (self.shot_history.getFromNewest(self.history_selected_idx)) |sel| {
+            const p_name = self.profile_table[@min(@as(usize, sel.profile_id), profiles.max_profiles - 1)].displayName();
+            gfx.drawTextStyle(mode, surf, 616, 124, .caption, .text_muted, "SELECTED SHOT");
+            gfx.drawTextStyle(mode, surf, 616, 148, .heading, .text_primary, p_name);
+            gfx.drawHLine(mode, surf, 616, 186, 384, .border, drw);
+
+            var tm_b: [16]u8 = undefined;
+            var fd_b: [16]u8 = undefined;
+            var dy_b: [32]u8 = undefined;
+            var d_b: [16]u8 = undefined;
+            var y_b: [16]u8 = undefined;
+            var rat_b: [16]u8 = undefined;
+            var pk_b: [16]u8 = undefined;
+            var tp_b: [16]u8 = undefined;
+
+            const dy_str = std.fmt.bufPrint(&dy_b, "{s} -> {s}", .{
+                formatTenths(&d_b, sel.dose_g_x10, "g"),
+                formatTenths(&y_b, sel.final_weight_g_x10, "g"),
+            }) catch "";
+
+            const DetailRow = struct { k: []const u8, v: []const u8, col: fb.ColorId };
+            const drows = [_]DetailRow{
+                .{ .k = "DURATION", .v = formatShotTimer(&tm_b, sel.elapsed_ms), .col = .text_primary },
+                .{ .k = "FIRST DRIP", .v = formatShotTimer(&fd_b, sel.first_drip_ms), .col = .text_muted },
+                .{ .k = "DOSE -> YIELD", .v = dy_str, .col = chart.col_weight },
+                .{ .k = "BREW RATIO", .v = formatRatio(&rat_b, sel.brewRatioX10()), .col = chart.col_flow },
+                .{ .k = "PEAK PRESSURE", .v = self.formatPressure(&pk_b, @as(u32, sel.peak_pressure_bar_x100) * 10), .col = chart.col_pressure },
+                .{ .k = "AVG TEMP", .v = self.formatTemp(&tp_b, @as(i32, sel.avg_temp_c_x10) * 10), .col = chart.col_temp },
+            };
+            for (drows, 0..) |dr, idx| {
+                const ry: u16 = 198 + @as(u16, @intCast(idx)) * 46;
+                gfx.drawTextStyle(mode, surf, 616, ry + 10, .caption, .text_muted, dr.k);
+                gfx.drawTextRightStyle(mode, surf, 1000, ry + 6, .label, dr.col, dr.v);
+                gfx.drawHLine(mode, surf, 616, ry + 40, 384, .grid_line, drw);
+            }
+
+            // Grind verdict & comparison against previous shot (if any)
+            gfx.drawTextStyle(mode, surf, 616, 486, .caption, .text_muted, "GRIND ADVISOR");
+            const gv = sel.grind_advice.verdict.label();
+            gfx.drawTextRightStyle(mode, surf, 1000, 486, .label, sel.grind_advice.verdict.color(), if (gv.len > 0) gv else "N/A");
+
+            if (self.shot_history.getFromNewest(self.history_selected_idx + 1)) |prev| {
+                const dt_ds: i32 = @divTrunc(@as(i32, @intCast(sel.elapsed_ms)) - @as(i32, @intCast(prev.elapsed_ms)), 100);
+                const dw_x10: i32 = @as(i32, sel.final_weight_g_x10) - @as(i32, prev.final_weight_g_x10);
+                var dt_s_buf: [16]u8 = undefined;
+                var dw_s_buf: [16]u8 = undefined;
+                var cmp_buf: [56]u8 = undefined;
+                const cmp = std.fmt.bufPrint(&cmp_buf, "VS PREV: {s} | {s}", .{
+                    formatSignedTenths(&dt_s_buf, dt_ds, "s"),
+                    formatSignedTenths(&dw_s_buf, dw_x10, "g"),
+                }) catch "";
+                gfx.drawTextStyle(mode, surf, 616, 528, .caption, .text_primary, cmp);
+            }
+        }
+    }
+
     fn renderProfileEdit(
         self: *Dashboard,
         comptime mode: fb.BufferMode,
@@ -2236,7 +2665,7 @@ pub const Dashboard = struct {
         if (ov_act) gfx.fillRect(mode, surf, .{ .x = layout.pe_mode_overview.x + 12, .y = 100, .w = layout.pe_mode_overview.w - 24, .h = 2 }, .text_primary, drw);
 
         drawFlatBtn(mode, surf, layout.pe_profile_new, .panel_alt, .border, self.isFocused(.pe_profile_new), drw);
-        gfx.drawTextCenteredStyle(mode, surf, layout.pe_profile_new, .caption, .text_primary, "+ NEW");
+        gfx.drawTextCenteredStyle(mode, surf, layout.pe_profile_new, .caption, .text_primary, "DUPLICATE");
 
         // Live multi-curve stage preview (Pressure + Flow + PID Temp offset + selected stage highlight)
         chart.renderProfileCurvePreview(
@@ -2700,7 +3129,7 @@ pub const Dashboard = struct {
         const stat_rows = [_]struct { lbl: []const u8, val: []const u8, col: fb.ColorId }{
             .{ .lbl = "TOTAL SHOTS", .val = c_str, .col = .text_primary },
             .{ .lbl = "SINCE BACKFLUSH", .val = bf_str, .col = .text_primary },
-            .{ .lbl = "SINCE DESCALE", .val = ds_str, .col = .warn_amber },
+            .{ .lbl = "SINCE DESCALE", .val = ds_str, .col = if (self.shots_since_descale >= self.descale_interval_shots) .fault_red else .warn_amber },
         };
         for (stat_rows, 0..) |sr, idx| {
             const ry: u16 = 176 + @as(u16, @intCast(idx)) * 78;
@@ -2722,13 +3151,16 @@ pub const Dashboard = struct {
         surf: *fb.Surface(mode),
         drw: ?gfx.DrwAccel,
     ) void {
-        gfx.drawTextStyle(mode, surf, 24, 128, .caption, .text_muted, "DISPLAY & ACCESS");
+        gfx.drawTextStyle(mode, surf, 24, 124, .caption, .text_muted, "DISPLAY, UNITS & PID");
 
         drawFlatBtn(mode, surf, layout.sys_unit_btn, .panel_alt, .border, self.isFocused(.sys_unit_toggle), drw);
-        gfx.drawTextCenteredStyle(mode, surf, layout.sys_unit_btn, .label, .text_primary, if (self.use_fahrenheit) "UNIT: \x7FF" else "UNIT: \x7FC");
+        gfx.drawTextCenteredStyle(mode, surf, layout.sys_unit_btn, .caption, .text_primary, if (self.use_fahrenheit) "TEMP: \x7FF" else "TEMP: \x7FC");
+
+        drawFlatBtn(mode, surf, layout.sys_pressure_unit_btn, .panel_alt, .border, self.isFocused(.sys_pressure_unit), drw);
+        gfx.drawTextCenteredStyle(mode, surf, layout.sys_pressure_unit_btn, .caption, .text_primary, if (self.use_psi) "PRESS: PSI" else "PRESS: BAR");
 
         drawFlatBtn(mode, surf, layout.sys_clock_fmt_btn, .panel_alt, .border, self.isFocused(.sys_clock_fmt), drw);
-        gfx.drawTextCenteredStyle(mode, surf, layout.sys_clock_fmt_btn, .label, .text_primary, if (self.use_12h_clock) "CLOCK: 12H" else "CLOCK: 24H");
+        gfx.drawTextCenteredStyle(mode, surf, layout.sys_clock_fmt_btn, .caption, .text_primary, if (self.use_12h_clock) "CLOCK: 12H" else "CLOCK: 24H");
 
         drawFlatBtn(
             mode,
@@ -2739,7 +3171,7 @@ pub const Dashboard = struct {
             self.isFocused(.sys_guest_mode),
             drw,
         );
-        gfx.drawTextCenteredStyle(mode, surf, layout.sys_guest_btn, .label, if (self.guest_mode) .white else .text_primary, if (self.guest_mode) "GUEST: ON" else "GUEST: OFF");
+        gfx.drawTextCenteredStyle(mode, surf, layout.sys_guest_btn, .caption, if (self.guest_mode) .white else .text_primary, if (self.guest_mode) "GUEST: ON" else "GUEST: OFF");
 
         drawFlatBtn(
             mode,
@@ -2750,7 +3182,18 @@ pub const Dashboard = struct {
             self.isFocused(.sys_settings_lock),
             drw,
         );
-        gfx.drawTextCenteredStyle(mode, surf, layout.sys_lock_btn, .label, if (self.settings_locked) .warn_amber else .text_primary, if (self.settings_locked) "LOCK: ON" else "LOCK: OFF");
+        gfx.drawTextCenteredStyle(mode, surf, layout.sys_lock_btn, .caption, if (self.settings_locked) .warn_amber else .text_primary, if (self.settings_locked) "LOCK: ON" else "LOCK: OFF");
+
+        drawFlatBtn(
+            mode,
+            surf,
+            layout.sys_beeper_btn,
+            if (self.beeper_enabled) .ok_bg else .panel_alt,
+            if (self.beeper_enabled) .ok_green else .border,
+            self.isFocused(.sys_beeper_toggle),
+            drw,
+        );
+        gfx.drawTextCenteredStyle(mode, surf, layout.sys_beeper_btn, .caption, if (self.beeper_enabled) .ok_green else .text_muted, if (self.beeper_enabled) "BEEPER: ON" else "BEEPER: OFF");
 
         drawFlatBtn(
             mode,
@@ -2761,7 +3204,29 @@ pub const Dashboard = struct {
             self.isFocused(.sys_dim_standby),
             drw,
         );
-        gfx.drawTextCenteredStyle(mode, surf, layout.sys_dim_btn, .label, if (self.standby_screensaver_enabled) .ok_green else .text_primary, if (self.standby_screensaver_enabled) "STANDBY DIM: ON" else "STANDBY DIM: OFF");
+        gfx.drawTextCenteredStyle(mode, surf, layout.sys_dim_btn, .caption, if (self.standby_screensaver_enabled) .ok_green else .text_primary, if (self.standby_screensaver_enabled) "STANDBY DIM: ON" else "STANDBY DIM: OFF");
+
+        drawFlatBtn(mode, surf, layout.sys_pid_btn, .panel_alt, .border, self.isFocused(.sys_pid_cycle), drw);
+        gfx.drawTextCenteredStyle(mode, surf, layout.sys_pid_btn, .caption, .text_primary, self.pid_profile.label());
+
+        // Brightness stepper (20..100%)
+        drawFlatBtn(mode, surf, layout.sys_bright_minus, .panel_alt, .border, self.isFocused(.sys_brightness_minus), drw);
+        gfx.drawTextCenteredStyle(mode, surf, layout.sys_bright_minus, .heading, .text_primary, "-");
+        var br_buf: [24]u8 = undefined;
+        const br_lbl = std.fmt.bufPrint(&br_buf, "BRIGHTNESS {d}%", .{self.brightness_pct}) catch "BRIGHTNESS";
+        gfx.drawTextCenteredStyle(mode, surf, .{ .x = 88, .y = 338, .w = 336, .h = 28 }, .caption, .text_primary, br_lbl);
+        gfx.drawProgressBar(mode, surf, .{ .x = 96, .y = 372, .w = 320, .h = 10 }, self.brightness_pct, .text_primary, drw);
+        drawFlatBtn(mode, surf, layout.sys_bright_plus, .panel_alt, .border, self.isFocused(.sys_brightness_plus), drw);
+        gfx.drawTextCenteredStyle(mode, surf, layout.sys_bright_plus, .heading, .text_primary, "+");
+
+        // Descale interval stepper (50..500 shots)
+        drawFlatBtn(mode, surf, layout.sys_descale_int_minus, .panel_alt, .border, self.isFocused(.sys_descale_int_minus), drw);
+        gfx.drawTextCenteredStyle(mode, surf, layout.sys_descale_int_minus, .heading, .text_primary, "-");
+        var di_buf: [32]u8 = undefined;
+        const di_lbl = std.fmt.bufPrint(&di_buf, "DESCALE: {d} SHOTS", .{self.descale_interval_shots}) catch "DESCALE";
+        gfx.drawTextCenteredStyle(mode, surf, .{ .x = 88, .y = 400, .w = 336, .h = 52 }, .caption, .text_primary, di_lbl);
+        drawFlatBtn(mode, surf, layout.sys_descale_int_plus, .panel_alt, .border, self.isFocused(.sys_descale_int_plus), drw);
+        gfx.drawTextCenteredStyle(mode, surf, layout.sys_descale_int_plus, .heading, .text_primary, "+");
 
         gfx.drawTextStyle(mode, surf, 536, 128, .caption, .text_muted, "NETWORK & FIRMWARE");
         const wifi_lbl = if (self.wifi_connected)
@@ -2810,7 +3275,7 @@ pub const Dashboard = struct {
             gfx.drawHLine(mode, surf, 536, ry + 50, 464, .grid_line, drw);
         }
 
-        if (self.ota.phase != .idle) {
+        if (self.ota.phase == .downloading or self.ota.phase == .verifying) {
             gfx.drawProgressBar(mode, surf, .{ .x = 536, .y = 446, .w = 464, .h = 12 }, self.ota.progress_pct, .ok_green, drw);
         }
 
@@ -2983,6 +3448,15 @@ pub const Dashboard = struct {
         return formatTenths(buf, @divTrunc(temp_c_x100, 10), "\x7FC");
     }
 
+    fn formatPressure(self: *const Dashboard, buf: *[16]u8, pressure_bar_x1000: u32) []const u8 {
+        if (self.use_psi) {
+            // 1 bar = 14.5038 psi -> psi_x10 = (mbar * 145) / 10000
+            const psi_x10: i32 = @intCast((@as(u64, pressure_bar_x1000) * 145) / 10_000);
+            return formatTenths(buf, psi_x10, " psi");
+        }
+        return formatTenths(buf, @intCast(pressure_bar_x1000 / 100), " bar");
+    }
+
     fn formatProfileSummary(self: *const Dashboard, buf: *[56]u8, prof: *const profiles.Profile) []const u8 {
         var tbuf: [16]u8 = undefined;
         var ybuf: [16]u8 = undefined;
@@ -3086,7 +3560,7 @@ fn formatPlusMore(buf: *[24]u8, extra: u32) []const u8 {
 }
 
 fn formatSleepMin(buf: *[16]u8, mins: u32) []const u8 {
-    return std.fmt.bufPrint(buf, "SLP {d}M", .{mins}) catch "SLP";
+    return std.fmt.bufPrint(buf, "Sleep {d}m", .{mins}) catch "Sleep";
 }
 
 fn formatSleepOpt(buf: *[24]u8, mins: u8) []const u8 {
@@ -3115,14 +3589,13 @@ fn formatSignedTenths(buf: *[16]u8, val_x10: i32, suffix: []const u8) []const u8
 
 fn formatTenths(buf: *[16]u8, val_x10: i32, suffix: []const u8) []const u8 {
     var pos: usize = 0;
-    var v = val_x10;
-    if (v < 0) {
+    const mag: u32 = @abs(val_x10);
+    if (val_x10 < 0) {
         buf[pos] = '-';
         pos += 1;
-        v = -v;
     }
-    const whole: u32 = @intCast(@divTrunc(v, 10));
-    const frac: u8 = @intCast(@mod(v, 10));
+    const whole: u32 = mag / 10;
+    const frac: u8 = @intCast(mag % 10);
     var tmp: [8]u8 = undefined;
     var n: usize = 0;
     var w = whole;
@@ -3169,6 +3642,9 @@ test "every screen, settings tab, studio mode, and modal layout has zero overlap
         &layout.home_targets,
         &layout.home_steaming_targets,
         &layout.live_targets,
+        &layout.live_summary_targets,
+        &layout.live_idle_targets,
+        &layout.shot_history_targets,
         &layout.settings_sched_targets,
         &layout.settings_machine_targets,
         &layout.settings_system_targets,
@@ -3429,4 +3905,132 @@ test "all screens, modals, standby screensaver, and partial dirty-rect rendering
     d2.render(.rgb565_single, srgb, null);
     const partial_px = srgb.commitOnVsync();
     try std.testing.expect(partial_px > 0 and partial_px < fb.pixel_count);
+}
+
+test "RA8FW-2652: Profile Editor & Home stepper value boxes give >= 12px clearance on both sides" {
+    const samples = [_][]const u8{ "93.5\x7FC", "200.5\x7FF", "100.0 g", "42.0 g" };
+    const pe_left_w: u16 = layout.pe_temp_plus.x - layout.pe_temp_minus.right();
+    const pe_right_w: u16 = layout.pe_yield_plus.x - layout.pe_yield_minus.right();
+    const home_w: u16 = layout.home_temp_plus.x - layout.home_temp_minus.right();
+    for (samples) |txt| {
+        const tw = gfx.textWidthStyle(.heading, txt);
+        try std.testing.expect(pe_left_w >= tw + 24);
+        try std.testing.expect(pe_right_w >= tw + 24);
+        try std.testing.expect(home_w >= tw + 24);
+    }
+}
+
+test "RA8FW-2654 & RA8FW-2658: Settings tab focus tracks active tab, single rotary focus ring, and single OTA button" {
+    var dash = Dashboard.init();
+    // Hidden by default (zero controls focused before rotary input)
+    for (dash.activeTargets()) |ht| {
+        try std.testing.expect(!dash.isFocused(ht.id));
+    }
+
+    // Rotary input activates strictly ONE focus ring
+    _ = dash.handleInput(.{ .rotary = .{ .rotate = 1 } });
+    var focused_count: usize = 0;
+    for (dash.activeTargets()) |ht| {
+        if (dash.isFocused(ht.id)) focused_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), focused_count);
+
+    // Switching Settings tabs moves focus to the newly selected tab (never stale on SCHEDULE)
+    _ = dash.activateControl(.nav_settings);
+    _ = dash.activateControl(.set_tab_machine);
+    try std.testing.expect(dash.isFocused(.set_tab_machine));
+    try std.testing.expect(!dash.isFocused(.set_tab_sched));
+
+    _ = dash.activateControl(.set_tab_system);
+    try std.testing.expect(dash.isFocused(.set_tab_system));
+    try std.testing.expect(!dash.isFocused(.set_tab_sched));
+
+    // Touch clears rotary focus ring
+    _ = dash.handleInput(.{ .touch = .{ .kind = .press, .x = 50, .y = 50 } });
+    try std.testing.expect(!dash.rotary_focus_visible);
+    try std.testing.expect(!dash.isFocused(.set_tab_system));
+
+    // OTA action button exists ONLY on SYSTEM tab (never duplicated on MACHINE or SCHEDULE)
+    var ota_in_sched = false;
+    for (layout.settings_sched_targets) |ht| {
+        if (ht.id == .ota_action) ota_in_sched = true;
+    }
+    var ota_in_machine = false;
+    for (layout.settings_machine_targets) |ht| {
+        if (ht.id == .ota_action) ota_in_machine = true;
+    }
+    var ota_in_system = false;
+    for (layout.settings_system_targets) |ht| {
+        if (ht.id == .ota_action) ota_in_system = true;
+    }
+    try std.testing.expect(!ota_in_sched);
+    try std.testing.expect(!ota_in_machine);
+    try std.testing.expect(ota_in_system);
+}
+
+test "RA8FW-2655 & RA8FW-2656: Shot History viewer, Steam/H2O shortcut, Sleep 45m, and System display/PID settings" {
+    var dash = Dashboard.init();
+
+    // Sleep countdown expands Slp -> Sleep
+    var slp_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("Sleep 45m", formatSleepMin(&slp_buf, 45));
+
+    // Home Steam / Hot-Water quick action cycles steaming -> hot_water -> ready
+    try std.testing.expectEqual(UiAction.send_m33_command, dash.activateControl(.home_steam_water));
+    try std.testing.expectEqual(@as(u8, @backingInt(ipc.MachineMode.steaming)), dash.pending_cmd.?.requested_mode);
+    dash.telemetry.mode = @backingInt(ipc.MachineMode.steaming);
+    try std.testing.expectEqual(UiAction.send_m33_command, dash.activateControl(.home_steam_water));
+    try std.testing.expectEqual(@as(u8, @backingInt(ipc.MachineMode.hot_water)), dash.pending_cmd.?.requested_mode);
+
+    // System controls: Brightness, PSI, Beeper, PID profile, Descale interval
+    _ = dash.activateControl(.sys_brightness_minus);
+    try std.testing.expectEqual(@as(u8, 90), dash.backlightLevelPct());
+    _ = dash.activateControl(.sys_pressure_unit);
+    try std.testing.expect(dash.use_psi);
+    var pbuf: [16]u8 = undefined;
+    try std.testing.expect(std.mem.endsWith(u8, dash.formatPressure(&pbuf, 9000), " psi"));
+    _ = dash.activateControl(.sys_beeper_toggle);
+    try std.testing.expect(!dash.beeper_enabled);
+    _ = dash.activateControl(.sys_pid_cycle);
+    try std.testing.expectEqual(PidProfile.aggressive, dash.pid_profile);
+    _ = dash.activateControl(.sys_descale_int_plus);
+    try std.testing.expectEqual(@as(u16, 250), dash.descale_interval_shots);
+
+    // Live Shot summary -> Shot History screen renders & navigates cleanly
+    var snap: ipc.Telemetry = .{};
+    snap.mode = @backingInt(ipc.MachineMode.brewing);
+    snap.temp_c_x100 = 9300;
+    snap.pressure_bar_x1000 = 9000;
+    var k: u32 = 0;
+    while (k < 10) : (k += 1) {
+        snap.shot_elapsed_ms = k * 200;
+        dash.onTelemetry(snap, .{ .status = .connected, .weight_g_x10 = @intCast(k * 40) });
+    }
+    snap.mode = @backingInt(ipc.MachineMode.ready);
+    dash.onTelemetry(snap, .{ .status = .connected, .weight_g_x10 = 360 });
+    try std.testing.expect(dash.last_shot_summary.valid);
+
+    // Live Summary targets include HISTORY + CLEAR + DONE (no red STOP)
+    var has_hist = false;
+    var has_clear = false;
+    for (dash.activeTargets()) |ht| {
+        if (ht.id == .live_history) has_hist = true;
+        if (ht.id == .live_clear_summary) has_clear = true;
+    }
+    try std.testing.expect(has_hist and has_clear);
+
+    _ = dash.activateControl(.live_history);
+    try std.testing.expectEqual(Screen.shot_history, dash.screen);
+
+    const SClut = fb.Surface(.clut8_double);
+    const surf = try std.testing.allocator.create(SClut);
+    defer std.testing.allocator.destroy(surf);
+    surf.initInPlace();
+    dash.render(.clut8_double, surf, null);
+    try std.testing.expect(surf.commitOnVsync() > 0);
+
+    _ = dash.activateControl(.hist_clear);
+    try std.testing.expectEqual(@as(usize, 0), dash.shot_history.count);
+    _ = dash.activateControl(.hist_back);
+    try std.testing.expectEqual(Screen.live_shot, dash.screen);
 }

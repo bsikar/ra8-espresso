@@ -349,11 +349,8 @@ fn appendU64(out: []u8, pos: *usize, value: u64) state.NetError!void {
 fn appendI64(out: []u8, pos: *usize, value: i64) state.NetError!void {
     if (value < 0) {
         try append(out, pos, "-");
-        const mag: u64 = @intCast(-@as(i128, value));
-        try appendU64(out, pos, mag);
-    } else {
-        try appendU64(out, pos, @intCast(value));
     }
+    try appendU64(out, pos, @abs(value));
 }
 
 test "RFC 6455 Sec-WebSocket-Accept matches RFC test vector" {
@@ -385,4 +382,11 @@ test "WebSocket frame decode rejects 64-bit length overflow safely and round-tri
     }, "Hello");
     const dec = (try decodeFrame(wire[0..n], &out)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("Hello", dec.payload);
+}
+
+test "RA8FW-2230: ws_telemetry appendI64 handles std.math.minInt(i64) cleanly" {
+    var buf: [32]u8 = undefined;
+    var pos: usize = 0;
+    try appendI64(&buf, &pos, std.math.minInt(i64));
+    try std.testing.expectEqualStrings("-9223372036854775808", buf[0..pos]);
 }

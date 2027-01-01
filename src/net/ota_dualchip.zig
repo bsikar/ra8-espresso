@@ -14,9 +14,61 @@ const std = @import("std");
 
 pub const sha256_len: usize = 32;
 pub const max_sig_len: usize = 64;
+pub const ed25519_pubkey_len: usize = std.crypto.sign.Ed25519.PublicKey.encoded_length;
+pub const ed25519_sig_len: usize = std.crypto.sign.Ed25519.Signature.encoded_length;
+pub const ota_manifest_magic = "RA8OTAM1";
 pub const max_ra8_image_bytes: u32 = 448 * 1024;
 pub const max_c6_chunk_bytes: usize = 1024;
 pub const max_unconfirmed_boots: u8 = 2;
+
+pub const ImageType = enum(u8) {
+    ra8_firmware = 1,
+    c6_coprocessor = 2,
+};
+
+/// Canonical versioned OTA manifest digest binding:
+///   magic ("RA8OTAM1", 8B) || image_type (u8) || version (u32 LE) ||
+///   image_len (u32 LE) || image_sha256 (32B).
+/// Prevents anti-rollback version-forging and RA8/C6 cross-target image replay.
+pub fn computeManifestDigest(
+    image_type: ImageType,
+    version: u32,
+    image_len: u32,
+    image_sha256: *const [sha256_len]u8,
+) [sha256_len]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(ota_manifest_magic);
+    const kind_byte = [1]u8{@backingInt(image_type)};
+    hasher.update(&kind_byte);
+    var ver_le: [4]u8 = undefined;
+    std.mem.writeInt(u32, &ver_le, version, .little);
+    hasher.update(&ver_le);
+    var len_le: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_le, image_len, .little);
+    hasher.update(&len_le);
+    hasher.update(image_sha256);
+    var out: [sha256_len]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
+/// Verifies an Ed25519 signature over a 32-byte canonical manifest digest.
+pub fn verifyEd25519Manifest(
+    pubkey_bytes: *const [ed25519_pubkey_len]u8,
+    manifest_digest: *const [sha256_len]u8,
+    sig_bytes: []const u8,
+) bool {
+    if (sig_bytes.len != ed25519_sig_len) return false;
+    const pk = std.crypto.sign.Ed25519.PublicKey.fromBytes(pubkey_bytes.*) catch return false;
+    const sig = std.crypto.sign.Ed25519.Signature.fromBytes(sig_bytes[0..ed25519_sig_len].*);
+    sig.verify(manifest_digest, pk) catch return false;
+    return true;
+}
+
+/// Fail-closed default signature verifier when no verifying key is configured.
+pub fn rejectSignature(_: *anyopaque, _: *const [sha256_len]u8, _: []const u8) bool {
+    return false;
+}
 
 pub const OtaError = error{
     InvalidState,
@@ -167,6 +219,12 @@ pub const Ra8OtaManager = struct {
         if (sig.len == 0 or sig.len > max_sig_len) return error.InvalidArg;
         if (new_version < self.meta.min_version_floor) return error.AntiRollbackViolation;
 
+        // Fail-fast signature check over the versioned manifest before erasing MRAM.
+        const manifest_digest = computeManifestDigest(.ra8_firmware, new_version, total_size, &expected_sha256);
+        if (!self.backend.verifySignature(self.backend.ctx, &manifest_digest, sig)) {
+            return error.SignatureInvalid;
+        }
+
         const bank = self.inactiveBank();
         try self.backend.eraseBank(self.backend.ctx, bank);
 
@@ -234,11 +292,21 @@ pub const Ra8OtaManager = struct {
                 return error.CrcMismatch;
             }
         }
+        if (self.staged_version < self.meta.min_version_floor) {
+            self.phase = .failed;
+            return error.AntiRollbackViolation;
+        }
         if (!std.mem.eql(u8, &actual_digest, &self.expected_sha256)) {
             self.phase = .failed;
             return error.DigestMismatch;
         }
-        if (!self.backend.verifySignature(self.backend.ctx, &actual_digest, self.signature[0..self.sig_len])) {
+        const manifest_digest = computeManifestDigest(
+            .ra8_firmware,
+            self.staged_version,
+            self.expected_size,
+            &actual_digest,
+        );
+        if (!self.backend.verifySignature(self.backend.ctx, &manifest_digest, self.signature[0..self.sig_len])) {
             self.phase = .failed;
             return error.SignatureInvalid;
         }
@@ -325,17 +393,24 @@ pub const C6Transport = struct {
     otaEnd: *const fn (ctx: *anyopaque, expected_crc32: u32) OtaError!void,
     queryVersion: *const fn (ctx: *anyopaque) OtaError!u32,
     hardwareReset: *const fn (ctx: *anyopaque, recovery_bootloader: bool) void,
+    /// Required cryptographic verifier over canonical C6 OTA manifest digest (fail-closed by default).
+    verifySignature: *const fn (ctx: *anyopaque, digest: *const [sha256_len]u8, sig: []const u8) bool = &rejectSignature,
 };
 
 pub const C6CoprocessorOta = struct {
     transport: C6Transport,
     phase: C6Phase = .idle,
     active_version: u32 = 0,
+    min_version_floor: u32 = 1,
     expected_version: u32 = 0,
     total_size: u32 = 0,
     bytes_sent: u32 = 0,
     next_seq: u32 = 0,
     whole_crc: std.hash.Crc32 = std.hash.Crc32.init(),
+    whole_sha256: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+    expected_sha256: [sha256_len]u8 = @splat(0),
+    signature: [max_sig_len]u8 = @splat(0),
+    sig_len: usize = 0,
     recovery_attempts: u32 = 0,
 
     pub fn init(transport: C6Transport) C6CoprocessorOta {
@@ -343,17 +418,37 @@ pub const C6CoprocessorOta = struct {
         return .{
             .transport = transport,
             .active_version = ver,
+            .min_version_floor = @max(@as(u32, 1), ver),
         };
     }
 
-    pub fn begin(self: *C6CoprocessorOta, total_size: u32, target_version: u32) OtaError!void {
+    pub fn begin(
+        self: *C6CoprocessorOta,
+        total_size: u32,
+        target_version: u32,
+        expected_sha256: [sha256_len]u8,
+        sig: []const u8,
+    ) OtaError!void {
         if (total_size == 0 or total_size > 2 * 1024 * 1024) return error.ImageTooLarge;
+        if (sig.len == 0 or sig.len > max_sig_len) return error.InvalidArg;
+        if (target_version < self.min_version_floor) return error.AntiRollbackViolation;
+
+        // Verify signed manifest BEFORE starting C6 flash transfer.
+        const manifest_digest = computeManifestDigest(.c6_coprocessor, target_version, total_size, &expected_sha256);
+        if (!self.transport.verifySignature(self.transport.ctx, &manifest_digest, sig)) {
+            return error.SignatureInvalid;
+        }
+
         try self.transport.otaBegin(self.transport.ctx, total_size);
         self.total_size = total_size;
         self.expected_version = target_version;
         self.bytes_sent = 0;
         self.next_seq = 0;
         self.whole_crc = std.hash.Crc32.init();
+        self.whole_sha256 = std.crypto.hash.sha2.Sha256.init(.{});
+        self.expected_sha256 = expected_sha256;
+        @memcpy(self.signature[0..sig.len], sig);
+        self.sig_len = sig.len;
         self.phase = .updating;
     }
 
@@ -373,6 +468,7 @@ pub const C6CoprocessorOta = struct {
                 };
             };
             self.whole_crc.update(slice);
+            self.whole_sha256.update(slice);
             self.next_seq +%= 1;
             self.bytes_sent += @intCast(take);
             pos += take;
@@ -385,6 +481,29 @@ pub const C6CoprocessorOta = struct {
             return error.InvalidState;
         }
         self.phase = .verifying;
+
+        if (self.expected_version < self.min_version_floor) {
+            self.phase = .failed;
+            return error.AntiRollbackViolation;
+        }
+
+        var actual_digest: [sha256_len]u8 = undefined;
+        self.whole_sha256.final(&actual_digest);
+        if (!std.mem.eql(u8, &actual_digest, &self.expected_sha256)) {
+            self.phase = .failed;
+            return error.DigestMismatch;
+        }
+        const manifest_digest = computeManifestDigest(
+            .c6_coprocessor,
+            self.expected_version,
+            self.total_size,
+            &actual_digest,
+        );
+        if (!self.transport.verifySignature(self.transport.ctx, &manifest_digest, self.signature[0..self.sig_len])) {
+            self.phase = .failed;
+            return error.SignatureInvalid;
+        }
+
         const crc_final = self.whole_crc.final();
         self.transport.otaEnd(self.transport.ctx, crc_final) catch |err| {
             self.phase = .failed;
@@ -399,6 +518,9 @@ pub const C6CoprocessorOta = struct {
             return error.VersionMismatch;
         }
         self.active_version = reported;
+        if (reported > self.min_version_floor) {
+            self.min_version_floor = reported;
+        }
         self.phase = .complete;
         return reported;
     }
@@ -533,4 +655,179 @@ test "RA8D2 OTA enforces 448 KiB MRAM slot limit matching linker_contract" {
     );
     try mgr.begin(max_ra8_image_bytes, 2, digest, &sig);
     try std.testing.expectEqual(Ra8Phase.receiving, mgr.phase);
+}
+
+test "RA8FW-2202: RA8 OTA binds version/type/len into Ed25519 manifest and blocks forged-version replay" {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x42));
+    const pk_bytes = kp.public_key.toBytes();
+
+    const SignedMram = struct {
+        inner: MockMram = .{},
+        pubkey: [ed25519_pubkey_len]u8,
+
+        fn verify(ctx: *anyopaque, digest: *const [sha256_len]u8, sig: []const u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return verifyEd25519Manifest(&s.pubkey, digest, sig);
+        }
+        fn erase(ctx: *anyopaque, bank: u8) OtaError!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return MockMram.eraseBank(&s.inner, bank);
+        }
+        fn write(ctx: *anyopaque, bank: u8, off: u32, data: []const u8) OtaError!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return MockMram.writeBank(&s.inner, bank, off, data);
+        }
+        fn read(ctx: *anyopaque, bank: u8, off: u32, out: []u8) OtaError!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return MockMram.readBank(&s.inner, bank, off, out);
+        }
+        fn setBank(ctx: *anyopaque, bank: u8) OtaError!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return MockMram.setStartupBank(&s.inner, bank);
+        }
+        fn saveM(ctx: *anyopaque, m: *const BankMetadata) OtaError!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return MockMram.saveMetadata(&s.inner, m);
+        }
+        fn loadM(ctx: *anyopaque) OtaError!BankMetadata {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return MockMram.loadMetadata(&s.inner);
+        }
+        fn reboot(ctx: *anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            MockMram.requestReboot(&s.inner);
+        }
+        fn backend(self: *@This()) MramBankBackend {
+            return .{
+                .ctx = self,
+                .eraseBank = erase,
+                .writeBank = write,
+                .readBank = read,
+                .setStartupBank = setBank,
+                .verifySignature = verify,
+                .saveMetadata = saveM,
+                .loadMetadata = loadM,
+                .requestReboot = reboot,
+            };
+        }
+    };
+
+    var mram = SignedMram{ .pubkey = pk_bytes };
+    var mgr = try Ra8OtaManager.init(mram.backend());
+    const img_v2 = &repeatTestBytes("RA8D2_SIGNED_MANIFEST_V2_PAYLOAD", 16);
+    var digest_v2: [sha256_len]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(img_v2, &digest_v2, .{});
+
+    // Sign valid v2 manifest for RA8.
+    const man_v2 = computeManifestDigest(.ra8_firmware, 2, img_v2.len, &digest_v2);
+    const sig_v2 = (try kp.sign(&man_v2, null)).toBytes();
+
+    // Attack 1: Replay v2 signature with forged version = 0xFFFF_FFFF -> MUST reject!
+    try std.testing.expectError(
+        error.SignatureInvalid,
+        mgr.begin(img_v2.len, 0xFFFF_FFFF, digest_v2, &sig_v2),
+    );
+
+    // Attack 2: Cross-target C6 manifest fed to RA8 -> MUST reject!
+    const man_c6 = computeManifestDigest(.c6_coprocessor, 2, img_v2.len, &digest_v2);
+    const sig_c6 = (try kp.sign(&man_c6, null)).toBytes();
+    try std.testing.expectError(
+        error.SignatureInvalid,
+        mgr.begin(img_v2.len, 2, digest_v2, &sig_c6),
+    );
+
+    // Valid v2 install + post-boot confirmation advances floor to 2.
+    try mgr.begin(img_v2.len, 2, digest_v2, &sig_v2);
+    try mgr.writeChunk(0, img_v2);
+    try mgr.finalizeAndCommit();
+    try std.testing.expectEqual(Ra8Phase.confirmed, try mgr.postBootSelfCheck(true, true));
+    try std.testing.expectEqual(@as(u32, 2), mgr.meta.min_version_floor);
+
+    // Attack 3: Downgrade to signed v1 below floor -> MUST reject with AntiRollbackViolation!
+    const man_v1 = computeManifestDigest(.ra8_firmware, 1, img_v2.len, &digest_v2);
+    const sig_v1 = (try kp.sign(&man_v1, null)).toBytes();
+    try std.testing.expectError(
+        error.AntiRollbackViolation,
+        mgr.begin(img_v2.len, 1, digest_v2, &sig_v1),
+    );
+}
+
+test "RA8FW-2202: C6 coprocessor OTA rejects unsigned/tampered/downgraded images and verifies Ed25519 manifest" {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x77));
+    const pk_bytes = kp.public_key.toBytes();
+
+    const MockC6 = struct {
+        ver: u32 = 10,
+        next_ver: u32 = 11,
+        begins: u32 = 0,
+        ends: u32 = 0,
+        pubkey: [ed25519_pubkey_len]u8,
+
+        fn otaBegin(ctx: *anyopaque, _: u32) OtaError!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.begins += 1;
+        }
+        fn otaWrite(_: *anyopaque, _: u32, _: []const u8, _: u32) OtaError!void {}
+        fn otaEnd(ctx: *anyopaque, _: u32) OtaError!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.ends += 1;
+        }
+        fn queryVer(ctx: *anyopaque) OtaError!u32 {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return s.ver;
+        }
+        fn reset(ctx: *anyopaque, _: bool) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.ver = s.next_ver;
+        }
+        fn verify(ctx: *anyopaque, digest: *const [sha256_len]u8, sig: []const u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return verifyEd25519Manifest(&s.pubkey, digest, sig);
+        }
+        fn transport(self: *@This()) C6Transport {
+            return .{
+                .ctx = self,
+                .otaBegin = otaBegin,
+                .otaWriteChunk = otaWrite,
+                .otaEnd = otaEnd,
+                .queryVersion = queryVer,
+                .hardwareReset = reset,
+                .verifySignature = verify,
+            };
+        }
+    };
+
+    var hw = MockC6{ .pubkey = pk_bytes };
+    var c6 = C6CoprocessorOta.init(hw.transport());
+    const img = &repeatTestBytes("ESP32C6_SIGNED_IMAGE_DATA_______", 16);
+    var digest: [sha256_len]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(img, &digest, .{});
+
+    // Unsigned / forged signature rejected BEFORE otaBegin!
+    const bad_sig: [64]u8 = @splat(0xEE);
+    try std.testing.expectError(error.SignatureInvalid, c6.begin(img.len, 11, digest, &bad_sig));
+    try std.testing.expectEqual(@as(u32, 0), hw.begins);
+
+    // Anti-rollback floor prevents version 9 < active 10!
+    const man9 = computeManifestDigest(.c6_coprocessor, 9, img.len, &digest);
+    const sig9 = (try kp.sign(&man9, null)).toBytes();
+    try std.testing.expectError(error.AntiRollbackViolation, c6.begin(img.len, 9, digest, &sig9));
+
+    // Tampered chunk data fails DigestMismatch BEFORE otaEnd!
+    const man11 = computeManifestDigest(.c6_coprocessor, 11, img.len, &digest);
+    const sig11 = (try kp.sign(&man11, null)).toBytes();
+    try c6.begin(img.len, 11, digest, &sig11);
+    var tampered = img.*;
+    tampered[0] ^= 0xFF;
+    try c6.sendData(&tampered);
+    try std.testing.expectError(error.DigestMismatch, c6.finalizeAndVerify());
+    try std.testing.expectEqual(@as(u32, 0), hw.ends);
+
+    // Clean signed transfer succeeds and advances min_version_floor to 11.
+    try c6.begin(img.len, 11, digest, &sig11);
+    try c6.sendData(img);
+    try std.testing.expectEqual(@as(u32, 11), try c6.finalizeAndVerify());
+    try std.testing.expectEqual(@as(u32, 11), c6.min_version_floor);
 }

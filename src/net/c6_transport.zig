@@ -579,6 +579,13 @@ pub const C6HostTransport = struct {
     }
 
     pub fn otaTransport(self: *C6HostTransport) ota.C6Transport {
+        return self.otaTransportWithVerifier(&ota.rejectSignature);
+    }
+
+    pub fn otaTransportWithVerifier(
+        self: *C6HostTransport,
+        verify_fn: *const fn (ctx: *anyopaque, digest: *const [ota.sha256_len]u8, sig: []const u8) bool,
+    ) ota.C6Transport {
         return .{
             .ctx = @ptrCast(self),
             .otaBegin = &otaBeginFn,
@@ -586,6 +593,7 @@ pub const C6HostTransport = struct {
             .otaEnd = &otaEndFn,
             .queryVersion = &otaQueryVersionFn,
             .hardwareReset = &otaHardwareResetFn,
+            .verifySignature = verify_fn,
         };
     }
 
