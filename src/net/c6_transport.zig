@@ -6,7 +6,7 @@
 //! telemetry, and `C6Transport` OTA adapter.
 //!
 //! Hardware pinout (locked to `parts/manifest.toml` & `ra8-espresso-controller/specs/pinmux.json`):
-//!   - `SPI1` (`0x4035_C100`): `C6_SPI_MISO(P601)`, `C6_SPI_MOSI(P602)`, `C6_SPI_SCK(P603)`
+//!   - `SPI1` (`0x4035_C100`): `C6_SPI_CIPO(P601)`, `C6_SPI_COPI(P602)`, `C6_SPI_SCK(P603)`
 //!   - `PORT6` (`0x4040_00C0`): `C6_SPI_CS_N(P604)`, `C6_HANDSHAKE(P605)`,
 //!     `C6_DATA_READY(P607)`, `C6_RESET_N(P608)`, `C6_BOOT_N(P609)`, `C6_UART_TX(P610)`
 
@@ -100,7 +100,7 @@ pub const Ra8d2C6Spi = struct {
             p6_pcntr1.* |= (@as(u32, 1) << pin_cs_n) | (@as(u32, 1) << pin_reset_n);
             p6_pcntr3.* = (@as(u32, 1) << pin_cs_n) | (@as(u32, 1) << pin_reset_n);
 
-            // Configure SPI1 master mode (SPCR = MSTR | SPE).
+            // Configure SPI1 controller mode (SPCR = MSTR | SPE).
             const spcr: *volatile u32 = @ptrFromInt(spi1_base + 0x08);
             spcr.* = (@as(u32, 1) << 30) | 0x0000_0001;
         }

@@ -19,16 +19,13 @@ See [`docs/architecture.md`](docs/architecture.md) for the memory map and hardwa
 
 ## Building & Testing
 
-Requires **Zig 0.17.0** and Python 3:
+Requires **Zig 0.17.0**:
 
 ```sh
 # Format check, host unit/E2E tests, and freestanding M85 + M33 ELFs
 zig build fmt-check
 zig build test --summary all
 zig build freestanding --summary all
-
-# Repo hygiene and contract parity gate
-python3 tools/check_espresso_hygiene.py --root .
 
 # Compiled-ELF boot & 7-scenario fault-injection suite on ra8-emulator
 zig build test-emu -Dwith-emu=true --summary all

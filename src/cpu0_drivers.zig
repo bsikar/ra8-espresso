@@ -3,7 +3,7 @@
 //!
 //! Bare-metal RA8D2 CPU0 (Cortex-M85) peripheral drivers for `ra8-espresso-controller`:
 //!   - PFS/MSTP/ICU pinmux & clock un-gating (GLCDC, DRW, GPT2, RIIC0, RIIC1)
-//!   - RIIC0/RIIC1 I2C master controller with bounded polling
+//!   - RIIC0/RIIC1 I2C bus controller with bounded polling
 //!   - GLCDC 1024x600 ER-TFT070-6 timing, 256-entry ARGB8888 CLUT, VSYNC swap, P606 reset, P514 PWM backlight
 //!   - DRW (Dave2D) 2D hardware fill accelerator implementing `ui.glcdc_drw.DrwAccel`
 //!   - GT911 capacitive touch controller on RIIC1 (0x5D, TP_INT_N P111)
@@ -148,7 +148,7 @@ pub fn initCpu0PinmuxAndIrqs() void {
 }
 
 // ============================================================================
-// 1. RIIC I2C Master Driver (RIIC0 @ 0x4035_E000, RIIC1 @ 0x4035_E100)
+// 1. RIIC I2C Controller Driver (RIIC0 @ 0x4035_E000, RIIC1 @ 0x4035_E100)
 // ============================================================================
 
 pub const I2cError = error{
@@ -207,24 +207,24 @@ pub const RiicBits = struct {
     pub const icsr2_stop: u8 = 0x08;
 };
 
-pub const RiicMaster = struct {
+pub const RiicController = struct {
     base: usize,
     fast_mode_400k: bool = false,
     poll_limit: u32 = 128,
     initialized: bool = false,
 
-    pub fn initStruct(base: usize, fast_mode_400k: bool) RiicMaster {
+    pub fn initStruct(base: usize, fast_mode_400k: bool) RiicController {
         return .{
             .base = base,
             .fast_mode_400k = fast_mode_400k,
         };
     }
 
-    inline fn reg8(self: *const RiicMaster, off: usize) *volatile u8 {
+    inline fn reg8(self: *const RiicController, off: usize) *volatile u8 {
         return @ptrFromInt(self.base + off);
     }
 
-    pub fn initHardware(self: *RiicMaster) void {
+    pub fn initHardware(self: *RiicController) void {
         if (comptime !is_freestanding) {
             self.initialized = true;
             return;
@@ -254,7 +254,7 @@ pub const RiicMaster = struct {
         self.initialized = true;
     }
 
-    fn waitFlag(self: *const RiicMaster, mask: u8) I2cError!void {
+    fn waitFlag(self: *const RiicController, mask: u8) I2cError!void {
         if (comptime !is_freestanding) return error.Timeout;
         var i: u32 = 0;
         while (i < self.poll_limit) : (i += 1) {
@@ -265,7 +265,7 @@ pub const RiicMaster = struct {
         return error.Timeout;
     }
 
-    fn issueStop(self: *const RiicMaster) void {
+    fn issueStop(self: *const RiicController) void {
         if (comptime !is_freestanding) return;
         self.reg8(RiicReg.icsr2).* &= ~(RiicBits.icsr2_stop | RiicBits.icsr2_nackf);
         self.reg8(RiicReg.iccr2).* = RiicBits.iccr2_sp;
@@ -277,7 +277,7 @@ pub const RiicMaster = struct {
     }
 
     fn writeBytes(ctx: *anyopaque, addr7: u7, tx: []const u8) I2cError!void {
-        const self: *RiicMaster = @ptrCast(@alignCast(ctx));
+        const self: *RiicController = @ptrCast(@alignCast(ctx));
         if (comptime !is_freestanding) return error.Timeout;
         if ((self.reg8(RiicReg.iccr2).* & RiicBits.iccr2_bbsy) != 0) return error.BusBusy;
 
@@ -304,7 +304,7 @@ pub const RiicMaster = struct {
     }
 
     fn writeReadBytes(ctx: *anyopaque, addr7: u7, tx: []const u8, rx: []u8) I2cError!void {
-        const self: *RiicMaster = @ptrCast(@alignCast(ctx));
+        const self: *RiicController = @ptrCast(@alignCast(ctx));
         if (rx.len == 0) return error.InvalidLen;
         if (comptime !is_freestanding) return error.Timeout;
         if ((self.reg8(RiicReg.iccr2).* & RiicBits.iccr2_bbsy) != 0) return error.BusBusy;
@@ -380,7 +380,7 @@ pub const RiicMaster = struct {
         self.issueStop();
     }
 
-    pub fn bus(self: *RiicMaster) I2cBus {
+    pub fn bus(self: *RiicController) I2cBus {
         return .{
             .ctx = @ptrCast(self),
             .writeFn = &writeBytes,

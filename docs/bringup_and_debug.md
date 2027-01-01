@@ -69,7 +69,15 @@ Hard-latch mask (`hasHardLatchFault`, requires wall power-cycle): bits `7, 8, 9,
 
 ## 4. Staged Physical Bring-Up Sequence (Post-Approval Only)
 
-1. **PE continuity & SELV-only power:** Disconnect `120/230 VAC` mains completely. Verify `< 0.1 Ohm` Protective Earth (`PE`) continuity from mains ground prong to chassis and brass boiler. Power the UI board from a current-limited bench `5 V` supply; verify `3.3 V`, display bias rails (`AVDD`/`VGH`/`VGL`), SWD connectivity, and `ESP32-C6` boot.
+1. **PE continuity & SELV-only power:** Disconnect `120/230 VAC` mains completely. Verify `< 0.1 Ohm` Protective Earth (`PE`) continuity from mains ground prong to chassis and brass boiler. Power the UI board from a current-limited bench `5 V` supply; verify `3.3 V`, display bias rails (`AVDD`/`VGH`/`VGL`), SWD connectivity via `ra8_probe` (`--target ra8d2`), and `ESP32-C6` boot:
+
+   ```sh
+   # Flash freestanding dual-core images and inspect over SWD using ra8_probe
+   ra8_probe flash --target ra8d2 zig-out/bin/ra8_espresso_cpu0_m85.elf
+   ra8_probe flash --target ra8d2 zig-out/bin/ra8_espresso_cpu1_m33.elf
+   ra8_probe gdb --target ra8d2
+   ra8_probe rtt --target ra8d2
+   ```
 2. **Low-voltage sensors & IPC:** Verify `MAX31865` (`R_REF = 4.02 kOhm`) ambient reading (~`22-25 C`), `AN000` zero-pressure count (~`410` through the `0.667x` divider), `AN001` 5 V divider (~`3102` counts), `AN002` board NTC (~`25 C`), dry-contact switch polarities, and `ESP1` telemetry updates at `0x2218_0000`.
 3. **Interlock & watchdog dry run:**
    - Verify `TPS3823-33DBVR` datasheet behavior: when M33 stops strobing `P106` (`WDI`), `/RESET` asserts after **`0.9 - 2.5 s` (`1.6 s` typ)** for a `200 ms` pulse (`t_d`) and **auto-releases** unless externally latched. Confirm the external hardware SR latch holds `HV_EN` LOW until wall power-cycle!
