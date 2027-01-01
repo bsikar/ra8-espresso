@@ -659,7 +659,7 @@ test "RA8D2 OTA enforces 448 KiB MRAM slot limit matching linker_contract" {
 
 test "RA8FW-2202: RA8 OTA binds version/type/len into Ed25519 manifest and blocks forged-version replay" {
     const Ed25519 = std.crypto.sign.Ed25519;
-    const kp = Ed25519.KeyPair.generateDeterministic(@splat(0x42));
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x42));
     const pk_bytes = kp.public_key.toBytes();
 
     const SignedMram = struct {
@@ -755,7 +755,7 @@ test "RA8FW-2202: RA8 OTA binds version/type/len into Ed25519 manifest and block
 
 test "RA8FW-2202: C6 coprocessor OTA rejects unsigned/tampered/downgraded images and verifies Ed25519 manifest" {
     const Ed25519 = std.crypto.sign.Ed25519;
-    const kp = Ed25519.KeyPair.generateDeterministic(@splat(0x77));
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x77));
     const pk_bytes = kp.public_key.toBytes();
 
     const MockC6 = struct {

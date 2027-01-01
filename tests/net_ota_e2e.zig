@@ -216,7 +216,7 @@ test "E2E: HTTP/1.1 SPA + REST profiles/schedule/shots/commands + WS 20Hz teleme
 
 test "E2E: Streaming signed dual-chip OTA over /api/ota/{ra8,c6}/{begin,chunk,finalize} + auth + safe-standby guard" {
     const Ed25519 = std.crypto.sign.Ed25519;
-    const kp = Ed25519.KeyPair.generateDeterministic(@splat(0x55));
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x55));
     const pk_bytes = kp.public_key.toBytes();
 
     var st = state.EspressoNetState.init();

@@ -204,7 +204,7 @@ pub const ActiveProfileSlot = extern struct {
             const copy = src.*;
             ipc.memoryBarrier();
             const gen2 = @atomicLoad(u32, &self.generation, .acquire);
-            if (gen1 == gen2 and copy.generation == gen1 and copy.isValid()) {
+            if (gen1 == gen2 and copy.seq == gen1 and copy.isValid()) {
                 return copy.program;
             }
         }
