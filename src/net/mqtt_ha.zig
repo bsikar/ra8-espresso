@@ -757,13 +757,11 @@ fn formatAlertPayload(out: []u8, fault_flags: u32) state.NetError![]const u8 {
 
 fn formatFixed2(out: []u8, val_x100: i32) []const u8 {
     var pos: usize = 0;
-    var mag: u32 = 0;
+    const mag: u32 = @abs(val_x100);
     if (val_x100 < 0) {
+        if (pos >= out.len) return out[0..0];
         out[pos] = '-';
         pos += 1;
-        mag = @intCast(-@as(i64, val_x100));
-    } else {
-        mag = @intCast(val_x100);
     }
     const whole = mag / 100;
     const frac = mag % 100;
@@ -866,4 +864,10 @@ test "HaMqttBridge publishes UTF-8 degree C unit, profile select discovery, and 
     try std.testing.expectEqual(@as(u32, 1), bridge.alerts_sent);
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "\"fault\":\"dry_fire\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, pipe.writtenTx(), "\"fault\":\"none\"") == null);
+}
+
+test "RA8FW-2230: formatFixed2 handles std.math.minInt(i32) without signed negation panic" {
+    var buf: [24]u8 = undefined;
+    const s = formatFixed2(&buf, std.math.minInt(i32));
+    try std.testing.expectEqualStrings("-21474836.48", s);
 }

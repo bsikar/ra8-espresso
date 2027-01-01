@@ -192,17 +192,23 @@ pub const ActiveProfileSlot = extern struct {
         return true;
     }
 
-    /// M33 reader: load active buffer, verify CRC32 and safety bounds.
+    /// M33 reader: load active buffer, verify CRC32, generation parity, and safety bounds.
     pub fn latch(self: *const ActiveProfileSlot) ?ProfileProgram {
-        const gen = @atomicLoad(u32, &self.generation, .acquire);
-        if (gen == 0) return null;
-        const idx = @atomicLoad(u32, &self.active_idx, .acquire) & 1;
-        ipc.memoryBarrier();
-        const src: *const volatile ProfileSlotBuffer = &self.buffers[idx];
-        const copy = src.*;
-        ipc.memoryBarrier();
-        if (!copy.isValid()) return null;
-        return copy.program;
+        var tries: u8 = 0;
+        while (tries < 4) : (tries += 1) {
+            const gen1 = @atomicLoad(u32, &self.generation, .acquire);
+            if (gen1 == 0) return null;
+            const idx = @atomicLoad(u32, &self.active_idx, .acquire) & 1;
+            ipc.memoryBarrier();
+            const src: *const volatile ProfileSlotBuffer = &self.buffers[idx];
+            const copy = src.*;
+            ipc.memoryBarrier();
+            const gen2 = @atomicLoad(u32, &self.generation, .acquire);
+            if (gen1 == gen2 and copy.generation == gen1 and copy.isValid()) {
+                return copy.program;
+            }
+        }
+        return null;
     }
 };
 
@@ -220,8 +226,7 @@ pub const ScaleLiveBridge = extern struct {
         const odd = (cur & ~@as(u32, 1)) +% 1;
         @atomicStore(u32, &self.seq, odd, .release);
         ipc.memoryBarrier();
-        const dst: *volatile ScaleLiveBridge = self;
-        dst.* = .{
+        const next: ScaleLiveBridge = .{
             .seq = odd,
             .weight_g_x10 = weight_g_x10,
             .flow_g_s_x100 = flow_g_s_x100,
@@ -229,6 +234,12 @@ pub const ScaleLiveBridge = extern struct {
             .connected = if (connected) 1 else 0,
             .timestamp_ms = now_ms,
         };
+        const dst_words: [*]volatile u32 = @ptrCast(self);
+        const src_words: [*]const u32 = @ptrCast(&next);
+        comptime std.debug.assert(@sizeOf(ScaleLiveBridge) == 16);
+        dst_words[1] = src_words[1];
+        dst_words[2] = src_words[2];
+        dst_words[3] = src_words[3];
         ipc.memoryBarrier();
         @atomicStore(u32, &self.seq, odd +% 1, .release);
         ipc.memoryBarrier();
@@ -240,7 +251,13 @@ pub const ScaleLiveBridge = extern struct {
             const s1 = @atomicLoad(u32, &self.seq, .acquire);
             if ((s1 & 1) != 0) continue;
             ipc.memoryBarrier();
-            const snap = @as(*const volatile ScaleLiveBridge, self).*;
+            var snap: ScaleLiveBridge = undefined;
+            const dst_words: [*]u32 = @ptrCast(&snap);
+            const src_words: [*]const volatile u32 = @ptrCast(self);
+            dst_words[0] = s1;
+            dst_words[1] = src_words[1];
+            dst_words[2] = src_words[2];
+            dst_words[3] = src_words[3];
             ipc.memoryBarrier();
             const s2 = @atomicLoad(u32, &self.seq, .acquire);
             if (s1 == s2) return snap;

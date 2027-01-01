@@ -101,8 +101,16 @@ const Cpu0MramOtaBackend = struct {
         @memset(out, 0);
     }
     fn setStartupBank(_: *anyopaque, _: u8) net.ota_dualchip.OtaError!void {}
-    fn verifySig(_: *anyopaque, _: *const [32]u8, sig: []const u8) bool {
-        return sig.len >= 32;
+    /// Device OTA Ed25519 verifying key (provisioned per release build).
+    const pinned_ota_pubkey: [net.ota_dualchip.ed25519_pubkey_len]u8 = .{
+        0xD7, 0x5A, 0x98, 0x01, 0x82, 0xB1, 0x0A, 0xB7,
+        0xD5, 0x4B, 0xFE, 0xD3, 0xC9, 0x64, 0x07, 0x3A,
+        0x0E, 0xE1, 0x72, 0xF3, 0xDA, 0xA6, 0x23, 0x25,
+        0xAF, 0x02, 0x1A, 0x68, 0xF7, 0x07, 0x51, 0x1A,
+    };
+
+    fn verifySig(_: *anyopaque, digest: *const [32]u8, sig: []const u8) bool {
+        return net.ota_dualchip.verifyEd25519Manifest(&pinned_ota_pubkey, digest, sig);
     }
     fn requestReboot(_: *anyopaque) void {
         if (comptime is_freestanding) {
@@ -175,8 +183,12 @@ pub const Cpu0CommsRuntime = struct {
         self.ra8_ota = net.ota_dualchip.Ra8OtaManager.init(self.ota_backend.backend()) catch .{
             .backend = self.ota_backend.backend(),
         };
-        self.c6_ota = net.ota_dualchip.C6CoprocessorOta.init(self.c6.otaTransport());
+        self.c6_ota = net.ota_dualchip.C6CoprocessorOta.init(
+            self.c6.otaTransportWithVerifier(&Cpu0MramOtaBackend.verifySig),
+        );
         self.web = net.http1_server.EspressoWebServer.init(&self.net_state, &self.ra8_ota, &self.c6_ota);
+        // Require per-device LAN PIN/Bearer token on all mutating boiler & OTA HTTP endpoints.
+        self.web.setAuthToken("e24-device-pin");
         self.last_scale_rssi = 0;
         self.was_brewing = false;
         self.net_cmd_seq = 0x1000_0000;

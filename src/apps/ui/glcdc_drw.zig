@@ -567,12 +567,13 @@ pub fn drawText(
     const s: u16 = @max(@as(u16, 1), @min(@as(u16, scale), 8));
     const adv: u16 = 6 * s;
     const total_w: u16 = @intCast(@min(@as(u32, fb.width), @as(u32, @intCast(text.len)) * adv));
-    surf.dirty.mark(.{ .x = x, .y = y, .w = total_w, .h = 7 * s });
+    surf.dirty.mark(.{ .x = x, .y = y, .w = total_w, .h = 8 * s });
 
     var cx: u16 = x;
     for (text) |raw_ch| {
         if (cx >= fb.width) break;
         const glyph = font.glyph5x7(raw_ch);
+        const y_desc = font.descenderOffsetRows(raw_ch) * s;
         var row: u16 = 0;
         while (row < 7) : (row += 1) {
             const bits = glyph[row];
@@ -585,7 +586,7 @@ pub fn drawText(
                         var sx: u16 = 0;
                         while (sx < s) : (sx += 1) {
                             const px = cx +| (col * s + sx);
-                            const py = y +| (row * s + sy);
+                            const py = y +| y_desc +| (row * s + sy);
                             if (px < fb.width and py < fb.height) {
                                 surf.putPixel(px, py, color);
                             }

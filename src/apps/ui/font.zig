@@ -22,6 +22,15 @@ pub fn textHeightPx(scale: u8) u16 {
     return glyph_height_px * @as(u16, scale);
 }
 
+/// Vertical baseline offset (in unscaled 5x7 rows) for lowercase descender glyphs
+/// so their x-height bowl aligns with 'a'/'e'/'o' while tails drop below baseline.
+pub fn descenderOffsetRows(ch: u8) u16 {
+    return switch (ch) {
+        'g', 'j', 'p', 'q', 'y' => 1,
+        else => 0,
+    };
+}
+
 pub fn glyph5x7(ch: u8) [7]u5 {
     return switch (ch) {
         '0' => .{ 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E },
@@ -75,7 +84,7 @@ pub fn glyph5x7(ch: u8) [7]u5 {
         'm' => .{ 0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15 },
         'n' => .{ 0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11 },
         'o' => .{ 0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E },
-        'p' => .{ 0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10 },
+        'p' => .{ 0x00, 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10 },
         'q' => .{ 0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x01 },
         'r' => .{ 0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10 },
         's' => .{ 0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E },
@@ -124,4 +133,22 @@ test "5x7 font metrics, lowercase, and degree glyph are non-empty and distinct" 
     try std.testing.expectEqual(deg_7f, deg_b0);
     try std.testing.expect(deg_7f[0] != 0 and deg_7f[6] == 0);
     try std.testing.expect(!std.mem.eql(u5, &glyph5x7('a'), &glyph5x7('A')));
+
+    // RA8FW-2653: lowercase 'p' is distinct from uppercase 'P', starts below row 0,
+    // mirrors lowercase 'q', and all 5 descenders carry a 1-row baseline offset.
+    const gp = glyph5x7('p');
+    const gP = glyph5x7('P');
+    const gq = glyph5x7('q');
+    try std.testing.expect(!std.mem.eql(u5, &gp, &gP));
+    try std.testing.expectEqual(@as(u5, 0), gp[0]);
+    try std.testing.expectEqual(@as(u5, 0x1E), gp[1]);
+    try std.testing.expectEqual(@as(u5, 0x1E), gp[4]);
+    try std.testing.expectEqual(@as(u5, 0x10), gp[6]);
+    try std.testing.expectEqual(@as(u5, 0), gq[0]);
+    for ("gjpqy") |ch| {
+        try std.testing.expectEqual(@as(u16, 1), descenderOffsetRows(ch));
+    }
+    for ("Paeo0") |ch| {
+        try std.testing.expectEqual(@as(u16, 0), descenderOffsetRows(ch));
+    }
 }

@@ -22,15 +22,48 @@ pub const ipc_magic: u32 = 0x4553_5031; // "ESP1"
 pub const ipc_version: u16 = 1;
 pub const telemetry_period_ms: u32 = 50; // 20 Hz
 
-/// Full data memory barrier on freestanding ARM/Thumb; compiler fence on host.
+/// Full data memory barrier on freestanding ARM/Thumb; compiler memory fence on host.
 pub inline fn memoryBarrier() void {
     if (comptime builtin.target.os.tag == .freestanding and
         (builtin.target.cpu.arch.isArm() or builtin.target.cpu.arch.isThumb()))
     {
         asm volatile ("dmb sy" ::: .{ .memory = true });
     } else {
-        std.atomic.spinLoopHint();
+        asm volatile ("" ::: .{ .memory = true });
     }
+}
+
+inline fn copyPayloadAfterSeqWrite(comptime T: type, dst: *T, src: *const T) void {
+    comptime {
+        std.debug.assert(@offsetOf(T, "seq") == 0);
+        std.debug.assert(@sizeOf(T) > @sizeOf(u32));
+        std.debug.assert((@sizeOf(T) % 4) == 0);
+    }
+    const dst_words: [*]volatile u32 = @ptrCast(dst);
+    const src_words: [*]const u32 = @ptrCast(src);
+    const word_count = @sizeOf(T) / @sizeOf(u32);
+    var i: usize = 1;
+    while (i < word_count) : (i += 1) {
+        dst_words[i] = src_words[i];
+    }
+}
+
+inline fn copyPayloadAfterSeqRead(comptime T: type, src: *const T, seq: u32) T {
+    comptime {
+        std.debug.assert(@offsetOf(T, "seq") == 0);
+        std.debug.assert(@sizeOf(T) > @sizeOf(u32));
+        std.debug.assert((@sizeOf(T) % 4) == 0);
+    }
+    var out: T = undefined;
+    const dst_words: [*]u32 = @ptrCast(&out);
+    const src_words: [*]const volatile u32 = @ptrCast(src);
+    const word_count = @sizeOf(T) / @sizeOf(u32);
+    dst_words[0] = seq;
+    var i: usize = 1;
+    while (i < word_count) : (i += 1) {
+        dst_words[i] = src_words[i];
+    }
+    return out;
 }
 
 pub const MachineMode = enum(u8) {
@@ -193,23 +226,27 @@ pub const SharedMailbox = extern struct {
     /// Initialize ONLY M33-owned regions (`header`, `telemetry`, `ack`).
     /// Never wipes M85-owned `command` so an M33 reboot does not race M85 writes.
     pub fn initM33(self: *SharedMailbox, boot_count: u32) void {
+        @atomicStore(u32, &self.header.magic, 0, .release);
+        memoryBarrier();
         const tel_dst: *volatile Telemetry = &self.telemetry;
         tel_dst.* = .{};
         const ack_dst: *volatile Ack = &self.ack;
         ack_dst.* = .{};
+        const ver_dst: *volatile u16 = &self.header.version;
+        ver_dst.* = ipc_version;
+        const sz_dst: *volatile u16 = &self.header.size_bytes;
+        sz_dst.* = @sizeOf(SharedMailbox);
+        const bc_dst: *volatile u32 = &self.header.m33_boot_count;
+        bc_dst.* = boot_count;
+        const res_dst: *volatile u32 = &self.header.reserved;
+        res_dst.* = 0;
         memoryBarrier();
-        const hdr_dst: *volatile Header = &self.header;
-        hdr_dst.* = .{
-            .magic = ipc_magic,
-            .version = ipc_version,
-            .size_bytes = @sizeOf(SharedMailbox),
-            .m33_boot_count = boot_count,
-            .reserved = 0,
-        };
+        @atomicStore(u32, &self.header.magic, ipc_magic, .release);
         memoryBarrier();
     }
 
     /// Seqlock-protected write of M33 telemetry snapshot.
+    /// `seq` is touched exclusively via atomic ops while payload words are copied between barriers.
     pub fn writeTelemetry(self: *SharedMailbox, snap: Telemetry) void {
         const start_seq = @atomicLoad(u32, &self.telemetry.seq, .monotonic);
         const odd_seq = if ((start_seq & 1) == 0) start_seq +% 1 else start_seq;
@@ -217,10 +254,7 @@ pub const SharedMailbox = extern struct {
         @atomicStore(u32, &self.telemetry.seq, odd_seq, .release);
         memoryBarrier();
 
-        var next = snap;
-        next.seq = odd_seq;
-        const dst: *volatile Telemetry = &self.telemetry;
-        dst.* = next;
+        copyPayloadAfterSeqWrite(Telemetry, &self.telemetry, &snap);
 
         memoryBarrier();
         @atomicStore(u32, &self.telemetry.seq, even_seq, .release);
@@ -234,8 +268,7 @@ pub const SharedMailbox = extern struct {
             const s1 = @atomicLoad(u32, &self.telemetry.seq, .acquire);
             if ((s1 & 1) != 0) continue;
             memoryBarrier();
-            const src: *const volatile Telemetry = &self.telemetry;
-            const snap = src.*;
+            const snap = copyPayloadAfterSeqRead(Telemetry, &self.telemetry, s1);
             memoryBarrier();
             const s2 = @atomicLoad(u32, &self.telemetry.seq, .acquire);
             if (s1 == s2) return snap;
@@ -251,10 +284,7 @@ pub const SharedMailbox = extern struct {
         @atomicStore(u32, &self.command.seq, odd_seq, .release);
         memoryBarrier();
 
-        var next = cmd;
-        next.seq = odd_seq;
-        const dst: *volatile Command = &self.command;
-        dst.* = next;
+        copyPayloadAfterSeqWrite(Command, &self.command, &cmd);
 
         memoryBarrier();
         @atomicStore(u32, &self.command.seq, even_seq, .release);
@@ -268,8 +298,7 @@ pub const SharedMailbox = extern struct {
             const s1 = @atomicLoad(u32, &self.command.seq, .acquire);
             if ((s1 & 1) != 0) continue;
             memoryBarrier();
-            const src: *const volatile Command = &self.command;
-            const cmd = src.*;
+            const cmd = copyPayloadAfterSeqRead(Command, &self.command, s1);
             memoryBarrier();
             const s2 = @atomicLoad(u32, &self.command.seq, .acquire);
             if (s1 == s2) return cmd;
@@ -339,4 +368,58 @@ test "SharedMailbox enforces byte-exact ESP1 layout, seqlock round-trip, and pre
     mb.writeAck(7, .rejected_interlock);
     try std.testing.expectEqual(@as(u32, 7), mb.ack.last_cmd_id);
     try std.testing.expectEqual(@as(u8, @backingInt(AckStatus.rejected_interlock)), mb.ack.last_status);
+}
+
+test "RA8FW-2218: concurrent seqlock writer/reader observes zero torn Telemetry or Command snapshots" {
+    var mb = SharedMailbox{};
+    mb.initM33(1);
+    var stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+    const WriterCtx = struct {
+        mb: *SharedMailbox,
+        stop: *std.atomic.Value(bool),
+
+        fn run(ctx: @This()) void {
+            var k: u32 = 1;
+            while (k <= 20_000) : (k += 1) {
+                ctx.mb.writeTelemetry(.{
+                    .uptime_ms = k,
+                    .temp_c_x100 = @intCast(k * 3),
+                    .pressure_bar_x1000 = k * 7,
+                    .shot_elapsed_ms = k * 11,
+                });
+                ctx.mb.writeCommand(.{
+                    .cmd_id = k,
+                    .m85_heartbeat_ms = k * 5,
+                    .target_brew_temp_c_x100 = @intCast(k * 9),
+                });
+            }
+            ctx.stop.store(true, .release);
+        }
+    };
+
+    const thread = try std.Thread.spawn(.{}, WriterCtx.run, .{WriterCtx{ .mb = &mb, .stop = &stop_flag }});
+    defer thread.join();
+
+    var tel_ok: usize = 0;
+    var cmd_ok: usize = 0;
+    while (!stop_flag.load(.acquire)) {
+        if (mb.readTelemetry()) |t| {
+            if (t.uptime_ms != 0) {
+                try std.testing.expectEqual(@as(i32, @intCast(t.uptime_ms * 3)), t.temp_c_x100);
+                try std.testing.expectEqual(t.uptime_ms * 7, t.pressure_bar_x1000);
+                try std.testing.expectEqual(t.uptime_ms * 11, t.shot_elapsed_ms);
+                tel_ok += 1;
+            }
+        }
+        if (mb.readCommand()) |c| {
+            if (c.cmd_id != 0) {
+                try std.testing.expectEqual(c.cmd_id * 5, c.m85_heartbeat_ms);
+                try std.testing.expectEqual(@as(i32, @intCast(c.cmd_id * 9)), c.target_brew_temp_c_x100);
+                cmd_ok += 1;
+            }
+        }
+    }
+    try std.testing.expect(tel_ok > 0 or mb.readTelemetry() != null);
+    try std.testing.expect(cmd_ok > 0 or mb.readCommand() != null);
 }

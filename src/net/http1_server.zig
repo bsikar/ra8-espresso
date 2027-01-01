@@ -543,35 +543,66 @@ pub const EspressoWebServer = struct {
         if (!req.method.isMutating()) return true;
         if (!std.mem.startsWith(u8, req.path, "/api/")) return true;
 
-        // Cross-origin CSRF check whenever Origin header is sent by browser.
+        // Fetch Metadata CSRF defense: block cross-site browser requests outright.
+        if (req.getHeader("Sec-Fetch-Site")) |sfs| {
+            if (eqlIgnoreCase(sfs, "cross-site")) {
+                try w.sendJson(.forbidden, "{\"error\":\"csrf_cross_site\"}", req.keep_alive);
+                return false;
+            }
+        }
+
+        // Cross-origin CSRF check against Origin or Referer whenever sent by browser.
         if (req.getHeader("Origin")) |origin| {
             const host = req.host orelse "";
             if (!originMatchesHost(origin, host)) {
                 try w.sendJson(.forbidden, "{\"error\":\"csrf_origin_mismatch\"}", req.keep_alive);
                 return false;
             }
+        } else if (req.getHeader("Referer")) |referer| {
+            const host = req.host orelse "";
+            if (!originMatchesHost(referer, host)) {
+                try w.sendJson(.forbidden, "{\"error\":\"csrf_referer_mismatch\"}", req.keep_alive);
+                return false;
+            }
         }
 
-        // Optional LAN PIN / Bearer token authentication.
-        if (self.auth_token) |expected| {
-            if (expected.len > 0) {
-                var authed = false;
-                if (req.getHeader("Authorization")) |auth_hdr| {
-                    if (std.mem.startsWith(u8, auth_hdr, "Bearer ")) {
-                        const tok = std.mem.trim(u8, auth_hdr[7..], " \t");
-                        if (constantTimeEql(tok, expected)) authed = true;
-                    }
-                }
-                if (!authed) {
-                    if (req.getHeader("X-Espresso-Pin")) |pin| {
-                        if (constantTimeEql(pin, expected)) authed = true;
-                    }
-                }
-                if (!authed) {
-                    try w.sendJson(.unauthorized, "{\"error\":\"unauthorized\"}", req.keep_alive);
-                    return false;
-                }
+        // Reject HTML-form simple-request CSRF content types on API endpoints.
+        if (req.getHeader("Content-Type")) |ct| {
+            const semi = std.mem.indexOfScalar(u8, ct, ';') orelse ct.len;
+            const media = std.mem.trim(u8, ct[0..semi], " \t");
+            if (eqlIgnoreCase(media, "application/x-www-form-urlencoded") or
+                eqlIgnoreCase(media, "multipart/form-data") or
+                eqlIgnoreCase(media, "text/plain"))
+            {
+                try w.sendJson(.unsupported_media_type, "{\"error\":\"unsupported_content_type\"}", req.keep_alive);
+                return false;
             }
+        }
+
+        // Fail-closed LAN PIN / Bearer token authentication on all mutating /api/* routes.
+        const expected = self.auth_token orelse {
+            try w.sendJson(.unauthorized, "{\"error\":\"auth_not_configured\"}", req.keep_alive);
+            return false;
+        };
+        if (expected.len == 0) {
+            try w.sendJson(.unauthorized, "{\"error\":\"auth_not_configured\"}", req.keep_alive);
+            return false;
+        }
+        var authed = false;
+        if (req.getHeader("Authorization")) |auth_hdr| {
+            if (std.mem.startsWith(u8, auth_hdr, "Bearer ")) {
+                const tok = std.mem.trim(u8, auth_hdr[7..], " \t");
+                if (constantTimeEql(tok, expected)) authed = true;
+            }
+        }
+        if (!authed) {
+            if (req.getHeader("X-Espresso-Pin")) |pin| {
+                if (constantTimeEql(pin, expected)) authed = true;
+            }
+        }
+        if (!authed) {
+            try w.sendJson(.unauthorized, "{\"error\":\"unauthorized\"}", req.keep_alive);
+            return false;
         }
         return true;
     }
@@ -711,24 +742,30 @@ pub const EspressoWebServer = struct {
                 return;
             }
             const crc_opt: ?u32 = if (jsonFindInt(body, "crc32")) |c| (if (c >= 0 and c <= std.math.maxInt(u32)) @intCast(c) else null) else null;
-            var sha_bytes: [ota.sha256_len]u8 = @splat(0);
-            if (jsonFindStr(body, "sha256")) |hex| {
-                if (!decodeHexExact(hex, &sha_bytes)) {
-                    try w.sendJson(.bad_request, "{\"error\":\"invalid_sha256\"}", req.keep_alive);
-                    return;
+            var sha_bytes: [ota.sha256_len]u8 = undefined;
+            const sha_hex = jsonFindStr(body, "sha256") orelse {
+                try w.sendJson(.bad_request, "{\"error\":\"missing_sha256\"}", req.keep_alive);
+                return;
+            };
+            if (!decodeHexExact(sha_hex, &sha_bytes)) {
+                try w.sendJson(.bad_request, "{\"error\":\"invalid_sha256\"}", req.keep_alive);
+                return;
+            }
+            var sig_bytes: [ota.max_sig_len]u8 = undefined;
+            const sig_hex = jsonFindStr(body, "sig") orelse {
+                try w.sendJson(.bad_request, "{\"error\":\"missing_sig\"}", req.keep_alive);
+                return;
+            };
+            const sig_len = decodeHexSlice(sig_hex, &sig_bytes) orelse {
+                try w.sendJson(.bad_request, "{\"error\":\"invalid_sig\"}", req.keep_alive);
+                return;
+            };
+            mgr.beginWithCrc(@intCast(size_i), @intCast(ver_i), crc_opt, sha_bytes, sig_bytes[0..sig_len]) catch |err| {
+                switch (err) {
+                    error.SignatureInvalid => try w.sendJson(.forbidden, "{\"error\":\"signature_invalid\"}", req.keep_alive),
+                    error.AntiRollbackViolation => try w.sendJson(.conflict, "{\"error\":\"anti_rollback_violation\"}", req.keep_alive),
+                    else => try w.sendJson(.conflict, "{\"error\":\"ota_begin_failed\"}", req.keep_alive),
                 }
-            }
-            var sig_bytes: [ota.max_sig_len]u8 = @splat(0xA5);
-            var sig_len: usize = 64;
-            if (jsonFindStr(body, "sig")) |sig_hex| {
-                const decoded = decodeHexSlice(sig_hex, &sig_bytes) orelse {
-                    try w.sendJson(.bad_request, "{\"error\":\"invalid_sig\"}", req.keep_alive);
-                    return;
-                };
-                sig_len = decoded;
-            }
-            mgr.beginWithCrc(@intCast(size_i), @intCast(ver_i), crc_opt, sha_bytes, sig_bytes[0..sig_len]) catch {
-                try w.sendJson(.conflict, "{\"error\":\"ota_begin_failed\"}", req.keep_alive);
                 return;
             };
             try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive);
@@ -779,12 +816,34 @@ pub const EspressoWebServer = struct {
                 return;
             };
             const ver_i = jsonFindInt(body, "version") orelse 0;
-            if (size_i <= 0 or ver_i < 0) {
+            if (size_i <= 0 or ver_i <= 0 or ver_i > std.math.maxInt(u32)) {
                 try w.sendJson(.unprocessable_content, "{\"error\":\"invalid_c6_meta\"}", req.keep_alive);
                 return;
             }
-            c6.begin(@intCast(size_i), @intCast(ver_i)) catch {
-                try w.sendJson(.conflict, "{\"error\":\"c6_begin_failed\"}", req.keep_alive);
+            var sha_bytes: [ota.sha256_len]u8 = undefined;
+            const sha_hex = jsonFindStr(body, "sha256") orelse {
+                try w.sendJson(.bad_request, "{\"error\":\"missing_sha256\"}", req.keep_alive);
+                return;
+            };
+            if (!decodeHexExact(sha_hex, &sha_bytes)) {
+                try w.sendJson(.bad_request, "{\"error\":\"invalid_sha256\"}", req.keep_alive);
+                return;
+            }
+            var sig_bytes: [ota.max_sig_len]u8 = undefined;
+            const sig_hex = jsonFindStr(body, "sig") orelse {
+                try w.sendJson(.bad_request, "{\"error\":\"missing_sig\"}", req.keep_alive);
+                return;
+            };
+            const sig_len = decodeHexSlice(sig_hex, &sig_bytes) orelse {
+                try w.sendJson(.bad_request, "{\"error\":\"invalid_sig\"}", req.keep_alive);
+                return;
+            };
+            c6.begin(@intCast(size_i), @intCast(ver_i), sha_bytes, sig_bytes[0..sig_len]) catch |err| {
+                switch (err) {
+                    error.SignatureInvalid => try w.sendJson(.forbidden, "{\"error\":\"signature_invalid\"}", req.keep_alive),
+                    error.AntiRollbackViolation => try w.sendJson(.conflict, "{\"error\":\"anti_rollback_violation\"}", req.keep_alive),
+                    else => try w.sendJson(.conflict, "{\"error\":\"c6_begin_failed\"}", req.keep_alive),
+                }
                 return;
             };
             try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive);
@@ -809,8 +868,18 @@ pub const EspressoWebServer = struct {
                 try w.sendJson(.service_unavailable, "{\"error\":\"c6_ota_unavailable\"}", req.keep_alive);
                 return;
             };
-            _ = c6.finalizeAndVerify() catch {
-                try w.sendJson(.conflict, "{\"error\":\"c6_finalize_failed\"}", req.keep_alive);
+            const in_standby = self.net_state.telemetry.mode == .standby;
+            const relay_open = !self.net_state.telemetry.relay_closed;
+            if (!in_standby or !relay_open) {
+                try w.sendJson(.conflict, "{\"error\":\"unsafe_machine_state\"}", req.keep_alive);
+                return;
+            }
+            _ = c6.finalizeAndVerify() catch |err| {
+                switch (err) {
+                    error.SignatureInvalid => try w.sendJson(.forbidden, "{\"error\":\"signature_invalid\"}", req.keep_alive),
+                    error.DigestMismatch => try w.sendJson(.conflict, "{\"error\":\"digest_mismatch\"}", req.keep_alive),
+                    else => try w.sendJson(.conflict, "{\"error\":\"c6_finalize_failed\"}", req.keep_alive),
+                }
                 return;
             };
             try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive);
@@ -1307,13 +1376,20 @@ fn jsonFindInt(json: []const u8, key: []const u8) ?i64 {
         cur += 1;
     }
     const start = cur;
-    var acc: i64 = 0;
+    var acc: u64 = 0;
     while (cur < json.len and json[cur] >= '0' and json[cur] <= '9') : (cur += 1) {
-        acc = std.math.mul(i64, acc, 10) catch return null;
-        acc = std.math.add(i64, acc, json[cur] - '0') catch return null;
+        acc = std.math.mul(u64, acc, 10) catch return null;
+        acc = std.math.add(u64, acc, json[cur] - '0') catch return null;
     }
     if (cur == start) return null;
-    return if (neg) -acc else acc;
+    if (neg) {
+        const min_mag: u64 = @as(u64, 1) << 63;
+        if (acc > min_mag) return null;
+        if (acc == min_mag) return std.math.minInt(i64);
+        return -@as(i64, @intCast(acc));
+    }
+    if (acc > @as(u64, std.math.maxInt(i64))) return null;
+    return @intCast(acc);
 }
 
 fn jsonFindBool(json: []const u8, key: []const u8) ?bool {
@@ -1330,7 +1406,7 @@ fn append(out: []u8, pos: *usize, s: []const u8) state.NetError!void {
     pos.* = next;
 }
 
-fn appendDecimal(out: []u8, pos: *usize, value: usize) state.NetError!void {
+fn appendDecimalU64(out: []u8, pos: *usize, value: u64) state.NetError!void {
     var tmp: [24]u8 = undefined;
     var n: usize = 0;
     var v = value;
@@ -1352,14 +1428,15 @@ fn appendDecimal(out: []u8, pos: *usize, value: usize) state.NetError!void {
     pos.* = next;
 }
 
+fn appendDecimal(out: []u8, pos: *usize, value: usize) state.NetError!void {
+    try appendDecimalU64(out, pos, @intCast(value));
+}
+
 fn appendI64(out: []u8, pos: *usize, value: i64) state.NetError!void {
     if (value < 0) {
         try append(out, pos, "-");
-        const mag: usize = @intCast(-@as(i128, value));
-        try appendDecimal(out, pos, mag);
-    } else {
-        try appendDecimal(out, pos, @intCast(value));
     }
+    try appendDecimalU64(out, pos, @abs(value));
 }
 
 test "parseRequestHead rejects request smuggling, missing Host, and chunked overflow safely" {
@@ -1430,4 +1507,40 @@ test "EspressoWebServer supports HEAD /, multi-profile import, 7-day schedule, a
     try pipe.feedRx("POST /api/command HTTP/1.1\r\nHost: e24.local\r\nX-Espresso-Pin: 6300\r\nContent-Length: 17\r\n\r\n" ++ cmd_body);
     _ = try web.serveOne(pipe.transport());
     try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 503 Service Unavailable"));
+}
+
+test "RA8FW-2202 & RA8FW-2230: fail-closed auth, CSRF/Content-Type guards, and minInt(i64) formatting/parsing" {
+    // 1) Fail-closed when no auth token is configured on mutating /api/command
+    var st = state.EspressoNetState.init();
+    var web = EspressoWebServer.init(&st, null, null);
+    var pipe: state.MemoryPipe(4096) = .{};
+    const body = "{\"action\":\"preheat\"}";
+    try pipe.feedRx("POST /api/command HTTP/1.1\r\nHost: e24.local\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n" ++ body);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 401 Unauthorized"));
+
+    // 2) Cross-site Sec-Fetch-Site, mismatched Referer, and form Content-Type blocked even with PIN
+    web.setAuthToken("6300");
+    pipe.reset();
+    try pipe.feedRx("POST /api/command HTTP/1.1\r\nHost: e24.local\r\nSec-Fetch-Site: cross-site\r\nX-Espresso-Pin: 6300\r\nContent-Length: 20\r\n\r\n" ++ body);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 403 Forbidden"));
+
+    pipe.reset();
+    try pipe.feedRx("POST /api/command HTTP/1.1\r\nHost: e24.local\r\nReferer: http://evil.example/csrf\r\nX-Espresso-Pin: 6300\r\nContent-Length: 20\r\n\r\n" ++ body);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 403 Forbidden"));
+
+    pipe.reset();
+    try pipe.feedRx("POST /api/command HTTP/1.1\r\nHost: e24.local\r\nContent-Type: application/x-www-form-urlencoded\r\nX-Espresso-Pin: 6300\r\nContent-Length: 20\r\n\r\n" ++ body);
+    _ = try web.serveOne(pipe.transport());
+    try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 415 Unsupported Media Type"));
+
+    // 3) minInt(i64) formatting and JSON parsing never panic
+    var buf: [32]u8 = undefined;
+    var pos: usize = 0;
+    try appendI64(&buf, &pos, std.math.minInt(i64));
+    try std.testing.expectEqualStrings("-9223372036854775808", buf[0..pos]);
+    try std.testing.expectEqual(@as(?i64, std.math.minInt(i64)), jsonFindInt("{\"v\":-9223372036854775808}", "v"));
+    try std.testing.expectEqual(@as(?i64, null), jsonFindInt("{\"v\":-9223372036854775809}", "v"));
 }
