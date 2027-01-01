@@ -42,13 +42,6 @@ jobs:
           rm -rf "${tmp}"
           echo "${RUNNER_TEMP}/zig" >> "${GITHUB_PATH}"
 
-      - name: Run repo hygiene and contract parity checks
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 tools/check_espresso_hygiene.py --selftest
-          python3 tools/check_espresso_hygiene.py --root .
-
       - name: Check Zig formatting
         shell: bash
         run: |

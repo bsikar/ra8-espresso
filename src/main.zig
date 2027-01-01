@@ -65,8 +65,8 @@ var g_rotary: ui.input.RotaryDecoder = .{};
 var g_cpu0_ms: u32 = 0;
 
 /// Bare-metal CPU0 peripheral drivers (RIIC0/1, GLCDC, DRW, GT911 touch).
-var g_riic0: cpu0_drivers.RiicMaster = cpu0_drivers.RiicMaster.initStruct(Cpu0Hw.riic0_base, false);
-var g_riic1: cpu0_drivers.RiicMaster = cpu0_drivers.RiicMaster.initStruct(Cpu0Hw.riic1_base, true);
+var g_riic0: cpu0_drivers.RiicController = cpu0_drivers.RiicController.initStruct(Cpu0Hw.riic0_base, false);
+var g_riic1: cpu0_drivers.RiicController = cpu0_drivers.RiicController.initStruct(Cpu0Hw.riic1_base, true);
 var g_glcdc: cpu0_drivers.GlcdcDriver = .{};
 var g_drw: cpu0_drivers.DrwDriver = .{};
 var g_touch: cpu0_drivers.Gt911TouchDriver = .{};

@@ -6,7 +6,7 @@ For the visual block diagram, see [`docs/architecture.svg`](architecture.svg).
 
 ## Dual-Core Split (RA8D2, Zero External SDRAM)
 
-- **CPU0 (Cortex-M85 @ 1 GHz, `src/main.zig`):** `1024x600` `ER-TFT070-6` touchscreen dashboard (`GLCDC` + `DRW`), live shot telemetry, profile and schedule editor, and warm-reset crashlog. The `ESP32-C6` network/OTA stack (`src/net/`) and BLE 5.3 scale GATT client / Brew-by-Weight subsystem (`src/ble/`) are compiled and verified as freestanding Cortex-M85 object modules and host E2E suites, staged for integration into the `src/main.zig` event loop.
+- **CPU0 (Cortex-M85 @ 1 GHz, `src/main.zig`):** `1024x600` `ER-TFT070-6` touchscreen dashboard (`GLCDC` + `DRW`), live shot telemetry, profile and schedule editor, warm-reset crashlog, `ESP32-C6` network/OTA stack (`src/net/`), and BLE 5.3 scale GATT client / Brew-by-Weight subsystem (`src/ble/`) driven from the `src/main.zig` event loop.
 - **CPU1 (Cortex-M33 @ 250 MHz, `src/cpu1_main.zig`):** Physically isolated, zero-heap deterministic 60 Hz AC control and safety core. Owns `H11AA1` zero-cross full-cycle Bresenham SSR modulation, `ULKA EX5/EP5` pump PSM, `MAX31865` PT1000 RTD (`SPI0`), `ADC_B` ratiometric pressure, IEC 60335-1 edge-armed dry-contact switches, `VBATT` RTC wake schedules, 16 A safety relay control, `POEG0`/`IWDT`/`TPS3823` watchdogs, and House Default fallback if CPU0 stalls.
 
 ## Memory Map (`src/board/memory_map.zig` & `src/board/linker_contract.zig`)
@@ -20,7 +20,8 @@ All runtime buffers fit strictly inside the RA8D2's **1,664 KiB contiguous on-ch
 | `MRAM_BOOTLOADER` | `0x0200_0000` | `64 KiB` | Bootloader | MCUboot verified boot |
 | `MRAM_APP_SLOT_A` | `0x0201_0000` | `448 KiB` | CPU0 M85 | Active `fw_ota` slot A |
 | `MRAM_APP_SLOT_B` | `0x0208_0000` | `448 KiB` | CPU0 M85 | Symmetric `fw_ota` slot B |
-| `MRAM_CPU1_SAFETY` | `0x020F_0000` | `64 KiB` | CPU1 M33 | Deterministic AC control & safety image |
+| `MRAM_CPU1_SAFETY` | `0x020F_0000` | `48 KiB` | CPU1 M33 | Deterministic AC control & safety image |
+| `MRAM_NVS` | `0x020F_C000` | `16 KiB` | CPU1 M33 | Ping-pong MRAM NVS (wake schedules & settings) |
 | `SRAM_CPU0_OS` | `0x2200_0000` | `320 KiB - 256 B` | CPU0 M85 | OS, UI state, networking, telemetry |
 | `NOINIT_CRASHLOG` | `0x2204_FF00` | `256 B` | CPU0 M85 | Warm-reset crashlog |
 | `SRAM_DISPLAY_FB` | `0x2205_0000` | `1,216 KiB` | CPU0 M85 | On-chip `1024x600` framebuffer (`1,228,800 B`) |

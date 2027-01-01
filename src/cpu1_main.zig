@@ -6,7 +6,7 @@
 //!   - ARMv8-M FPU (`CPACR`), `VTOR`, `MSPLIM`, `MSTPCR` ungating, and `PFS` pinmux
 //!   - Atomic `PORT1.PCNTR3` (POSR/PORR) actuator & WDI updates + PRIMASK ISR locking
 //!   - H11AA1 120 Hz zero-cross NVIC IRQ0 (`P105`) with hardware sub-ms microsecond clock
-//!   - MAX31865 PT1000 RTD (`SPI0` Master Mode 3 + `0x80 -> 0xC2` POR init) & `ADC_B`
+//!   - MAX31865 PT1000 RTD (`SPI0` Controller Mode 3 + `0x80 -> 0xC2` POR init) & `ADC_B`
 //!     calibrated pressure (`AN000`), `VREF_5V_DIV` (`AN001`), and `BOARD_NTC` (`AN002`)
 //!   - Dry-contact Brew/Steam/Power switches with IEC 60335-1 OFF->ON edge-arming
 //!   - VBATT 32.768 kHz RTC init/read/write + ping-pong `MRAM_NVS` wake schedule persistence
@@ -280,7 +280,7 @@ fn resetHandler() callconv(.c) noreturn {
         m33.ra8d2_hw.mmioGpt0InitPoegLinked(m33.ra8d2_hw.Ra8d2Base.gpt);
         m33.ra8d2_hw.mmioGpt3InitBldcPwm(m33.ra8d2_hw.Ra8d2Base.gpt, 1000);
 
-        // 6. Initialize SPI0 Master Mode 3 and transmit MAX31865 POR config (0x80 -> 0xC2).
+        // 6. Initialize SPI0 Controller Mode 3 and transmit MAX31865 POR config (0x80 -> 0xC2).
         const spi0: *volatile m33.ra8d2_hw.SpiBRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.spi0);
         const port7: *volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port7);
         m33.ra8d2_hw.mmioSpi0Init(spi0, port7);
@@ -395,6 +395,9 @@ test "CPU1 M33 safety core aligns shared-SRAM IPC base, uses calibrated 1.10 kg 
     try std.testing.expectEqual(@as(f32, 105.0), calibrated_safety_cfg.max_brew_boiler_c);
     try std.testing.expectEqual(@as(f32, 150.0), calibrated_safety_cfg.max_steam_boiler_c);
     try std.testing.expectEqual(@as(f32, 152.0), calibrated_safety_cfg.abs_max_boiler_c);
+    try std.testing.expect(calibrated_safety_cfg.abs_max_boiler_c < board.gaggia_e24.profile.series_thermostat_c);
+    try std.testing.expect(calibrated_safety_cfg.max_steam_boiler_c <= 150.0);
+    try std.testing.expect(calibrated_safety_cfg.dry_fire_rate_c_per_s <= 3.0);
     try std.testing.expectApproxEqAbs(@as(f32, 2.4), calibrated_safety_cfg.dry_fire_rate_c_per_s, 1e-6);
     try std.testing.expectEqual(@as(usize, 48), g_cpu1_vectors.len);
 

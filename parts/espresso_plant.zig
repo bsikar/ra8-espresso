@@ -77,8 +77,8 @@ pub const pins = struct {
     pub const lcd_rst_n: Pin = .{ .port = 6, .pin = 6 }; // P606
 
     // ESP32-C6 Wi-Fi / BLE coprocessor interconnect
-    pub const c6_spi_miso: Pin = .{ .port = 6, .pin = 1 }; // P601
-    pub const c6_spi_mosi: Pin = .{ .port = 6, .pin = 2 }; // P602
+    pub const c6_spi_cipo: Pin = .{ .port = 6, .pin = 1 }; // P601
+    pub const c6_spi_copi: Pin = .{ .port = 6, .pin = 2 }; // P602
     pub const c6_spi_sck: Pin = .{ .port = 6, .pin = 3 }; // P603
     pub const c6_spi_cs_n: Pin = .{ .port = 6, .pin = 4 }; // P604
     pub const c6_handshake: Pin = .{ .port = 6, .pin = 5 }; // P605
@@ -88,8 +88,8 @@ pub const pins = struct {
     pub const c6_uart_tx: Pin = .{ .port = 6, .pin = 10 }; // P610
 
     // MAX31865 PT1000 SPI0
-    pub const rtd_spi_miso: Pin = .{ .port = 7, .pin = 0 }; // P700
-    pub const rtd_spi_mosi: Pin = .{ .port = 7, .pin = 1 }; // P701
+    pub const rtd_spi_cipo: Pin = .{ .port = 7, .pin = 0 }; // P700
+    pub const rtd_spi_copi: Pin = .{ .port = 7, .pin = 1 }; // P701
     pub const rtd_spi_sck: Pin = .{ .port = 7, .pin = 2 }; // P702
     pub const rtd_spi_cs_n: Pin = .{ .port = 7, .pin = 3 }; // P703
     pub const rtd_drdy_n: Pin = .{ .port = 7, .pin = 4 }; // P704

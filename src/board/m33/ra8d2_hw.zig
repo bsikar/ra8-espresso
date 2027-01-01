@@ -20,7 +20,7 @@
 //!   - AGT0 (16-bit Async General Purpose Timer): base 0x4022_1000
 //!   - GPT  (32-bit General PWM Timer): base 0x4032_2000 (GPT0 POEG safety, GPT3 B BLDC PWM)
 //!   - ADC_B (12/16-bit SAR ADC): base 0x4033_8000 (AN000 pressure, AN001 Vref, AN002 board NTC)
-//!   - SPI0 (MAX31865 PT1000 RTD): base 0x4035_C000 (Master Mode 1/3, SPSR polling)
+//!   - SPI0 (MAX31865 PT1000 RTD): base 0x4035_C000 (Controller Mode 1/3, SPSR polling)
 //!   - RIIC0/1 (NAU7802 scale / GT911 touch): base 0x4035_E000 / 0x4035_E100
 //!   - GLCDC / DRW (Display & 2D Engine): base 0x4034_2000 / 0x4034_4000
 //!   - PORT (GPIO P0..P14): base 0x4040_0000, stride 0x20 (atomic PCNTR3 POSR/PORR)
@@ -130,8 +130,8 @@ pub const PinBits = struct {
     pub const p5_lcd_blen: u4 = 14; // P514
     pub const p6_lcd_rst_n: u4 = 6; // P606
 
-    pub const p7_rtd_spi_miso: u4 = 0; // P700
-    pub const p7_rtd_spi_mosi: u4 = 1; // P701
+    pub const p7_rtd_spi_cipo: u4 = 0; // P700
+    pub const p7_rtd_spi_copi: u4 = 1; // P701
     pub const p7_rtd_spi_sck: u4 = 2; // P702
     pub const p7_rtd_spi_cs_n: u4 = 3; // P703
     pub const p7_rtd_drdy_n: u4 = 4; // P704
@@ -689,8 +689,8 @@ pub fn mmioPinmuxInitCpu1() void {
     mmioPfsWritePin(1, PinBits.p1_bldc_tach_in, PfsBits.isel_irq | PfsBits.pcr_pullup);
 
     // PORT7: MAX31865 SPI0 (P700..P702), manual active-low CS (P703 HIGH), DRDY_N (P704)
-    mmioPfsWritePin(7, PinBits.p7_rtd_spi_miso, PfsBits.pmr_periph | PfsBits.psel_spi);
-    mmioPfsWritePin(7, PinBits.p7_rtd_spi_mosi, PfsBits.pmr_periph | PfsBits.psel_spi);
+    mmioPfsWritePin(7, PinBits.p7_rtd_spi_cipo, PfsBits.pmr_periph | PfsBits.psel_spi);
+    mmioPfsWritePin(7, PinBits.p7_rtd_spi_copi, PfsBits.pmr_periph | PfsBits.psel_spi);
     mmioPfsWritePin(7, PinBits.p7_rtd_spi_sck, PfsBits.pmr_periph | PfsBits.psel_spi);
     mmioPfsWritePin(7, PinBits.p7_rtd_spi_cs_n, PfsBits.pdr | PfsBits.podr);
     mmioPfsWritePin(7, PinBits.p7_rtd_drdy_n, PfsBits.pcr_pullup);
@@ -1013,7 +1013,7 @@ pub inline fn mmioPortApplyActuators(port1: *volatile PortRegs, out: ac.Actuator
     port1.PCNTR3 = (porr << 16) | posr;
 }
 
-/// Initialize RA8D2 `SPI0` in Master Mode 3 (`CPOL=1, CPHA=1`, 8-bit MSB-first)
+/// Initialize RA8D2 `SPI0` in Controller Mode 3 (`CPOL=1, CPHA=1`, 8-bit MSB-first)
 /// for MAX31865 PT1000 communication and deassert `P703` (`RTD_SPI_CS_N`) HIGH.
 pub fn mmioSpi0Init(spi0: *volatile SpiBRegs, port7: *volatile PortRegs) void {
     spi0.SPCR = 0; // Disable SPE before changing configuration
@@ -1026,7 +1026,7 @@ pub fn mmioSpi0Init(spi0: *volatile SpiBRegs, port7: *volatile PortRegs) void {
     mmioPortSetOutputPin(port7, PinBits.p7_rtd_spi_cs_n, true);
 }
 
-/// Single 8-bit full-duplex transfer on RA8D2 `SPI0` with Master-mode guarantee
+/// Single 8-bit full-duplex transfer on RA8D2 `SPI0` with Controller-mode guarantee
 /// and bounded `SPSR.SPTEF` / `SPSR.SPRF` status polling.
 pub inline fn mmioSpi0TransferByte(spi0: *volatile SpiBRegs, tx: u8) u8 {
     if ((spi0.SPCR & (spi_spcr_mstr | spi_spcr_spe)) != (spi_spcr_mstr | spi_spcr_spe)) {
@@ -1251,7 +1251,7 @@ pub const HardwareOps = struct {
     save_mram_schedule: *const fn (ctx: *anyopaque, rec: rtc.MramScheduleRecord) void,
 };
 
-test "MMIO helpers enforce atomic PORT1 PCNTR3, POEG PIDE/W0C, RTC write, SPI0 Master, MPU, and MRAM NVS ping-pong" {
+test "MMIO helpers enforce atomic PORT1 PCNTR3, POEG PIDE/W0C, RTC write, SPI0 Controller, MPU, and MRAM NVS ping-pong" {
     var poeg = PoegRegs{ .POEGG = 0 };
     mmioPoegInit(&poeg, true);
     try std.testing.expectEqual(poeg_w0c_preserve_mask | poeg_pide_mask | poeg_inv_mask, poeg.POEGG);

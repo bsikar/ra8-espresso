@@ -22,7 +22,7 @@ kind = "custom"
 source = "max31865.zig"
 bus = "spi:spi0"
 mpn = "MAX31865ATP+ (PT1000 Class A RTD)"
-pins = "RTD_SPI_MISO(P700),RTD_SPI_MOSI(P701),RTD_SPI_SCK(P702),RTD_SPI_CS_N(P703),RTD_DRDY_N(P704)"
+pins = "RTD_SPI_CIPO(P700),RTD_SPI_COPI(P701),RTD_SPI_SCK(P702),RTD_SPI_CS_N(P703),RTD_DRDY_N(P704)"
 notes = "4020 Ohm reference resistor, IEC 60751 Callendar-Van Dusen encoding, POR CONFIG=0x00 requiring 0x80->0xC0 init"
 
 [[part]]
@@ -85,7 +85,7 @@ kind = "custom"
 source = "espresso_plant.zig"
 bus = "spi+gpio"
 mpn = "ESP32-C6 Wi-Fi 6 / BLE 5 Coprocessor"
-pins = "C6_SPI_MISO(P601),C6_SPI_MOSI(P602),C6_SPI_SCK(P603),C6_SPI_CS_N(P604),C6_HANDSHAKE(P605),C6_DATA_READY(P607),C6_RESET_N(P608),C6_BOOT_N(P609),C6_UART_TX(P610)"
+pins = "C6_SPI_CIPO(P601),C6_SPI_COPI(P602),C6_SPI_SCK(P603),C6_SPI_CS_N(P604),C6_HANDSHAKE(P605),C6_DATA_READY(P607),C6_RESET_N(P608),C6_BOOT_N(P609),C6_UART_TX(P610)"
 notes = "Wi-Fi HTTP/WS/MQTT/OTA and BLE GATT scale coprocessor interconnect"
 
 [[part]]
