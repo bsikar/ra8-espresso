@@ -252,7 +252,8 @@ test "E2E: Streaming signed dual-chip OTA over /api/ota/{ra8,c6}/{begin,chunk,fi
     try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 401 Unauthorized"));
 
     pipe.reset();
-    const forged_body = try std.fmt.bufPrint(&buf, "{{\"size\":{d},\"version\":4294967295,\"crc32\":{d},\"sha256\":\"{s}\",\"sig\":\"{s}\"}}", .{ good_img.len, good_crc, sha_hex, sig_hex });
+    var forged_buf: [512]u8 = undefined;
+    const forged_body = try std.fmt.bufPrint(&forged_buf, "{{\"size\":{d},\"version\":4294967295,\"crc32\":{d},\"sha256\":\"{s}\",\"sig\":\"{s}\"}}", .{ good_img.len, good_crc, sha_hex, sig_hex });
     const fhdr = try std.fmt.bufPrint(&hdr_buf, "POST /api/ota/ra8/begin HTTP/1.1\r\nHost: e24.local\r\nContent-Type: application/json\r\nX-Espresso-Pin: 6300\r\nContent-Length: {d}\r\n\r\n", .{forged_body.len});
     try pipe.feedRx(fhdr);
     try pipe.feedRx(forged_body);
