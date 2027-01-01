@@ -69,6 +69,23 @@ jobs:
           zig build freestanding --summary all
           ls -lh zig-out/bin/ra8_espresso_cpu0_m85.elf zig-out/bin/ra8_espresso_cpu1_m33.elf
 
+      - name: Validate verify.zon EIL safety contract (RA8CI-502)
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig fmt --check verify.zon
+          python3 - <<'PYEOF'
+          import pathlib, re, sys
+
+          text = pathlib.Path("verify.zon").read_text(encoding="utf-8")
+          scenarios = re.findall(r'\.name\s*=\s*"([^"]+)"', text)
+          if len(scenarios) < 3:
+              sys.exit(f"verify.zon must define at least 3 EIL scenarios, found {len(scenarios)}")
+          if ".safe_state" not in text or ".no_crash = true" not in text:
+              sys.exit("verify.zon missing required .safe_state or .no_crash assertions")
+          print(f"verify.zon EIL contract OK: {len(scenarios)} scenarios ({', '.join(scenarios)})")
+          PYEOF
+
       - name: Run real-ELF dual-core SIL emulator fault soak gate
         shell: bash
         run: |
