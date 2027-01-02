@@ -632,7 +632,7 @@ pub fn mramNvsCommitSchedule(
     @memcpy(aligned_buf[0..raw_bytes.len], raw_bytes);
 
     _ = ra8_hal.flash.open(null);
-    const rc = ra8_hal.flash.writeBlock(target_addr, aligned_buf.ptr, aligned_buf.len, 0);
+    const rc = ra8_hal.flash.writeBlock(target_addr, &aligned_buf, aligned_buf.len, 0);
     return rc == 0;
 }
 

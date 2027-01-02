@@ -238,7 +238,7 @@ pub const GlcdcPanel = struct {
             };
             _ = ra8_hal.glcdc.init(&cfg);
             _ = ra8_hal.glcdc.setClutDoubleBuffered(0, clut.ptr, 256, true);
-            _ = ra8_hal.glcdc.start();
+            _ = ra8_hal.glcdc.start(true);
 
             var pwm_cfg = ra8_hal.gpt.sawCfg(ra8_hal.gpt.Mode.saw_pwm, bl_pwm_period_counts);
             pwm_cfg.auto_start = true;
@@ -325,7 +325,7 @@ pub const DrwAccelAdapter = struct {
     pub fn accel(self: *DrwAccelAdapter) ui.glcdc_drw.DrwAccel {
         return .{
             .ctx = @ptrCast(self),
-            .fillRectFn = &fillRectCb,
+            .fillRect = &fillRectCb,
         };
     }
 };
