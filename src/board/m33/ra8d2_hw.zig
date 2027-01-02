@@ -294,12 +294,12 @@ pub fn initCpu1Pinmux() void {
     _ = ra8_hal.gpio.outputInit(p.solenoid_triac_ctrl.encoded(), 0);
     _ = ra8_hal.gpio.outputInit(p.safety_relay_en.encoded(), 0);
     _ = ra8_hal.gpio.inputInit(p.ac_zerocross_irq.encoded(), 1);
-    _ = ra8_hal.gpio.mpcSetIrq(p.ac_zerocross_irq.encoded(), true);
+    _ = ra8_hal.gpio.mpcSetIrq(p.ac_zerocross_irq.port, p.ac_zerocross_irq.pin);
     _ = ra8_hal.gpio.outputInit(p.wdt_heartbeat_out.encoded(), 0);
     _ = ra8_hal.gpio.inputInit(p.hv_en_sense_in.encoded(), 0);
     _ = ra8_hal.pfs.setPeripheralEx(p.bldc_pwm_out.port, p.bldc_pwm_out.pin, 0x03, .{});
     _ = ra8_hal.gpio.inputInit(p.bldc_tach_in.encoded(), 1);
-    _ = ra8_hal.gpio.mpcSetIrq(p.bldc_tach_in.encoded(), true);
+    _ = ra8_hal.gpio.mpcSetIrq(p.bldc_tach_in.port, p.bldc_tach_in.pin);
 
     _ = ra8_hal.pfs.setPeripheralEx(p.rtd_spi_miso.port, p.rtd_spi_miso.pin, 0x06, .{});
     _ = ra8_hal.pfs.setPeripheralEx(p.rtd_spi_mosi.port, p.rtd_spi_mosi.pin, 0x06, .{});
@@ -502,7 +502,7 @@ pub fn spi0InitMax31865() u8 {
     if (fw_drv_ext.Max31865.init(spi0ExtBus(), rtd_cfg)) |dev| {
         g_max31865 = dev;
         g_max31865.?.configure() catch {};
-        var tx = [2]u8{ fw_drv_ext.max31865.Reg.config_read, 0x00 };
+        var tx = [2]u8{ fw_drv_ext.max31865.Reg.config_rd, 0x00 };
         var rx = [2]u8{ 0, 0 };
         spi0ExtBus().transfer(&tx, &rx) catch return 0;
         return rx[1];
@@ -518,7 +518,7 @@ pub fn spi0ReadMax31865() Max31865Raw {
             return .{
                 .rtd_msb = raw.rtd_msb,
                 .rtd_lsb = raw.rtd_lsb,
-                .fault_reg = raw.fault_status,
+                .fault_reg = raw.fault_reg,
                 .spi_ok = true,
             };
         } else |_| {}
@@ -531,9 +531,19 @@ pub fn rtcInit() void {
     _ = ra8_hal.abi.ra8_rtc_init();
 }
 
+const HalRtcDatetime = extern struct {
+    year: u16 = 2026,
+    month: u8 = 1,
+    day: u8 = 1,
+    weekday: u8 = 0,
+    hour: u8 = 0,
+    minute: u8 = 0,
+    second: u8 = 0,
+};
+
 pub fn rtcReadDatetime() rtc.RtcDatetime {
     if (!is_freestanding) return .{};
-    var dt: ra8_hal.abi.ra8_rtc_datetime_t = std.mem.zeroes(ra8_hal.abi.ra8_rtc_datetime_t);
+    var dt: HalRtcDatetime = std.mem.zeroes(HalRtcDatetime);
     if (ra8_hal.abi.ra8_rtc_get(&dt) != 0) return .{};
     return .{
         .year = dt.year,
@@ -548,7 +558,7 @@ pub fn rtcReadDatetime() rtc.RtcDatetime {
 
 pub fn rtcWriteDatetime(dt: rtc.RtcDatetime) void {
     if (!is_freestanding) return;
-    const hal_dt: ra8_hal.abi.ra8_rtc_datetime_t = .{
+    const hal_dt: HalRtcDatetime = .{
         .year = dt.year,
         .month = dt.month,
         .day = dt.day,
@@ -562,7 +572,7 @@ pub fn rtcWriteDatetime(dt: rtc.RtcDatetime) void {
 
 pub fn rtcProgramAlarm(alarm: rtc.NextAlarm) void {
     if (!is_freestanding) return;
-    const hal_dt: ra8_hal.abi.ra8_rtc_datetime_t = .{
+    const hal_dt: HalRtcDatetime = .{
         .year = 2026,
         .month = 1,
         .day = 1,
@@ -621,7 +631,7 @@ pub fn mramNvsCommitSchedule(
     var aligned_buf: [((@sizeOf(rtc.MramScheduleRecord) + 31) / 32) * 32]u8 align(4) = @splat(0xFF);
     @memcpy(aligned_buf[0..raw_bytes.len], raw_bytes);
 
-    _ = ra8_hal.flash.open();
+    _ = ra8_hal.flash.open(null);
     const rc = ra8_hal.flash.writeBlock(target_addr, aligned_buf.ptr, aligned_buf.len, 0);
     return rc == 0;
 }

@@ -170,14 +170,15 @@ fn systickHandler() callconv(.c) void {
 pub fn ra8_m33_zcd_irq_handler() callconv(.c) void {
     const now_us = readMonotonicUs();
     const hw = BareMetalHw.ops();
-    _ = g_m33_ctrl.onZeroCrossIsr(now_us, hw);
+    const now_ms: u32 = @as(*const volatile u32, &g_uptime_ms).*;
+    _ = g_m33_ctrl.onZeroCrossIsr(now_us, now_ms, hw);
     m33.ra8d2_hw.clearIcuIrFlag(0);
 }
 
 /// NVIC IRQ1: Optional 24 V BLDC pump tachometer capture interrupt on `P113`.
 pub fn ra8_m33_tach_irq_handler() callconv(.c) void {
     const now_us = readMonotonicUs();
-    g_m33_ctrl.onBldcTachIsr(now_us);
+    g_m33_ctrl.onTachPulseIsr(now_us);
     m33.ra8d2_hw.clearIcuIrFlag(1);
 }
 
@@ -228,7 +229,7 @@ fn resetHandler() callconv(.c) noreturn {
             .use_wdt_supervisor = true,
             .safety_cfg = calibrated_safety_cfg,
         }, g_mram_schedule, 0, 1);
-        g_m33_ctrl.attachSharedMemory(&g_m33_ipc);
+        g_m33_ctrl.attachSharedIpcMemory(&g_m33_ipc);
 
         const hw = BareMetalHw.ops();
         g_m33_ctrl.start(hw, &g_m33_ipc.mailbox);

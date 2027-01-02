@@ -113,7 +113,7 @@ pub fn initClocksMstpAndPinmux() void {
     _ = ra8_hal.pfs.setPeripheralEx(p.tp_i2c_sda.port, p.tp_i2c_sda.pin, 0x07, .{ .open_drain = true, .pull_up = true });
     _ = ra8_hal.pfs.setPeripheralEx(p.tp_i2c_scl.port, p.tp_i2c_scl.pin, 0x07, .{ .open_drain = true, .pull_up = true });
     _ = ra8_hal.gpio.inputInit(p.tp_int_n.encoded(), 1);
-    _ = ra8_hal.gpio.mpcSetIrq(p.tp_int_n.encoded(), true);
+    _ = ra8_hal.gpio.mpcSetIrq(p.tp_int_n.port, p.tp_int_n.pin);
 
     // Rotary encoder: P300 ENC_A, P301 ENC_B, P302 ENC_SW_N
     _ = ra8_hal.gpio.inputInit(p.enc_a.encoded(), 1);
@@ -212,7 +212,7 @@ pub const GlcdcPanel = struct {
     swaps_committed: u32 = 0,
     initialized: bool = false,
 
-    pub fn init(self: *GlcdcPanel, timing: ui.framebuffer.PanelTiming, fb_addr: usize, clut: *const [256]u32) void {
+    pub fn init(self: *GlcdcPanel, timing: ui.framebuffer.GlcdcTiming, fb_addr: usize, clut: *const [256]u32) void {
         if (is_freestanding) {
             const rst = board.pinmux.pins.lcd_rst_n.encoded();
             _ = ra8_hal.gpio.write(rst, 0);
@@ -284,11 +284,11 @@ pub const DrwAccelAdapter = struct {
         self.total_pixels = 0;
         if (is_freestanding) {
             const cfg: ra8_hal.drw.Config = .{
-                .fb_addr = @truncate(@intFromPtr(&surf.storage.buffers[0])),
-                .width = ui.framebuffer.width,
-                .height = ui.framebuffer.height,
-                .pitch = ui.framebuffer.width,
+                .framebuffer_addr = @intFromPtr(&surf.storage.buffers[0]),
+                .pitch_px = ui.framebuffer.width,
                 .format = 0, // 8-bit / alpha
+                .enable_caches = true,
+                .enable_buffered_writes = true,
             };
             _ = ra8_hal.drw.init(&cfg);
         }
@@ -299,18 +299,18 @@ pub const DrwAccelAdapter = struct {
         const clamped = rect.clampToScreen();
         if (clamped.isEmpty()) return;
         const surf = self.surf orelse return;
-        const back_idx = surf.backIndex();
         if (is_freestanding) {
             const drw_rect: ra8_hal.drw.Rect = .{
                 .x = @intCast(clamped.x),
                 .y = @intCast(clamped.y),
-                .w = clamped.w,
-                .h = clamped.h,
-                .argb = @backingInt(color),
+                .width_px = clamped.w,
+                .height_px = clamped.h,
+                .color_argb8888 = @backingInt(color),
             };
             _ = ra8_hal.drw.fillRect(&drw_rect);
-            _ = ra8_hal.drw.waitIdle();
+            _ = ra8_hal.drw.waitIdle(10_000);
         } else {
+            const back_idx = surf.backIndex();
             var y: u16 = clamped.y;
             const y_end = clamped.y + clamped.h;
             while (y < y_end) : (y += 1) {
