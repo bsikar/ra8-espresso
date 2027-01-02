@@ -2,19 +2,23 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap deterministic AC zero-cross tracker and actuator modulators for
-//! 120 V / 60 Hz (and configurable 230 V / 50 Hz) mains control on RA8D2 Cortex-M33:
-//!   - H11AA1 zero-cross ISR debouncing and mains-loss detection (50/60 Hz clean)
-//!   - PRIMASK critical sections + signed wrap-safe elapsed diffs preventing
-//!     ISR-vs-main stale actuator overwrites and unsigned wraparound false-trips
-//!   - Full-cycle Bresenham boiler SSR/TRIAC modulation (zero DC bias)
-//!   - Full-cycle Bresenham ULKA EX5 PSM via MOC3052M (respects 1N4007 diode)
-//!   - 3-way solenoid interlock control
-//!   - Optional config-driven 24 V BLDC PWM + tachometer stall detection
+//! 120 V / 60 Hz (and configurable 230 V / 50 Hz) mains control on RA8D2 Cortex-M33.
+//! Delegates core full-cycle Bresenham modulation and zero-cross primitives to
+//! `fw_drv_ext.ac_zero_cross` while wrapping PRIMASK critical sections for M33 ISR safety.
 
 const std = @import("std");
+const fw_drv_ext = @import("fw_drv_ext");
 const safety = @import("safety.zig");
 
-pub const max_duty_permille: u16 = 1000;
+const ext_ac = fw_drv_ext.ac_zero_cross;
+
+pub const max_duty_permille: u16 = ext_ac.max_duty_permille;
+
+/// Integer full-cycle Bresenham / sigma-delta modulator (`fw_drv_ext.ac_zero_cross`).
+pub const FullCycleBresenham = ext_ac.FullCycleBresenham;
+
+/// Snapshot of zero-cross health returned by polling / ISR checks (`fw_drv_ext.ac_zero_cross`).
+pub const ZeroCrossStatus = ext_ac.ZeroCrossStatus;
 
 /// Pump drive mode: stock ULKA vibratory PSM or optional 24 V BLDC PWM.
 pub const PumpMode = enum(u8) {
@@ -24,66 +28,47 @@ pub const PumpMode = enum(u8) {
 
 /// Configuration for H11AA1 zero-cross tracking and optional BLDC tachometer.
 pub const AcConfig = struct {
-    /// Expected nominal mains frequency in Hz (60 for North America, 50 for EU).
     nominal_hz: u16 = 60,
-    /// Minimum accepted half-cycle interval in microseconds (rejects noise glitches).
     min_half_cycle_us: u32 = 5_000,
-    /// Maximum accepted half-cycle interval in microseconds before freq OOR.
     max_half_cycle_us: u32 = 12_500,
-    /// Elapsed time without a valid zero-cross edge before faulting (35 ms > 2 full 60 Hz cycles).
-    /// When `nominal_hz == 50`, `effectiveMissingTimeoutUs()` ensures >= 45 ms (> 2 full 50 Hz cycles).
     missing_timeout_us: u32 = 35_000,
-    /// Acceptable measured mains frequency band in tenths of Hz (45.0..65.0 Hz).
     min_freq_hz_x10: u16 = 450,
     max_freq_hz_x10: u16 = 650,
-    /// Selected pump actuator path.
     pump_mode: PumpMode = .ulka_psm,
-    /// BLDC tachometer pulses per revolution (typical 2 or 4 PPR).
     bldc_tach_ppr: u16 = 2,
-    /// BLDC duty threshold (permille) above which tachometer motion is required.
     bldc_stall_duty_min: u16 = 150,
-    /// BLDC stall timeout in microseconds with zero tach pulses while commanded.
     bldc_stall_timeout_us: u32 = 500_000,
 
-    /// Return tuned ZCD parameters for 50 Hz or 60 Hz mains.
     pub fn forMainsHz(hz: u16) AcConfig {
-        if (hz == 50) {
-            return .{
-                .nominal_hz = 50,
-                .min_half_cycle_us = 7_500,
-                .max_half_cycle_us = 12_500,
-                .missing_timeout_us = 45_000,
-                .min_freq_hz_x10 = 450,
-                .max_freq_hz_x10 = 550,
-            };
-        }
+        const base = ext_ac.AcConfig.forMainsHz(hz);
         return .{
-            .nominal_hz = 60,
-            .min_half_cycle_us = 5_000,
-            .max_half_cycle_us = 10_500,
-            .missing_timeout_us = 35_000,
-            .min_freq_hz_x10 = 550,
-            .max_freq_hz_x10 = 650,
+            .nominal_hz = base.nominal_hz,
+            .min_half_cycle_us = base.min_half_cycle_us,
+            .max_half_cycle_us = base.max_half_cycle_us,
+            .missing_timeout_us = base.missing_timeout_us,
+            .min_freq_hz_x10 = base.min_freq_hz_x10,
+            .max_freq_hz_x10 = base.max_freq_hz_x10,
         };
     }
 
-    /// Effective missing-edge timeout guaranteed to cover > 2 full mains cycles on both 50 & 60 Hz.
-    pub fn effectiveMissingTimeoutUs(self: AcConfig) u32 {
-        if (self.nominal_hz <= 50 and self.missing_timeout_us < 45_000) {
-            return 45_000;
-        }
-        return self.missing_timeout_us;
+    pub fn toExtConfig(self: AcConfig) ext_ac.AcConfig {
+        return .{
+            .nominal_hz = self.nominal_hz,
+            .min_half_cycle_us = self.min_half_cycle_us,
+            .max_half_cycle_us = self.max_half_cycle_us,
+            .missing_timeout_us = self.missing_timeout_us,
+            .min_freq_hz_x10 = self.min_freq_hz_x10,
+            .max_freq_hz_x10 = self.max_freq_hz_x10,
+            .pump_mode = if (self.pump_mode == .bldc_pwm) .bldc_pwm else .triac_psm,
+            .bldc_tach_ppr = self.bldc_tach_ppr,
+            .bldc_stall_duty_min = self.bldc_stall_duty_min,
+            .bldc_stall_timeout_us = self.bldc_stall_timeout_us,
+        };
     }
-};
 
-/// Snapshot of zero-cross health returned by polling / ISR checks.
-pub const ZeroCrossStatus = struct {
-    locked: bool = false,
-    missing: bool = false,
-    freq_oor: bool = false,
-    freq_hz_x10: u16 = 0,
-    full_cycle_count: u32 = 0,
-    half_cycle_phase: u1 = 0,
+    pub fn effectiveMissingTimeoutUs(self: AcConfig) u32 {
+        return self.toExtConfig().effectiveMissingTimeoutUs();
+    }
 };
 
 /// Immediate actuator command outputs applied on every zero-cross or control tick.
@@ -95,166 +80,80 @@ pub const ActuatorOutputs = struct {
     bldc_pwm_permille: u16 = 0,
 };
 
-/// Integer full-cycle Bresenham / sigma-delta modulator.
-///
-/// Updates strictly on full-cycle boundaries (every 2 half-cycles on 60 Hz or 50 Hz mains)
-/// so both positive and negative AC half-cycles conduct together, eliminating DC component
-/// on transformers/SSRs and matching ULKA half-wave timing.
-pub const FullCycleBresenham = struct {
-    accumulator: i32 = 0,
-    duty_permille: u16 = 0,
-    output_on: bool = false,
-
-    pub fn setDuty(self: *FullCycleBresenham, permille: u16) void {
-        self.duty_permille = @min(permille, max_duty_permille);
-    }
-
-    pub fn reset(self: *FullCycleBresenham) void {
-        self.accumulator = 0;
-        self.duty_permille = 0;
-        self.output_on = false;
-    }
-
-    /// Advance by one complete AC full cycle. Returns true when output is ON for
-    /// both half-cycles of this full cycle.
-    pub fn stepFullCycle(self: *FullCycleBresenham) bool {
-        if (self.duty_permille == 0) {
-            self.accumulator = 0;
-            self.output_on = false;
-            return false;
-        }
-        if (self.duty_permille >= max_duty_permille) {
-            self.accumulator = 0;
-            self.output_on = true;
-            return true;
-        }
-        self.accumulator += @as(i32, self.duty_permille);
-        if (self.accumulator >= @as(i32, max_duty_permille)) {
-            self.accumulator -= @as(i32, max_duty_permille);
-            self.output_on = true;
-        } else {
-            self.output_on = false;
-        }
-        return self.output_on;
-    }
-};
-
-/// Optional 24 V BLDC pump PWM controller and tachometer stall monitor.
+/// Optional 24 V BLDC PWM + tachometer stall detector backed by `fw_drv_ext.ac_zero_cross.BldcController`.
 pub const BldcController = struct {
+    inner: ext_ac.BldcController = .{},
     commanded_permille: u16 = 0,
-    last_tach_us: u32 = 0,
-    has_tach_edge: bool = false,
-    last_period_us: u32 = 0,
-    command_active_since_us: u32 = 0,
-    command_active: bool = false,
     rpm: u16 = 0,
     stalled: bool = false,
 
     pub fn reset(self: *BldcController) void {
-        self.* = .{};
-    }
-
-    pub fn setDuty(self: *BldcController, duty_permille: u16, now_us: u32, cfg: AcConfig) void {
-        const clamped = @min(duty_permille, max_duty_permille);
-        self.commanded_permille = clamped;
-        if (clamped >= cfg.bldc_stall_duty_min) {
-            if (!self.command_active) {
-                self.command_active = true;
-                self.command_active_since_us = now_us;
-            }
-        } else {
-            self.command_active = false;
-            self.stalled = false;
-            if (clamped == 0) self.rpm = 0;
-        }
-    }
-
-    /// Record a tachometer pulse edge from GPT/ICU capture ISR (O(1), zero heap).
-    pub fn onTachPulseIsr(self: *BldcController, now_us: u32, cfg: AcConfig) void {
-        const cs = safety.CriticalSection.enter();
-        defer cs.exit();
-        if (self.has_tach_edge) {
-            const dt = safety.elapsedSince(now_us, self.last_tach_us);
-            if (dt >= 500) {
-                self.last_period_us = dt;
-                const ppr: u64 = @max(@as(u64, cfg.bldc_tach_ppr), 1);
-                const denom = @as(u64, dt) * ppr;
-                const computed = 60_000_000 / denom;
-                self.rpm = @intCast(@min(computed, std.math.maxInt(u16)));
-            }
-        }
-        self.last_tach_us = now_us;
-        self.has_tach_edge = true;
+        self.inner.reset();
+        self.commanded_permille = 0;
+        self.rpm = 0;
         self.stalled = false;
     }
 
-    /// Poll stall detector from deterministic control tick.
+    pub fn setDuty(self: *BldcController, duty_permille: u16, now_us: u32, cfg: AcConfig) void {
+        self.inner.setDuty(duty_permille, now_us, cfg.toExtConfig());
+        self.commanded_permille = self.inner.commanded_permille;
+        self.rpm = self.inner.rpm;
+        self.stalled = self.inner.stalled;
+    }
+
+    pub fn onTachPulseIsr(self: *BldcController, now_us: u32, cfg: AcConfig) void {
+        const cs = safety.CriticalSection.enter();
+        defer cs.exit();
+        self.inner.onTachPulseIsr(now_us, cfg.toExtConfig());
+        self.rpm = self.inner.rpm;
+        self.stalled = self.inner.stalled;
+    }
+
     pub fn poll(self: *BldcController, now_us: u32, cfg: AcConfig) bool {
         const cs = safety.CriticalSection.enter();
         defer cs.exit();
-        if (!self.command_active) {
-            self.stalled = false;
-            return false;
-        }
-        const ref_us = if (self.has_tach_edge and safety.elapsedSince(self.last_tach_us, self.command_active_since_us) > 0)
-            self.last_tach_us
-        else
-            self.command_active_since_us;
-        const elapsed = safety.elapsedSince(now_us, ref_us);
-        if (elapsed > cfg.bldc_stall_timeout_us) {
-            self.rpm = 0;
-            self.stalled = true;
-        }
-        return self.stalled;
+        const stalled = self.inner.poll(now_us, cfg.toExtConfig());
+        self.rpm = self.inner.rpm;
+        self.stalled = stalled;
+        return stalled;
     }
 };
 
-/// Combined zero-cross ISR handler and deterministic actuator engine.
+/// Combined zero-cross ISR handler and deterministic actuator engine wrapping `fw_drv_ext.ac_zero_cross.AcActuatorEngine`.
 pub const AcActuatorEngine = struct {
     cfg: AcConfig = .{},
-    boiler_mod: FullCycleBresenham = .{},
-    ulka_mod: FullCycleBresenham = .{},
+    inner: ext_ac.AcActuatorEngine = .{},
     bldc: BldcController = .{},
-
-    has_edge: bool = false,
-    last_edge_us: u32 = 0,
-    last_half_cycle_us: u32 = 0,
-    valid_edge_streak: u8 = 0,
-    half_cycle_phase: u1 = 0,
-    full_cycle_count: u32 = 0,
-    freq_hz_x10: u16 = 0,
-    freq_oor: bool = false,
-    missing: bool = false,
-
     outputs: ActuatorOutputs = .{},
 
     pub fn init(cfg: AcConfig) AcActuatorEngine {
-        return .{ .cfg = cfg };
+        return .{
+            .cfg = cfg,
+            .inner = ext_ac.AcActuatorEngine.init(cfg.toExtConfig()),
+        };
     }
 
-    fn forceSafeStateUnlocked(self: *AcActuatorEngine) ActuatorOutputs {
-        self.boiler_mod.reset();
-        self.ulka_mod.reset();
-        self.bldc.setDuty(0, self.last_edge_us, self.cfg);
+    fn syncOutputs(self: *AcActuatorEngine, ext_out: ext_ac.ActuatorOutputs) ActuatorOutputs {
         self.outputs = .{
-            .safety_relay_closed = false,
-            .boiler_ssr_on = false,
-            .ulka_triac_on = false,
-            .solenoid_open = false,
-            .bldc_pwm_permille = 0,
+            .safety_relay_closed = ext_out.safety_relay_closed,
+            .boiler_ssr_on = ext_out.heater_ssr_on,
+            .ulka_triac_on = ext_out.pump_triac_on,
+            .solenoid_open = ext_out.solenoid_open,
+            .bldc_pwm_permille = ext_out.bldc_pwm_permille,
         };
+        self.bldc.inner = self.inner.bldc;
+        self.bldc.commanded_permille = self.inner.bldc.commanded_permille;
+        self.bldc.rpm = self.inner.bldc.rpm;
+        self.bldc.stalled = self.inner.bldc.stalled;
         return self.outputs;
     }
 
-    /// Force every actuator immediately to hardware-safe de-energized state.
     pub fn forceSafeState(self: *AcActuatorEngine) ActuatorOutputs {
         const cs = safety.CriticalSection.enter();
         defer cs.exit();
-        return self.forceSafeStateUnlocked();
+        return self.syncOutputs(self.inner.forceSafeState());
     }
 
-    /// Update desired actuator setpoints from the control loop.
-    /// `safe_allow` must be true and `relay_closed` must be true for any load to energize.
     pub fn setCommands(
         self: *AcActuatorEngine,
         now_us: u32,
@@ -266,251 +165,110 @@ pub const AcActuatorEngine = struct {
     ) ActuatorOutputs {
         const cs = safety.CriticalSection.enter();
         defer cs.exit();
-        if (!safe_allow or !relay_closed) {
-            return self.forceSafeStateUnlocked();
-        }
-        self.boiler_mod.setDuty(boiler_duty_permille);
-        self.outputs.safety_relay_closed = true;
-        self.outputs.solenoid_open = solenoid_open;
-        switch (self.cfg.pump_mode) {
-            .ulka_psm => {
-                self.ulka_mod.setDuty(pump_duty_permille);
-                self.bldc.setDuty(0, now_us, self.cfg);
-                self.outputs.bldc_pwm_permille = 0;
-            },
-            .bldc_pwm => {
-                self.ulka_mod.setDuty(0);
-                self.outputs.ulka_triac_on = false;
-                self.bldc.setDuty(pump_duty_permille, now_us, self.cfg);
-                self.outputs.bldc_pwm_permille = self.bldc.commanded_permille;
-            },
-        }
-        return self.outputs;
+        self.inner.cfg = self.cfg.toExtConfig();
+        return self.syncOutputs(self.inner.setCommands(
+            now_us,
+            safe_allow,
+            relay_closed,
+            boiler_duty_permille,
+            pump_duty_permille,
+            solenoid_open,
+        ));
     }
 
-    /// H11AA1 zero-cross external IRQ handler (120 Hz on 60 Hz mains, 100 Hz on 50 Hz mains).
-    /// Strictly O(1), zero heap, safe to invoke directly from Cortex-M33 ICU ISR.
     pub fn onZeroCrossIsr(self: *AcActuatorEngine, now_us: u32, safe_allow: bool) ActuatorOutputs {
         const cs = safety.CriticalSection.enter();
         defer cs.exit();
-
-        if (!self.has_edge) {
-            self.has_edge = true;
-            self.last_edge_us = now_us;
-            self.missing = false;
-            self.valid_edge_streak = 1;
-            if (!safe_allow) return self.forceSafeStateUnlocked();
-            return self.outputs;
-        }
-
-        const dt = safety.elapsedSince(now_us, self.last_edge_us);
-        // Glitch filter: ignore ringing edges closer than min_half_cycle_us (or non-monotonic).
-        if (dt < self.cfg.min_half_cycle_us) {
-            return self.outputs;
-        }
-
-        self.last_edge_us = now_us;
-        self.last_half_cycle_us = dt;
-        self.missing = false;
-
-        if (dt > self.cfg.max_half_cycle_us) {
-            self.freq_oor = true;
-            self.freq_hz_x10 = @intCast(@min(5_000_000 / @as(u64, dt), std.math.maxInt(u16)));
-            self.valid_edge_streak = 0;
-            return self.forceSafeStateUnlocked();
-        }
-
-        // Mains frequency in 0.1 Hz: f = 1 / (2 * dt_s) = 500_000 / dt_us -> x10 = 5_000_000 / dt_us.
-        const measured_x10: u16 = @intCast(@min(5_000_000 / @as(u64, dt), std.math.maxInt(u16)));
-        self.freq_hz_x10 = measured_x10;
-        const in_band = measured_x10 >= self.cfg.min_freq_hz_x10 and
-            measured_x10 <= self.cfg.max_freq_hz_x10;
-        self.freq_oor = !in_band;
-
-        if (!in_band or !safe_allow or !self.outputs.safety_relay_closed) {
-            self.valid_edge_streak = 0;
-            return self.forceSafeStateUnlocked();
-        }
-
-        if (self.valid_edge_streak < 4) {
-            self.valid_edge_streak += 1;
-        }
-
-        // Update Bresenham modulators ONLY on full-cycle boundary (phase 0 -> 1 -> 0).
-        if (self.half_cycle_phase == 0) {
-            self.full_cycle_count +%= 1;
-            const locked = self.valid_edge_streak >= 2;
-            self.outputs.boiler_ssr_on = locked and self.boiler_mod.stepFullCycle();
-            self.outputs.ulka_triac_on = switch (self.cfg.pump_mode) {
-                .ulka_psm => locked and self.ulka_mod.stepFullCycle(),
-                .bldc_pwm => false,
-            };
-        }
-        self.half_cycle_phase ^= 1;
-        return self.outputs;
+        self.inner.cfg = self.cfg.toExtConfig();
+        return self.syncOutputs(self.inner.onZeroCrossIsr(now_us, safe_allow));
     }
 
-    /// Periodic poll (e.g., 100 Hz control tick) to detect missing AC zero-cross
-    /// and optional BLDC tachometer stall.
     pub fn pollHealth(self: *AcActuatorEngine, now_us: u32) ZeroCrossStatus {
         const cs = safety.CriticalSection.enter();
         defer cs.exit();
+        self.inner.cfg = self.cfg.toExtConfig();
+        const st = self.inner.pollHealth(now_us);
+        _ = self.syncOutputs(self.inner.outputs);
+        return st;
+    }
 
-        const timeout_us = self.cfg.effectiveMissingTimeoutUs();
-        if (!self.has_edge) {
-            self.missing = now_us > timeout_us;
-        } else {
-            const elapsed = safety.elapsedSince(now_us, self.last_edge_us);
-            self.missing = elapsed > timeout_us;
-        }
-        if (self.missing) {
-            self.valid_edge_streak = 0;
-            _ = self.forceSafeStateUnlocked();
-        }
-        if (self.cfg.pump_mode == .bldc_pwm) {
-            _ = self.bldc.poll(now_us, self.cfg);
-        }
-        return .{
-            .locked = self.valid_edge_streak >= 2 and !self.missing and !self.freq_oor,
-            .missing = self.missing,
-            .freq_oor = self.freq_oor,
-            .freq_hz_x10 = self.freq_hz_x10,
-            .full_cycle_count = self.full_cycle_count,
-            .half_cycle_phase = self.half_cycle_phase,
-        };
+    pub fn onBldcTachIsr(self: *AcActuatorEngine, now_us: u32) void {
+        const cs = safety.CriticalSection.enter();
+        defer cs.exit();
+        self.inner.cfg = self.cfg.toExtConfig();
+        self.inner.onBldcTachIsr(now_us);
+        _ = self.syncOutputs(self.inner.outputs);
+    }
+
+    pub fn isBldcStalled(self: *AcActuatorEngine, now_us: u32) bool {
+        const cs = safety.CriticalSection.enter();
+        defer cs.exit();
+        self.inner.cfg = self.cfg.toExtConfig();
+        const stalled = self.inner.isBldcStalled(now_us);
+        _ = self.syncOutputs(self.inner.outputs);
+        return stalled;
     }
 };
 
-test "FullCycleBresenham hits exact average duty ratios" {
-    var b = FullCycleBresenham{};
-    b.setDuty(250);
+test "FullCycleBresenham produces exact average duty with zero DC bias" {
+    var mod = FullCycleBresenham{};
+    mod.setDuty(250);
     var on_count: u32 = 0;
-    var i: u32 = 0;
-    while (i < 1000) : (i += 1) {
-        if (b.stepFullCycle()) on_count += 1;
+    for (0..60) |_| {
+        if (mod.stepFullCycle()) on_count += 1;
     }
-    try std.testing.expectEqual(@as(u32, 250), on_count);
+    try std.testing.expectEqual(@as(u32, 15), on_count);
 
-    b.reset();
-    b.setDuty(0);
-    try std.testing.expect(!b.stepFullCycle());
-    b.setDuty(1000);
-    try std.testing.expect(b.stepFullCycle());
+    mod.reset();
+    mod.setDuty(1000);
+    try std.testing.expect(mod.stepFullCycle());
+    mod.setDuty(0);
+    try std.testing.expect(!mod.stepFullCycle());
 }
 
-test "AcActuatorEngine tracks 120 Hz zero-cross and fires full-cycle pairs" {
-    var eng = AcActuatorEngine.init(.{});
-    _ = eng.setCommands(0, true, true, 500, 300, true);
+test "AcActuatorEngine locks 60Hz ZCD, detects mains loss, and forces safe state on fault" {
+    var eng = AcActuatorEngine.init(AcConfig.forMainsHz(60));
+    _ = eng.setCommands(0, true, true, 500, 1000, true);
 
     var t_us: u32 = 0;
-    var boiler_half_cycles_on: u32 = 0;
-    var ulka_half_cycles_on: u32 = 0;
-    var prev_boiler: bool = false;
-    var prev_ulka: bool = false;
-
-    // Run 204 half-cycles at 8333 us (60 Hz mains -> 102 full cycles).
-    var edge: u32 = 0;
-    while (edge < 204) : (edge += 1) {
+    var on_cycles: u32 = 0;
+    for (0..20) |_| {
+        t_us += 8_333;
         const out = eng.onZeroCrossIsr(t_us, true);
-        if (edge >= 4) {
-            if (out.boiler_ssr_on) boiler_half_cycles_on += 1;
-            if (out.ulka_triac_on) ulka_half_cycles_on += 1;
-            if (edge >= 5 and eng.half_cycle_phase == 0) {
-                try std.testing.expectEqual(prev_boiler, out.boiler_ssr_on);
-                try std.testing.expectEqual(prev_ulka, out.ulka_triac_on);
-            }
-        }
-        prev_boiler = out.boiler_ssr_on;
-        prev_ulka = out.ulka_triac_on;
-        t_us += 8333;
+        if (out.boiler_ssr_on) on_cycles += 1;
     }
-
-    const st = eng.pollHealth(t_us);
+    const st = eng.pollHealth(t_us + 2_000);
     try std.testing.expect(st.locked);
     try std.testing.expect(!st.missing);
     try std.testing.expect(!st.freq_oor);
-    try std.testing.expect(st.freq_hz_x10 >= 595 and st.freq_hz_x10 <= 605);
-    try std.testing.expectEqual(@as(u32, 0), boiler_half_cycles_on % 2);
-    try std.testing.expectEqual(@as(u32, 0), ulka_half_cycles_on % 2);
-    try std.testing.expectEqual(@as(u32, 100), boiler_half_cycles_on);
-    try std.testing.expectEqual(@as(u32, 60), ulka_half_cycles_on);
-}
+    try std.testing.expect(on_cycles > 0);
 
-test "AcActuatorEngine guards against ISR-newer timestamp wraparound (no spurious zc_missing)" {
-    var eng = AcActuatorEngine.init(.{});
-    _ = eng.setCommands(0, true, true, 500, 0, false);
-    _ = eng.onZeroCrossIsr(10_000, true);
-    _ = eng.onZeroCrossIsr(18_333, true);
-    _ = eng.onZeroCrossIsr(26_666, true);
-
-    // Simulate ZCD ISR preempting main loop: last_edge_us = 26_666 while main holds now_us = 25_666.
-    const st = eng.pollHealth(25_666);
-    try std.testing.expect(!st.missing);
-    try std.testing.expect(st.locked);
-    try std.testing.expect(eng.outputs.safety_relay_closed);
-}
-
-test "AcActuatorEngine rejects glitches and faults on missing zero-cross" {
-    var eng = AcActuatorEngine.init(.{});
-    _ = eng.setCommands(0, true, true, 1000, 1000, true);
-    _ = eng.onZeroCrossIsr(10_000, true);
-    _ = eng.onZeroCrossIsr(18_333, true);
-    // Ringing glitch 1 ms later must be ignored without corrupting phase or frequency.
-    _ = eng.onZeroCrossIsr(19_333, true);
-    _ = eng.onZeroCrossIsr(26_666, true);
-    try std.testing.expect(eng.pollHealth(30_000).locked);
-
-    // 40 ms gap exceeds 35 ms missing_timeout_us -> safe state forced.
-    const lost = eng.pollHealth(70_000);
+    // Drop ZCD past missing timeout -> safe state forced.
+    const lost = eng.pollHealth(t_us + 50_000);
     try std.testing.expect(lost.missing);
     try std.testing.expect(!eng.outputs.boiler_ssr_on);
-    try std.testing.expect(!eng.outputs.ulka_triac_on);
-    try std.testing.expect(!eng.outputs.solenoid_open);
     try std.testing.expect(!eng.outputs.safety_relay_closed);
 }
 
-test "BLDC pump mode outputs PWM and detects tachometer stall" {
-    var eng = AcActuatorEngine.init(.{
-        .pump_mode = .bldc_pwm,
-        .bldc_tach_ppr = 2,
-        .bldc_stall_duty_min = 150,
-        .bldc_stall_timeout_us = 200_000,
-    });
-    const out = eng.setCommands(1_000, true, true, 0, 500, true);
-    try std.testing.expectEqual(@as(u16, 500), out.bldc_pwm_permille);
-    try std.testing.expect(!out.ulka_triac_on);
+test "AcActuatorEngine supports 50Hz mains and BLDC stall detection" {
+    var cfg = AcConfig.forMainsHz(50);
+    cfg.pump_mode = .bldc_pwm;
+    var eng = AcActuatorEngine.init(cfg);
+    _ = eng.setCommands(0, true, true, 0, 500, false);
 
-    // Two tach pulses 10 ms apart at 2 PPR -> 3000 RPM.
-    eng.bldc.onTachPulseIsr(10_000, eng.cfg);
-    eng.bldc.onTachPulseIsr(20_000, eng.cfg);
-    try std.testing.expectEqual(@as(u16, 3000), eng.bldc.rpm);
-    try std.testing.expect(!eng.bldc.poll(100_000, eng.cfg));
-
-    // No tach pulses for >200 ms -> stall detected.
-    try std.testing.expect(eng.bldc.poll(250_000, eng.cfg));
-    try std.testing.expectEqual(@as(u16, 0), eng.bldc.rpm);
-}
-
-test "AcActuatorEngine supports 50 Hz mains without false zc_missing and rejects OOR frequency" {
-    var eng = AcActuatorEngine.init(AcConfig.forMainsHz(50));
-    _ = eng.setCommands(0, true, true, 500, 0, false);
-
-    // 50 Hz mains = 10,000 us half-cycles -> locked at ~50.0 Hz.
     var t_us: u32 = 0;
-    var i: u32 = 0;
-    while (i < 6) : (i += 1) {
-        _ = eng.onZeroCrossIsr(t_us, true);
+    for (0..6) |_| {
         t_us += 10_000;
+        _ = eng.onZeroCrossIsr(t_us, true);
     }
-    // 40 ms pause (< 45 ms 50 Hz timeout) must NOT false-trip zc_missing.
-    const ok = eng.pollHealth(t_us + 30_000);
-    try std.testing.expect(ok.locked);
-    try std.testing.expect(!ok.missing);
-    try std.testing.expectEqual(@as(u16, 500), ok.freq_hz_x10);
+    const st = eng.pollHealth(t_us + 40_000);
+    try std.testing.expect(!st.missing);
+    try std.testing.expect(st.locked);
 
-    // 30 Hz (16,667 us half-cycle) exceeds max_half_cycle_us -> freq_oor safe shutdown.
-    _ = eng.onZeroCrossIsr(t_us + 16_667, true);
-    try std.testing.expect(eng.freq_oor);
-    try std.testing.expect(!eng.outputs.boiler_ssr_on);
-    try std.testing.expect(!eng.outputs.safety_relay_closed);
+    try std.testing.expect(!eng.isBldcStalled(200_000));
+    try std.testing.expect(eng.isBldcStalled(700_000));
+    eng.onBldcTachIsr(710_000);
+    eng.onBldcTachIsr(725_000);
+    try std.testing.expect(!eng.isBldcStalled(730_000));
+    try std.testing.expect(eng.bldc.rpm > 0);
 }

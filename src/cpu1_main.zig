@@ -2,17 +2,8 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! RA8D2 CPU1 (Cortex-M33 @ 250 MHz) zero-heap freestanding safety & AC-control core.
-//! Physically isolated from Cortex-M85 UI/networking; owns:
-//!   - ARMv8-M FPU (`CPACR`), `VTOR`, `MSPLIM`, `MSTPCR` ungating, and `PFS` pinmux
-//!   - Atomic `PORT1.PCNTR3` (POSR/PORR) actuator & WDI updates + PRIMASK ISR locking
-//!   - H11AA1 120 Hz zero-cross NVIC IRQ0 (`P105`) with hardware sub-ms microsecond clock
-//!   - MAX31865 PT1000 RTD (`SPI0` Controller Mode 3 + `0x80 -> 0xC2` POR init) & `ADC_B`
-//!     calibrated pressure (`AN000`), `VREF_5V_DIV` (`AN001`), and `BOARD_NTC` (`AN002`)
-//!   - Dry-contact Brew/Steam/Power switches with IEC 60335-1 OFF->ON edge-arming
-//!   - VBATT 32.768 kHz RTC init/read/write + ping-pong `MRAM_NVS` wake schedule persistence
-//!   - Hard 60 s shot timeout, calibrated 1.10 kg brass dry-fire latch, M85 fallback
-//!   - `POEG0` (`PIDE` on `P100/GTETRGA`) + `GPT0`/`GPT3 B` + `IWDT` + `WDT1` + `TPS3823`
-//!   - Lock-free shared-SRAM IPC mailbox at `SRAM_IPC` (`0x2218_0000`)
+//! Built exclusively on `ra8_hal`, `fw_arch_armv8m`, `fw_drv_ext`, and `fw_wdt_supervisor`
+//! with ZERO raw `@ptrFromInt` accesses.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -43,6 +34,9 @@ pub const calibrated_safety_cfg: m33.safety.SafetyConfig = .{
 /// Lock-free M33 <-> M85 shared-SRAM IPC region (`0x2218_0000`: mailbox + scale bridge + ActiveProfileSlot).
 var g_m33_ipc: m33.profile_program.SharedIpcMemory = .{};
 
+/// Ping-pong Code-MRAM NVS slots placed in `.mram_nvs` (`0x020F_C000`, zero `@ptrFromInt`).
+var g_mram_nvs_slots: [2]m33.rtc_schedule.MramScheduleRecord = .{ .{}, .{} };
+
 /// Zero-heap static M33 safety controller instance.
 var g_m33_ctrl: m33.EspressoM33Controller = .{};
 
@@ -66,8 +60,7 @@ pub var g_diag_rtd_cfg_readback: u8 = 0;
 
 fn readMonotonicUs() u32 {
     if (is_freestanding) {
-        const st: *const volatile m33.ra8d2_hw.SysTickRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.systick);
-        const raw_us = m33.ra8d2_hw.mmioReadMonotonicUs(&g_uptime_ms, st);
+        const raw_us = m33.ra8d2_hw.readMonotonicUs(&g_uptime_ms, m33.ra8d2_hw.m33_systick_1ms_reload);
         const prev_ptr: *volatile u32 = &g_last_mono_us;
         const prev = prev_ptr.*;
         const delta: i32 = @bitCast(raw_us -% prev);
@@ -82,98 +75,53 @@ fn readMonotonicUs() u32 {
 
 const BareMetalHw = struct {
     fn readMax31865(_: *anyopaque) m33.ra8d2_hw.Max31865Raw {
-        if (is_freestanding) {
-            const spi0: *volatile m33.ra8d2_hw.SpiBRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.spi0);
-            const port7: *volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port7);
-            return m33.ra8d2_hw.mmioSpi0ReadMax31865(spi0, port7);
-        }
-        // Host unit test fallback: safe fault-flagged default prevents blind heating.
-        return .{ .rtd_msb = 0xFF, .rtd_lsb = 0xFE, .fault_reg = m33.sensors.Max31865FaultBits.rtd_high_thresh, .spi_ok = false };
+        return m33.ra8d2_hw.spi0ReadMax31865();
     }
 
     fn readPressureAdc(_: *anyopaque) u16 {
-        if (is_freestanding) {
-            return m33.ra8d2_hw.mmioAdcBScanPressure(m33.ra8d2_hw.Ra8d2Base.adc_b);
-        }
-        return 0;
+        return m33.ra8d2_hw.adcBReadChannel(0);
     }
 
     fn readSwitches(_: *anyopaque) m33.switches.RawSwitchLevels {
-        if (is_freestanding) {
-            const port0: *const volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port0);
-            return m33.ra8d2_hw.mmioPortReadSwitches(port0);
-        }
-        return .{ .power = false, .brew = false, .steam = false };
+        return m33.ra8d2_hw.portReadSwitches();
     }
 
     fn applyActuators(_: *anyopaque, out: m33.ac_zero_cross.ActuatorOutputs) void {
         const ptr: *volatile m33.ac_zero_cross.ActuatorOutputs = &g_last_outputs;
         ptr.* = out;
-        if (is_freestanding) {
-            const port1: *volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port1);
-            m33.ra8d2_hw.mmioPortApplyActuators(port1, out);
-            m33.ra8d2_hw.mmioGpt3SetBldcDuty(m33.ra8d2_hw.Ra8d2Base.gpt, out.bldc_pwm_permille);
-        }
+        m33.ra8d2_hw.portApplyActuators(out);
+        m33.ra8d2_hw.gpt3SetBldcDuty(out.bldc_pwm_permille);
     }
 
     fn refreshIwdt(_: *anyopaque) void {
-        if (is_freestanding) {
-            const iwdt: *volatile m33.ra8d2_hw.IwdtRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.iwdt);
-            const wdt1: *volatile m33.ra8d2_hw.Wdt1Regs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.wdt1);
-            m33.ra8d2_hw.mmioIwdtRefresh(iwdt);
-            m33.ra8d2_hw.mmioWdt1Refresh(wdt1);
-        }
+        m33.ra8d2_hw.watchdogsRefresh();
     }
 
     fn strobeTps3823Wdi(_: *anyopaque) void {
-        if (is_freestanding) {
-            const port1: *volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port1);
-            m33.ra8d2_hw.mmioPortToggleOutputPin(port1, m33.ra8d2_hw.PinBits.p1_wdt_heartbeat_out);
-        }
+        m33.ra8d2_hw.portToggleWdi();
     }
 
     fn setPoegShutoff(_: *anyopaque, shutoff: bool) void {
-        if (is_freestanding) {
-            const poeg: *volatile m33.ra8d2_hw.PoegRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.poeg0);
-            if (shutoff) {
-                m33.ra8d2_hw.mmioPoegAssertShutoff(poeg);
-            } else {
-                m33.ra8d2_hw.mmioPoegClearShutoff(poeg);
-            }
-        }
+        m33.ra8d2_hw.poeg0SetShutoff(shutoff);
     }
 
     fn readRtc(_: *anyopaque) m33.rtc_schedule.RtcDatetime {
-        if (is_freestanding) {
-            const rtc_regs: *const volatile m33.ra8d2_hw.RtcRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.rtc_base);
-            return m33.ra8d2_hw.mmioRtcReadDatetime(rtc_regs);
-        }
-        return .{};
+        return m33.ra8d2_hw.rtcReadDatetime();
     }
 
     fn writeRtc(_: *anyopaque, dt: m33.rtc_schedule.RtcDatetime) void {
-        if (is_freestanding) {
-            const rtc_regs: *volatile m33.ra8d2_hw.RtcRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.rtc_base);
-            m33.ra8d2_hw.mmioRtcWriteDatetime(rtc_regs, dt);
-        }
+        m33.ra8d2_hw.rtcWriteDatetime(dt);
     }
 
     fn programRtcAlarm(_: *anyopaque, alarm: ?m33.rtc_schedule.NextAlarm) void {
-        if (is_freestanding) {
-            if (alarm) |a| {
-                const rtc_regs: *volatile m33.ra8d2_hw.RtcRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.rtc_base);
-                m33.ra8d2_hw.mmioRtcProgramAlarm(rtc_regs, a);
-            }
+        if (alarm) |a| {
+            m33.ra8d2_hw.rtcProgramAlarm(a);
         }
     }
 
     fn saveMramSchedule(_: *anyopaque, rec: m33.rtc_schedule.MramScheduleRecord) void {
         g_mram_schedule = rec;
-        if (is_freestanding) {
-            const slot_a: *volatile m33.rtc_schedule.MramScheduleRecord = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.mram_nvs_slot_a);
-            const slot_b: *volatile m33.rtc_schedule.MramScheduleRecord = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.mram_nvs_slot_b);
-            _ = m33.ra8d2_hw.mramNvsCommitSchedule(m33.ra8d2_hw.Ra8d2Base.mrms_code, slot_a, slot_b, rec);
-        }
+        _ = m33.ra8d2_hw.mramNvsCommitSchedule(&g_mram_nvs_slots[0], &g_mram_nvs_slots[1], rec);
     }
 
     fn ops() m33.ra8d2_hw.HardwareOps {
@@ -194,21 +142,15 @@ const BareMetalHw = struct {
     }
 };
 
-/// Hard safety fault trap for all Cortex-M33 CPU exceptions (NMI/HardFault/BusFault/
-/// MemManage/UsageFault/SecureFault):
-///   1. Immediately masks all interrupts (`cpsid i`)
-///   2. Atomically clears all mains actuator outputs (`PORT1.PCNTR3` PORR on `P101..P104`)
-///   3. Zeros `GPT3 B` BLDC PWM and asserts `POEG0.SSF`
-///   4. Halts in `wfi` so external `TPS3823` and `IWDT` unconditionally drop `HV_EN`.
+/// Hard safety fault trap for all Cortex-M33 CPU exceptions:
+/// masks interrupts, clears all mains actuators, zeros BLDC PWM, asserts POEG0 shutoff,
+/// and halts so external TPS3823 and IWDT unconditionally drop HV_EN.
 fn faultLoop() callconv(.c) noreturn {
     if (is_freestanding) {
         asm volatile ("cpsid i" ::: .{ .memory = true });
-        const port1: *volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port1);
-        m33.ra8d2_hw.mmioPortClearAllActuators(port1);
-        m33.ra8d2_hw.mmioGpt3SetBldcDuty(m33.ra8d2_hw.Ra8d2Base.gpt, 0);
-        const poeg: *volatile m33.ra8d2_hw.PoegRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.poeg0);
-        m33.ra8d2_hw.mmioPoegAssertShutoff(poeg);
-        m33.ra8d2_hw.dsb();
+        m33.ra8d2_hw.portClearAllActuators();
+        m33.ra8d2_hw.gpt3SetBldcDuty(0);
+        m33.ra8d2_hw.poeg0SetShutoff(true);
     }
     while (true) {
         if (is_freestanding) {
@@ -224,95 +166,75 @@ fn systickHandler() callconv(.c) void {
     ptr.* = ptr.* +% 1;
 }
 
-/// Exported H11AA1 120 Hz zero-cross external IRQ0 handler (NVIC slot 0, O(1), zero heap).
-pub export fn ra8_m33_zcd_irq_handler() callconv(.c) void {
-    m33.ra8d2_hw.mmioIcuClearIrFlag(0);
-    const now_ms: u32 = @as(*const volatile u32, &g_uptime_ms).*;
-    const now_us: u32 = readMonotonicUs();
-    _ = g_m33_ctrl.onZeroCrossIsr(now_us, now_ms, BareMetalHw.ops());
+/// NVIC IRQ0: H11AA1 120 Hz zero-cross external interrupt on `P105/IRQ0`.
+pub fn ra8_m33_zcd_irq_handler() callconv(.c) void {
+    const now_us = readMonotonicUs();
+    const hw = BareMetalHw.ops();
+    _ = g_m33_ctrl.onZeroCrossIsr(now_us, hw);
+    m33.ra8d2_hw.clearIcuIrFlag(0);
 }
 
-/// Exported BLDC pump tachometer pulse capture IRQ handler (NVIC slot 1, `P113`).
-pub export fn ra8_m33_tach_irq_handler() callconv(.c) void {
-    m33.ra8d2_hw.mmioIcuClearIrFlag(1);
-    g_m33_ctrl.onTachPulseIsr(readMonotonicUs());
+/// NVIC IRQ1: Optional 24 V BLDC pump tachometer capture interrupt on `P113`.
+pub fn ra8_m33_tach_irq_handler() callconv(.c) void {
+    const now_us = readMonotonicUs();
+    g_m33_ctrl.onBldcTachIsr(now_us);
+    m33.ra8d2_hw.clearIcuIrFlag(1);
 }
 
 fn resetHandler() callconv(.c) noreturn {
     if (is_freestanding) {
-        asm volatile ("cpsid i" ::: .{ .memory = true });
-        const port1: *volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port1);
-        m33.ra8d2_hw.mmioPortConfigureOutputs(port1, m33.ra8d2_hw.port1_output_pdr_mask);
-        m33.ra8d2_hw.mmioPortClearAllActuators(port1);
+        m33.ra8d2_hw.enableFpu();
+        m33.ra8d2_hw.setMspLim(@intFromPtr(&_stack_limit));
+        m33.ra8d2_hw.setVtor(@intFromPtr(&g_cpu1_vectors));
 
-        m33.ra8d2_hw.mmioEnableFpu();
-        m33.ra8d2_hw.mmioSetMspLim(@intFromPtr(&_stack_limit));
-        m33.ra8d2_hw.mmioSetVtor(@intFromPtr(&g_cpu1_vectors));
+        // Copy `.data` from MRAM_CPU1 into SRAM_CPU1.
+        var data_dst: [*]volatile u32 = @ptrCast(&g_ra8_cpu1_data_start);
+        const data_end: [*]volatile u32 = @ptrCast(&g_ra8_cpu1_data_end);
+        var data_src: [*]const u32 = @ptrCast(&g_ra8_cpu1_data_load);
+        while (@intFromPtr(data_dst) < @intFromPtr(data_end)) : ({
+            data_dst += 1;
+            data_src += 1;
+        }) {
+            data_dst[0] = data_src[0];
+        }
 
+        // Zero `.bss` in SRAM_CPU1.
         var bss_ptr: [*]volatile u32 = @ptrCast(&g_ra8_cpu1_bss_start);
         const bss_end: [*]volatile u32 = @ptrCast(&g_ra8_cpu1_bss_end);
         while (@intFromPtr(bss_ptr) < @intFromPtr(bss_end)) : (bss_ptr += 1) {
             bss_ptr[0] = 0;
         }
-        var data_ptr: [*]volatile u32 = @ptrCast(&g_ra8_cpu1_data_start);
-        const data_end: [*]volatile u32 = @ptrCast(&g_ra8_cpu1_data_end);
-        var load_ptr: [*]const u32 = @ptrCast(&g_ra8_cpu1_data_load);
-        while (@intFromPtr(data_ptr) < @intFromPtr(data_end)) : ({
-            data_ptr += 1;
-            load_ptr += 1;
-        }) {
-            data_ptr[0] = load_ptr[0];
-        }
 
-        const mstp: *volatile m33.ra8d2_hw.MstpRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.mstp);
-        m33.ra8d2_hw.mmioMstpUngateCpu1(mstp);
-        m33.ra8d2_hw.mmioPinmuxInitCpu1();
-        m33.ra8d2_hw.mmioPortConfigureOutputs(port1, m33.ra8d2_hw.port1_output_pdr_mask);
-        m33.ra8d2_hw.mmioPortClearAllActuators(port1);
+        // Hardware peripheral bring-up via `ra8_hal`, `fw_drv_ext`, `fw_wdt_supervisor`.
+        m33.ra8d2_hw.ungateCpu1Peripherals();
+        m33.ra8d2_hw.initCpu1Pinmux();
+        m33.ra8d2_hw.portClearAllActuators();
 
-        const poeg0: *volatile m33.ra8d2_hw.PoegRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.poeg0);
-        m33.ra8d2_hw.mmioPoegInit(poeg0, true);
-        m33.ra8d2_hw.mmioGpt0InitPoegLinked(m33.ra8d2_hw.Ra8d2Base.gpt);
-        m33.ra8d2_hw.mmioGpt3InitBldcPwm(m33.ra8d2_hw.Ra8d2Base.gpt, 1000);
+        m33.ra8d2_hw.poeg0Init(true);
+        m33.ra8d2_hw.gpt0InitPoegLinked();
+        m33.ra8d2_hw.gpt3InitBldcPwm(10_000);
+        m33.ra8d2_hw.adcBInit();
+        g_diag_rtd_cfg_readback = m33.ra8d2_hw.spi0InitMax31865();
+        m33.ra8d2_hw.rtcInit();
 
-        const spi0: *volatile m33.ra8d2_hw.SpiBRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.spi0);
-        const port7: *volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port7);
-        m33.ra8d2_hw.mmioSpi0Init(spi0, port7);
-        const cfg_frame = m33.sensors.buildMax31865ConfigFrame(.{}, true);
-        g_diag_rtd_cfg_readback = m33.ra8d2_hw.mmioSpi0InitMax31865(spi0, port7, cfg_frame[1]);
+        m33.ra8d2_hw.configureIrqPin(0, 2, true); // IRQ0 both edges + digital filter
+        m33.ra8d2_hw.configureIrqPin(1, 1, true); // IRQ1 rising edge + digital filter
+        m33.ra8d2_hw.routeEventToCpu1(0, m33.ra8d2_hw.IcuEvent.irq0_zcd);
+        m33.ra8d2_hw.routeEventToCpu1(1, m33.ra8d2_hw.IcuEvent.irq1_tach);
 
-        m33.ra8d2_hw.mmioAdcBInit(m33.ra8d2_hw.Ra8d2Base.adc_b);
-        g_diag_vref_5v_adc = m33.ra8d2_hw.mmioAdcBScanVref5vDiv(m33.ra8d2_hw.Ra8d2Base.adc_b);
-        g_diag_board_ntc_adc = m33.ra8d2_hw.mmioAdcBScanBoardNtc(m33.ra8d2_hw.Ra8d2Base.adc_b);
+        g_mram_schedule = m33.ra8d2_hw.mramNvsLoadSchedule(&g_mram_nvs_slots[0], &g_mram_nvs_slots[1]);
 
-        const rtc_regs: *volatile m33.ra8d2_hw.RtcRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.rtc_base);
-        m33.ra8d2_hw.mmioRtcInit(rtc_regs);
-        const agt0: *volatile m33.ra8d2_hw.AgtRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.agt0);
-        m33.ra8d2_hw.mmioAgt0Init(agt0);
-
-        m33.ra8d2_hw.mmioIcuConfigureIrqPin(0, 2, true); // IRQ0 both edges + digital filter
-        m33.ra8d2_hw.mmioIcuConfigureIrqPin(1, 1, true); // IRQ1 rising edge + digital filter
-        m33.ra8d2_hw.mmioIcuRouteEventToCpu1(0, m33.ra8d2_hw.IcuEvent.irq0_zcd);
-        m33.ra8d2_hw.mmioIcuRouteEventToCpu1(1, m33.ra8d2_hw.IcuEvent.irq1_tach);
-
-        const nvs_a: *const volatile m33.rtc_schedule.MramScheduleRecord = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.mram_nvs_slot_a);
-        const nvs_b: *const volatile m33.rtc_schedule.MramScheduleRecord = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.mram_nvs_slot_b);
-        g_mram_schedule = m33.ra8d2_hw.mramNvsLoadSchedule(nvs_a, nvs_b);
-
-        const hw = BareMetalHw.ops();
         g_m33_ctrl = m33.EspressoM33Controller.init(.{
+            .use_wdt_supervisor = true,
             .safety_cfg = calibrated_safety_cfg,
         }, g_mram_schedule, 0, 1);
-        g_m33_ctrl.attachSharedIpcMemory(&g_m33_ipc);
+        g_m33_ctrl.attachSharedMemory(&g_m33_ipc);
+
+        const hw = BareMetalHw.ops();
         g_m33_ctrl.start(hw, &g_m33_ipc.mailbox);
 
-        const iwdt: *volatile m33.ra8d2_hw.IwdtRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.iwdt);
-        const wdt1: *volatile m33.ra8d2_hw.Wdt1Regs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.wdt1);
-        m33.ra8d2_hw.mmioIwdtInit(iwdt);
-        m33.ra8d2_hw.mmioWdt1Init(wdt1);
-
-        const systick: *volatile m33.ra8d2_hw.SysTickRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.systick);
-        m33.ra8d2_hw.mmioSysTickInit(systick, m33.ra8d2_hw.m33_systick_1ms_reload);
+        m33.ra8d2_hw.watchdogsInit();
+        m33.ra8d2_hw.sysTickInit(m33.ra8d2_hw.m33_systick_1ms_reload);
         asm volatile ("cpsie i" ::: .{ .memory = true });
 
         var last_tick_ms: u32 = 0;
@@ -321,20 +243,18 @@ fn resetHandler() callconv(.c) noreturn {
             const now_ms: u32 = @as(*const volatile u32, &g_uptime_ms).*;
             if ((now_ms -% last_tick_ms) >= g_m33_ctrl.cfg.control_tick_ms) {
                 last_tick_ms = now_ms;
-                // Critical section guards AcActuatorEngine, WdtSupervisor, and timestamps
-                // against preemption by the 120 Hz ZCD ISR (eliminates stale overwrite & wrap races).
-                const pm = m33.ra8d2_hw.mmioIrqDisable();
+                const pm = m33.ra8d2_hw.irqDisable();
                 const tick_ms: u32 = @as(*const volatile u32, &g_uptime_ms).*;
                 const tick_us: u32 = readMonotonicUs();
                 _ = g_m33_ctrl.stepControlTick(tick_ms, tick_us, hw, &g_m33_ipc.mailbox);
-                m33.ra8d2_hw.mmioIrqRestore(pm);
+                m33.ra8d2_hw.irqRestore(pm);
 
                 diag_div +%= 1;
                 if (diag_div >= 20) {
                     diag_div = 0;
-                    g_diag_hv_en_high = m33.ra8d2_hw.mmioPortReadHvEnSense(port1);
-                    g_diag_vref_5v_adc = m33.ra8d2_hw.mmioAdcBScanVref5vDiv(m33.ra8d2_hw.Ra8d2Base.adc_b);
-                    g_diag_board_ntc_adc = m33.ra8d2_hw.mmioAdcBScanBoardNtc(m33.ra8d2_hw.Ra8d2Base.adc_b);
+                    g_diag_hv_en_high = m33.ra8d2_hw.portReadHvEnSense();
+                    g_diag_vref_5v_adc = m33.ra8d2_hw.adcBReadChannel(1);
+                    g_diag_board_ntc_adc = m33.ra8d2_hw.adcBReadChannel(2);
                 }
             }
             asm volatile ("wfi");
@@ -344,8 +264,6 @@ fn resetHandler() callconv(.c) noreturn {
 }
 
 /// Expanded 48-entry Cortex-M33 vector table: 16 core exceptions + 32 NVIC IRQ slots.
-///   - NVIC IRQ0 (vector 16): H11AA1 120 Hz AC zero-cross (`P105/IRQ0`)
-///   - NVIC IRQ1 (vector 17): Optional BLDC pump tachometer capture (`P113`)
 const g_cpu1_vectors: [48]VectorEntry = if (is_freestanding) blk: {
     var vecs: [48]VectorEntry = @splat(@as(VectorEntry, @ptrCast(&defaultIrqHandler)));
     vecs[0] = @ptrCast(&_stack_top);
@@ -374,6 +292,7 @@ comptime {
         @export(&resetHandler, .{ .name = "_start" });
         @export(&g_cpu1_vectors, .{ .name = "g_cpu1_vectors", .section = ".cpu1_vectors" });
         @export(&g_m33_ipc, .{ .name = "g_m33_mailbox", .section = ".ipc_mailbox" });
+        @export(&g_mram_nvs_slots, .{ .name = "g_mram_nvs_slots", .section = ".mram_nvs" });
     }
 }
 

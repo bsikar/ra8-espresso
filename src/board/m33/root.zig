@@ -1168,7 +1168,7 @@ const FakeRig = struct {
     temp_c: f32 = 93.0,
     rtd_open: bool = false,
     rtd_short: bool = false,
-    pressure_adc: u16 = 2253, // 9.0 bar
+    pressure_adc: u16 = 2048, // 9.0 bar (10k/15k divider)
     sw: switches.RawSwitchLevels = .{ .power = true, .brew = false, .steam = false },
     rtc_now: rtc_schedule.RtcDatetime = .{ .year = 2026, .month = 12, .day = 29, .weekday = 2, .hour = 6, .minute = 14, .second = 0 },
     last_out: ac_zero_cross.ActuatorOutputs = .{},
@@ -1426,7 +1426,7 @@ test "E2E: M85 UI crash activates House Default 93 C / 9 bar physical-switch fal
 }
 
 test "E2E: 60 s hard shot timeout stops pump and closes 3-way solenoid" {
-    var rig = FakeRig{ .temp_c = 93.0, .pressure_adc = 2253 };
+    var rig = FakeRig{ .temp_c = 93.0, .pressure_adc = 2048 };
     var mb = ipc.SharedMailbox{};
     var ctrl = EspressoM33Controller.init(.{
         .switch_debounce_ticks = 1,

@@ -32,7 +32,7 @@ source = "espresso_plant.zig"
 bus = "adc:adc_b:an000"
 mpn = "0-16 bar Ratiometric Pressure Transducer"
 pins = "PRESSURE_ADC_IN(P000/AN000),VREF_5V_DIV_ADC(P001/AN001),BOARD_NTC_ADC(P002/AN002)"
-notes = "0.5-4.5V sensor through 0.667x (10k/20k) divider into 3.3V 12-bit ADC_B (410..3686 counts) with fault injection"
+notes = "0.5-4.5V sensor through 0.600x (10k/15k) divider into 3.3V 12-bit ADC_B (372..3350 counts) with fault injection"
 
 [[part]]
 name = "h11aa1_zcd"

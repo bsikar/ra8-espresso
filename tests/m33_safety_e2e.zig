@@ -34,7 +34,7 @@ const TestRig = struct {
     rtd_short: bool = false,
     rtd_spi_err: bool = false,
     rtd_high_thresh_flag: bool = false,
-    pressure_adc: u16 = 2253, // ~9.0 bar ratiometric
+    pressure_adc: u16 = 2048, // ~9.0 bar (10k/15k divider)
     sw: switches.RawSwitchLevels = .{ .power = true, .brew = false, .steam = false },
     rtc_now: rtc_schedule.RtcDatetime = .{
         .year = 2026,
@@ -133,7 +133,7 @@ const TestRig = struct {
 };
 
 fn barToAdc(bar: f32) u16 {
-    const counts = 410.0 + (bar / 16.0) * (3686.0 - 410.0);
+    const counts = 372.0 + (bar / 16.0) * (3350.0 - 372.0);
     return @intFromFloat(@round(std.math.clamp(counts, 0.0, 4095.0)));
 }
 
@@ -724,7 +724,7 @@ test "Safety E2E: Full-cycle Bresenham boiler SSR and ULKA PSM maintain zero DC 
 
 test "Safety E2E (RA8FW-2291): multi-stage ProfileProgram CRC32 slot upload, FlowPid cap, and sensor exit triggers" {
     var ipc_mem = m33.profile_program.SharedIpcMemory{};
-    var rig = TestRig{ .temp_c = 93.0, .pressure_adc = 410 };
+    var rig = TestRig{ .temp_c = 93.0, .pressure_adc = 372 };
     var ctrl = m33.EspressoM33Controller.init(.{
         .use_wdt_supervisor = false,
         .ready_sustain_ms = 20,

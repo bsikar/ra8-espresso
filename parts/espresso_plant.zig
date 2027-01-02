@@ -68,9 +68,9 @@ pub const pins = struct {
     pub const enc_sw_n: Pin = .{ .port = 3, .pin = 2 }; // P302
 
     // Wired NAU7802 load-cell scale (I2C0)
-    pub const scale_i2c_sda: Pin = .{ .port = 4, .pin = 7 }; // P407
-    pub const scale_i2c_scl: Pin = .{ .port = 4, .pin = 8 }; // P408
-    pub const scale_drdy: Pin = .{ .port = 4, .pin = 9 }; // P409
+    pub const scale_i2c_sda: Pin = .{ .port = 4, .pin = 9 }; // P409
+    pub const scale_i2c_scl: Pin = .{ .port = 4, .pin = 10 }; // P410
+    pub const scale_drdy: Pin = .{ .port = 4, .pin = 11 }; // P411
 
     // Display control
     pub const lcd_blen: Pin = .{ .port = 5, .pin = 14 }; // P514
@@ -253,7 +253,7 @@ pub const VirtualE24Plant = struct {
 
     pub fn pressureBarToAdc12(bar: f64) u16 {
         const clamped = std.math.clamp(bar, 0.0, 16.0);
-        const counts = 410.0 + (clamped / 16.0) * (3686.0 - 410.0);
+        const counts = 372.0 + (clamped / 16.0) * (3350.0 - 372.0);
         return @intFromFloat(@round(counts));
     }
 
@@ -564,8 +564,8 @@ fn fillRect(dst: []u8, x0: u16, y0: u16, w: u16, h: u16, color: u16) void {
 
 test "VirtualE24Plant enforces cold-boot HV_EN safe start, TPS3823 1.6s timeout, true 1.10kg dry-fire, and multi-edge ZCD" {
     var v = VirtualE24Plant.init(93.0);
-    try std.testing.expectEqual(@as(u16, 410), v.pressureAdcCode());
-    try std.testing.expectEqual(@as(u16, 2253), VirtualE24Plant.pressureBarToAdc12(9.0));
+    try std.testing.expectEqual(@as(u16, 372), v.pressureAdcCode());
+    try std.testing.expectEqual(@as(u16, 2047), VirtualE24Plant.pressureBarToAdc12(9.0));
 
     // Cold boot: HV_EN starts LOW and TPS3823 is already armed (catches cold-boot hang).
     try std.testing.expect(!v.hv_en_high);

@@ -200,10 +200,10 @@ test "e2e dual-core boot: real compiled RA8D2 cpu0 M85 + cpu1 M33 ELFs boot with
     try std.testing.expectEqual(m33.sensors.RtdFaultKind.none, rtd_sample.fault);
     try std.testing.expectApproxEqAbs(@as(f32, 93.0), rtd_sample.temp_c, 0.25);
 
-    // Verify ADC_B live scan returns 0.0 bar (410 counts), and reflects 9.0 bar (2253 counts)!
-    try std.testing.expectEqual(@as(u16, 410), try scanPressureAdcViaAdcB(brd));
+    // Verify ADC_B live scan returns 0.0 bar (372 counts), and reflects 9.0 bar (2047 counts) under 10k/15k divider!
+    try std.testing.expectEqual(@as(u16, 372), try scanPressureAdcViaAdcB(brd));
     state.virtual.plant.state.pressure_bar = 9.0;
-    try std.testing.expectEqual(@as(u16, 2253), try scanPressureAdcViaAdcB(brd));
+    try std.testing.expectEqual(@as(u16, 2047), try scanPressureAdcViaAdcB(brd));
     state.virtual.plant.state.pressure_bar = 0.0;
 
     // Verify POEG0 -> GPT0 output disable link works live on ra8d2!

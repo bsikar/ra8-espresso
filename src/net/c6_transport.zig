@@ -1,172 +1,60 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-heap RA8D2 Cortex-M85 <-> ESP32-C6 SPI transport (`esp-hosted-mcu` / `ra8_c6proto`),
-//! HCI H4 event/ACL demux, TCP/UDP socket multiplexer (`StreamTransport`), Wi-Fi status
-//! telemetry, and `C6Transport` OTA adapter.
-//!
-//! Hardware pinout (locked to `parts/manifest.toml` & `ra8-espresso-controller/specs/pinmux.json`):
-//!   - `SPI1` (`0x4035_C100`): `C6_SPI_CIPO(P601)`, `C6_SPI_COPI(P602)`, `C6_SPI_SCK(P603)`
-//!   - `PORT6` (`0x4040_00C0`): `C6_SPI_CS_N(P604)`, `C6_HANDSHAKE(P605)`,
-//!     `C6_DATA_READY(P607)`, `C6_RESET_N(P608)`, `C6_BOOT_N(P609)`, `C6_UART_TX(P610)`
+//! ESP32-C6 SPI host transport for `ra8-espresso-controller`, built directly on
+//! `ra8_c6proto` (`SpiHostTransport`, `Ra8SpiBHal`, `SpiSocketBridge`, canonical
+//! 12-byte ESP-Hosted-MCU `spi_frame.Header` + 16-bit checksum), `fw_c6link`,
+//! `ra8_tcpip`, and `fw_ota.c6_coprocessor_ota`. ZERO raw `@ptrFromInt`.
 
 const builtin = @import("builtin");
 const std = @import("std");
+const board = @import("board");
+const ra8_hal = @import("ra8_hal");
+const ra8_c6proto = @import("ra8_c6proto");
+const fw_c6link = @import("fw_c6link");
+const ra8_tcpip = @import("ra8_tcpip");
+const fw_ota = @import("fw_ota");
 const state = @import("state.zig");
 const ota = @import("ota_dualchip.zig");
 
-pub const max_frame_payload: usize = 512;
-pub const max_sockets: usize = 4;
-pub const socket_buf_cap: usize = 1024;
-pub const hci_ring_cap: usize = 8;
+pub const is_freestanding = builtin.target.os.tag == .freestanding;
+
+/// Re-export canonical ESP-Hosted-MCU framing, HCI H4 parser, and TCP/IP types from `ra8-firmware`.
+pub const c6proto = ra8_c6proto;
+pub const c6link = fw_c6link;
+pub const tcpip = ra8_tcpip;
+pub const c6_fw_ota = fw_ota.c6_coprocessor_ota;
+
+pub const SpiHal = ra8_c6proto.BusHal;
+pub const ParsedHciEvent = ra8_c6proto.ParsedHciEvent;
+pub const parseHciH4 = ra8_c6proto.parseHciH4;
+pub const FrameHeader = ra8_c6proto.Header;
+pub const max_frame_payload: usize = ra8_c6proto.spi_host.default_frame_bytes - ra8_c6proto.spi_frame.header_size;
 
 pub const SocketId = struct {
-    pub const http: u8 = 0;
-    pub const mqtt: u8 = 1;
-    pub const sntp_udp: u8 = 2;
-    pub const mdns_udp: u8 = 3;
+    pub const http: u4 = 0;
+    pub const ws: u4 = 1;
+    pub const mqtt: u4 = 2;
+    pub const mdns_udp: u4 = 3;
+    pub const sntp_udp: u4 = 4;
+    pub const ota_stream: u4 = 5;
 };
 
-pub const IfType = enum(u8) {
-    sta = 0,
-    softap = 1,
-    serial_ctrl = 2,
-    hci = 3,
-    tcp_stream = 4,
-    udp_dgram = 5,
-};
+pub const FrameChannel = enum(u8) {
+    hci = 0,
+    tcp_stream = 1,
+    udp_dgram = 2,
+    serial_ctrl = 3,
+    ota_chunk = 4,
 
-/// Wire-compatible `esp-hosted-mcu` / `ra8_c6proto` SPI frame header (12 bytes).
-pub const FrameHeader = extern struct {
-    if_type: u8 = @backingInt(IfType.serial_ctrl),
-    if_num: u8 = 0,
-    flags: u8 = 0,
-    reserved: u8 = 0,
-    len: u16 = 0,
-    offset: u16 = @sizeOf(FrameHeader),
-    checksum: u16 = 0,
-    seq_num: u16 = 0,
-
-    comptime {
-        std.debug.assert(@sizeOf(FrameHeader) == 12);
-    }
-
-    pub fn computeChecksum(self: FrameHeader, payload: []const u8) u16 {
-        var hdr = self;
-        hdr.checksum = 0;
-        var sum: u32 = 0;
-        for (std.mem.asBytes(&hdr)) |b| sum += b;
-        for (payload) |b| sum += b;
-        return @truncate(sum);
-    }
-
-    pub fn isValid(self: FrameHeader, payload: []const u8) bool {
-        if (self.len == 0 or self.len > max_frame_payload or self.len != payload.len) return false;
-        if (self.offset != @sizeOf(FrameHeader)) return false;
-        if (std.enums.fromInt(IfType, self.if_type) == null) return false;
-        return self.checksum == self.computeChecksum(payload);
-    }
-};
-
-pub const SpiHal = struct {
-    ctx: *anyopaque,
-    readHandshake: *const fn (ctx: *anyopaque) bool,
-    readDataReady: *const fn (ctx: *anyopaque) bool,
-    setCs: *const fn (ctx: *anyopaque, asserted: bool) void,
-    setReset: *const fn (ctx: *anyopaque, reset_active: bool) void,
-    transfer: *const fn (ctx: *anyopaque, tx: []const u8, rx: []u8) void,
-};
-
-/// Bare-metal RA8D2 `SPI1` + `PORT6` HAL for ESP32-C6 coprocessor interconnect.
-pub const Ra8d2C6Spi = struct {
-    const spi1_base: usize = 0x4035_C100;
-    const port6_base: usize = 0x4040_00C0;
-    const mstp_base: usize = 0x4020_3000;
-
-    const pin_cs_n: u5 = 4; // P604
-    const pin_handshake: u5 = 5; // P605
-    const pin_data_ready: u5 = 7; // P607
-    const pin_reset_n: u5 = 8; // P608
-
-    initialized: bool = false,
-
-    pub fn initHardware(self: *Ra8d2C6Spi) void {
-        if (comptime builtin.target.os.tag == .freestanding) {
-            // Un-gate SPI1 (MSTPCRB bit 18) and configure P604/P608 outputs HIGH (deasserted).
-            const mstpcrb: *volatile u32 = @ptrFromInt(mstp_base + 0x04);
-            mstpcrb.* &= ~(@as(u32, 1) << 18);
-            const p6_pcntr1: *volatile u32 = @ptrFromInt(port6_base + 0x00);
-            const p6_pcntr3: *volatile u32 = @ptrFromInt(port6_base + 0x08);
-            p6_pcntr1.* |= (@as(u32, 1) << pin_cs_n) | (@as(u32, 1) << pin_reset_n);
-            p6_pcntr3.* = (@as(u32, 1) << pin_cs_n) | (@as(u32, 1) << pin_reset_n);
-
-            // Configure SPI1 controller mode (SPCR = MSTR | SPE).
-            const spcr: *volatile u32 = @ptrFromInt(spi1_base + 0x08);
-            spcr.* = (@as(u32, 1) << 30) | 0x0000_0001;
-        }
-        self.initialized = true;
-    }
-
-    pub fn hal(self: *Ra8d2C6Spi) SpiHal {
-        return .{
-            .ctx = @ptrCast(self),
-            .readHandshake = &readHandshakeFn,
-            .readDataReady = &readDataReadyFn,
-            .setCs = &setCsFn,
-            .setReset = &setResetFn,
-            .transfer = &transferFn,
+    fn toIfType(self: FrameChannel) ra8_c6proto.IfType {
+        return switch (self) {
+            .hci => .hci,
+            .tcp_stream => ra8_c6proto.spi_socket_bridge.if_type_tcp_stream,
+            .udp_dgram => ra8_c6proto.spi_socket_bridge.if_type_udp_dgram,
+            .serial_ctrl => .serial,
+            .ota_chunk => .serial,
         };
-    }
-
-    fn readHandshakeFn(_: *anyopaque) bool {
-        if (comptime builtin.target.os.tag == .freestanding) {
-            const p6_pcntr2: *const volatile u32 = @ptrFromInt(port6_base + 0x04);
-            return (p6_pcntr2.* & (@as(u32, 1) << pin_handshake)) != 0;
-        }
-        return false;
-    }
-
-    fn readDataReadyFn(_: *anyopaque) bool {
-        if (comptime builtin.target.os.tag == .freestanding) {
-            const p6_pcntr2: *const volatile u32 = @ptrFromInt(port6_base + 0x04);
-            return (p6_pcntr2.* & (@as(u32, 1) << pin_data_ready)) != 0;
-        }
-        return false;
-    }
-
-    fn setCsFn(_: *anyopaque, asserted: bool) void {
-        if (comptime builtin.target.os.tag == .freestanding) {
-            const p6_pcntr3: *volatile u32 = @ptrFromInt(port6_base + 0x08);
-            const bit: u32 = @as(u32, 1) << pin_cs_n;
-            p6_pcntr3.* = if (asserted) (bit << 16) else bit;
-        }
-    }
-
-    fn setResetFn(_: *anyopaque, reset_active: bool) void {
-        if (comptime builtin.target.os.tag == .freestanding) {
-            const p6_pcntr3: *volatile u32 = @ptrFromInt(port6_base + 0x08);
-            const bit: u32 = @as(u32, 1) << pin_reset_n;
-            p6_pcntr3.* = if (reset_active) (bit << 16) else bit;
-        }
-    }
-
-    fn transferFn(_: *anyopaque, tx: []const u8, rx: []u8) void {
-        const n = @min(tx.len, rx.len);
-        if (comptime builtin.target.os.tag == .freestanding) {
-            const spdr: *volatile u8 = @ptrFromInt(spi1_base + 0x00);
-            const spsr: *const volatile u32 = @ptrFromInt(spi1_base + 0x10);
-            var i: usize = 0;
-            while (i < n) : (i += 1) {
-                var spins: u32 = 0;
-                while ((spsr.* & 0x2000_0000) == 0 and spins < 64) : (spins += 1) {}
-                spdr.* = tx[i];
-                spins = 0;
-                while ((spsr.* & 0x8000_0000) == 0 and spins < 64) : (spins += 1) {}
-                rx[i] = spdr.*;
-            }
-        } else {
-            @memset(rx[0..n], 0);
-        }
     }
 };
 
@@ -205,377 +93,253 @@ pub const WifiLinkState = struct {
     }
 };
 
-/// Decoded HCI H4 events delivered by ESP32-C6 BLE controller.
-pub const ParsedHciEvent = union(enum) {
-    none,
-    le_adv_uuid16: struct { addr: [6]u8, uuid16: u16, rssi: i8 },
-    le_conn_complete: struct { status: u8, conn_handle: u16, interval_units: u16 },
-    le_conn_update_complete: struct { status: u8, conn_handle: u16, interval_units: u16 },
-    disconnection_complete: struct { conn_handle: u16, reason: u8 },
-    acl_data: struct { len: u8, data: [64]u8 },
+/// Canonical RA8D2 ESP32-C6 SPI_B1 + GPIO pin binding backed by `ra8_c6proto.Ra8SpiBHal` + `ra8_hal`.
+pub const Ra8d2C6Spi = struct {
+    inner: ra8_c6proto.Ra8SpiBHal = undefined,
+    initialized: bool = false,
+
+    pub const spi_cfg: ra8_c6proto.SpiBConfig = .{
+        .channel = 1, // SPI1 (0x4035_C100)
+        .baud_hz = 10_000_000,
+        .pclka_hz = 125_000_000,
+        .mode = 3,
+        .pins = .{
+            .cs = ra8_hal.gpio.encodePin(board.pinmux.pins.c6_spi_cs_n.port, board.pinmux.pins.c6_spi_cs_n.pin),
+            .handshake = ra8_hal.gpio.encodePin(board.pinmux.pins.c6_handshake.port, board.pinmux.pins.c6_handshake.pin),
+            .data_ready = ra8_hal.gpio.encodePin(board.pinmux.pins.c6_data_ready.port, board.pinmux.pins.c6_data_ready.pin),
+            .reset = ra8_hal.gpio.encodePin(board.pinmux.pins.c6_reset_n.port, board.pinmux.pins.c6_reset_n.pin),
+            .boot = ra8_hal.gpio.encodePin(board.pinmux.pins.c6_boot_n.port, board.pinmux.pins.c6_boot_n.pin),
+        },
+    };
+
+    pub fn initHardware(self: *Ra8d2C6Spi) void {
+        if (is_freestanding) {
+            self.inner = ra8_c6proto.Ra8SpiBHal.init(spi_cfg) catch return;
+            self.initialized = true;
+        } else {
+            self.initialized = false;
+        }
+    }
+
+    pub fn hal(self: *Ra8d2C6Spi) SpiHal {
+        if (self.initialized) {
+            return self.inner.busHal();
+        }
+        return noopBusHal();
+    }
 };
 
-/// Parse a raw HCI H4 frame (`0x02` ACL or `0x04` Event) received over ESP32-C6 SPI.
-pub fn parseHciH4(frame: []const u8) ParsedHciEvent {
-    if (frame.len < 3) return .none;
-    if (frame[0] == 0x02) {
-        if (frame.len > 64) return .none;
-        var data: [64]u8 = @splat(0);
-        @memcpy(data[0..frame.len], frame);
-        return .{ .acl_data = .{ .len = @intCast(frame.len), .data = data } };
-    }
-    if (frame[0] != 0x04) return .none;
-    const evt_code = frame[1];
-    const param_len = frame[2];
-    if (frame.len < 3 + @as(usize, param_len)) return .none;
-    const p = frame[3 .. 3 + param_len];
-
-    // Disconnection Complete (0x05): [status, handle_lo, handle_hi, reason]
-    if (evt_code == 0x05 and p.len >= 4) {
-        return .{ .disconnection_complete = .{
-            .conn_handle = std.mem.readInt(u16, p[1..3], .little) & 0x0FFF,
-            .reason = p[3],
-        } };
-    }
-    // LE Meta Event (0x3E)
-    if (evt_code == 0x3E and p.len >= 2) {
-        const sub = p[0];
-        // LE Connection Complete (0x01): [sub, status, handle(2), role, addr_type, addr(6), interval(2)...]
-        if (sub == 0x01 and p.len >= 14) {
-            return .{ .le_conn_complete = .{
-                .status = p[1],
-                .conn_handle = std.mem.readInt(u16, p[2..4], .little) & 0x0FFF,
-                .interval_units = std.mem.readInt(u16, p[12..14], .little),
-            } };
+fn noopBusHal() SpiHal {
+    const Noop = struct {
+        var dummy: u8 = 0;
+        fn hs(_: *anyopaque) bool {
+            return false;
         }
-        // LE Connection Update Complete (0x03): [sub, status, handle(2), interval(2)...]
-        if (sub == 0x03 and p.len >= 6) {
-            return .{ .le_conn_update_complete = .{
-                .status = p[1],
-                .conn_handle = std.mem.readInt(u16, p[2..4], .little) & 0x0FFF,
-                .interval_units = std.mem.readInt(u16, p[4..6], .little),
-            } };
+        fn dr(_: *anyopaque) bool {
+            return false;
         }
-        // LE Advertising Report (0x02): [sub, num_reports, ev_type, addr_type, addr(6), data_len, ad_data..., rssi]
-        if (sub == 0x02 and p.len >= 12) {
-            var addr: [6]u8 = undefined;
-            @memcpy(&addr, p[4..10]);
-            const ad_len = p[10];
-            if (p.len >= 12 + @as(usize, ad_len)) {
-                const ad = p[11 .. 11 + ad_len];
-                const rssi: i8 = @bitCast(p[11 + ad_len]);
-                var idx: usize = 0;
-                while (idx + 1 < ad.len) {
-                    const flen = ad[idx];
-                    if (flen == 0 or idx + 1 + flen > ad.len) break;
-                    const ad_type = ad[idx + 1];
-                    if ((ad_type == 0x02 or ad_type == 0x03) and flen >= 3) {
-                        const uuid16 = std.mem.readInt(u16, ad[idx + 2 ..][0..2], .little);
-                        return .{ .le_adv_uuid16 = .{ .addr = addr, .uuid16 = uuid16, .rssi = rssi } };
-                    }
-                    idx += 1 + flen;
-                }
-            }
+        fn cs(_: *anyopaque, _: bool) void {}
+        fn rst(_: *anyopaque, _: bool) void {}
+        fn boot(_: *anyopaque, _: bool) void {}
+        fn xfer(_: *anyopaque, _: []const u8, rx: []u8) ra8_c6proto.spi_host.TransportError!void {
+            @memset(rx, 0);
         }
-    }
-    return .none;
+    };
+    return .{
+        .ctx = @ptrCast(&Noop.dummy),
+        .readHandshake = &Noop.hs,
+        .readDataReady = &Noop.dr,
+        .setCs = &Noop.cs,
+        .setReset = &Noop.rst,
+        .setBoot = &Noop.boot,
+        .transfer = &Noop.xfer,
+    };
 }
 
-const HciBuf = struct {
-    len: u8 = 0,
-    data: [64]u8 = @splat(0),
+/// Socket view exposing `rxAvailable()` and `StreamTransport` backed by `ra8_c6proto.SpiSocketBridge`.
+pub const SocketEndpoint = struct {
+    bridge: *ra8_c6proto.SpiSocketBridge,
+    id: u4,
 
-    fn slice(self: *const HciBuf) []const u8 {
-        return self.data[0..self.len];
-    }
-};
-
-pub const SocketSlot = struct {
-    rx_buf: [socket_buf_cap]u8 = @splat(0),
-    rx_head: usize = 0,
-    rx_tail: usize = 0,
-    tx_buf: [socket_buf_cap]u8 = @splat(0),
-    tx_head: usize = 0,
-    tx_tail: usize = 0,
-
-    pub fn rxAvailable(self: *const SocketSlot) usize {
-        return self.rx_tail - self.rx_head;
+    pub fn rxAvailable(self: *const SocketEndpoint) usize {
+        return self.bridge.streamFor(self.id).rxAvailable();
     }
 
-    pub fn txAvailable(self: *const SocketSlot) usize {
-        return self.tx_tail - self.tx_head;
-    }
-
-    pub fn pushRx(self: *SocketSlot, data: []const u8) bool {
-        if (self.rx_head == self.rx_tail) {
-            self.rx_head = 0;
-            self.rx_tail = 0;
-        } else if (self.rx_tail + data.len > socket_buf_cap and self.rx_head > 0) {
-            const avail = self.rx_tail - self.rx_head;
-            std.mem.copyForwards(u8, self.rx_buf[0..avail], self.rx_buf[self.rx_head..self.rx_tail]);
-            self.rx_head = 0;
-            self.rx_tail = avail;
-        }
-        if (self.rx_tail + data.len > socket_buf_cap) return false;
-        @memcpy(self.rx_buf[self.rx_tail .. self.rx_tail + data.len], data);
-        self.rx_tail += data.len;
-        return true;
-    }
-
-    pub fn popTxChunk(self: *SocketSlot, out: []u8) usize {
-        const avail = self.tx_tail - self.tx_head;
-        if (avail == 0) return 0;
-        const take = @min(avail, out.len);
-        @memcpy(out[0..take], self.tx_buf[self.tx_head .. self.tx_head + take]);
-        self.tx_head += take;
-        if (self.tx_head == self.tx_tail) {
-            self.tx_head = 0;
-            self.tx_tail = 0;
-        }
-        return take;
-    }
-
-    pub fn transport(self: *SocketSlot) state.StreamTransport {
+    pub fn stream(self: *SocketEndpoint) state.StreamTransport {
         return .{
             .ctx = @ptrCast(self),
-            .readFn = &readImpl,
-            .writeFn = &writeImpl,
+            .readFn = &readFn,
+            .writeFn = &writeFn,
         };
     }
 
-    fn readImpl(ctx: *anyopaque, out: []u8) state.NetError!usize {
-        const self: *SocketSlot = @ptrCast(@alignCast(ctx));
-        const avail = self.rx_tail - self.rx_head;
-        if (avail == 0) return 0;
-        const take = @min(avail, out.len);
-        @memcpy(out[0..take], self.rx_buf[self.rx_head .. self.rx_head + take]);
-        self.rx_head += take;
-        if (self.rx_head == self.rx_tail) {
-            self.rx_head = 0;
-            self.rx_tail = 0;
-        }
-        return take;
+    fn readFn(ctx: *anyopaque, buf: []u8) state.NetError!usize {
+        const self: *SocketEndpoint = @ptrCast(@alignCast(ctx));
+        return self.bridge.streamFor(self.id).read(buf) catch return error.IoError;
     }
 
-    fn writeImpl(ctx: *anyopaque, data: []const u8) state.NetError!usize {
-        const self: *SocketSlot = @ptrCast(@alignCast(ctx));
-        if (self.tx_head == self.tx_tail) {
-            self.tx_head = 0;
-            self.tx_tail = 0;
-        }
-        if (self.tx_tail + data.len > socket_buf_cap) return error.BufferTooSmall;
-        @memcpy(self.tx_buf[self.tx_tail .. self.tx_tail + data.len], data);
-        self.tx_tail += data.len;
-        return data.len;
+    fn writeFn(ctx: *anyopaque, data: []const u8) state.NetError!usize {
+        const self: *SocketEndpoint = @ptrCast(@alignCast(ctx));
+        return self.bridge.streamFor(self.id).write(data) catch return error.IoError;
     }
 };
 
-pub const PollStats = struct {
-    frames_tx: u32 = 0,
-    frames_rx: u32 = 0,
-    crc_errors: u32 = 0,
-};
-
-/// Zero-heap ESP32-C6 SPI/TCP/UDP/HCI/OTA host transport controller.
+/// Espresso ESP32-C6 host transport built directly on `ra8_c6proto.SpiSocketBridge`.
 pub const C6HostTransport = struct {
-    hal: ?SpiHal = null,
+    bridge: ra8_c6proto.SpiSocketBridge = ra8_c6proto.SpiSocketBridge.init(noopBusHal()),
     wifi: WifiLinkState = .{},
-    sockets: [max_sockets]SocketSlot = @splat(.{}),
-
-    hci_tx: [hci_ring_cap]HciBuf = @splat(.{}),
-    hci_tx_head: usize = 0,
-    hci_tx_tail: usize = 0,
-    hci_tx_count: usize = 0,
-
-    hci_rx: [hci_ring_cap]HciBuf = @splat(.{}),
-    hci_rx_head: usize = 0,
-    hci_rx_tail: usize = 0,
-    hci_rx_count: usize = 0,
-
-    ctrl_tx_buf: [256]u8 = @splat(0),
-    ctrl_tx_len: usize = 0,
-    seq_num: u16 = 0,
     online: bool = false,
-    stats: PollStats = .{},
+    endpoints: [ra8_c6proto.spi_socket_bridge.max_sockets]SocketEndpoint = undefined,
+    endpoints_bound: bool = false,
+    tx_ctrl_count: u32 = 0,
+    rx_ctrl_count: u32 = 0,
 
-    tx_wire: [@sizeOf(FrameHeader) + max_frame_payload]u8 = @splat(0),
-    rx_wire: [@sizeOf(FrameHeader) + max_frame_payload]u8 = @splat(0),
-
-    pub fn init(hal: SpiHal) C6HostTransport {
-        return .{ .hal = hal };
+    pub fn init(bus_hal: SpiHal) C6HostTransport {
+        var self = C6HostTransport{
+            .bridge = ra8_c6proto.SpiSocketBridge.init(bus_hal),
+        };
+        self.openDefaultSockets();
+        return self;
     }
 
-    pub fn attachHal(self: *C6HostTransport, hal: SpiHal) void {
-        self.hal = hal;
+    fn openDefaultSockets(self: *C6HostTransport) void {
+        self.bridge.openSocket(SocketId.http, .tcp_stream) catch {};
+        self.bridge.openSocket(SocketId.ws, .tcp_stream) catch {};
+        self.bridge.openSocket(SocketId.mqtt, .tcp_stream) catch {};
+        self.bridge.openSocket(SocketId.mdns_udp, .udp_dgram) catch {};
+        self.bridge.openSocket(SocketId.sntp_udp, .udp_dgram) catch {};
+        self.bridge.openSocket(SocketId.ota_stream, .tcp_stream) catch {};
     }
 
-    pub fn streamFor(self: *C6HostTransport, sock_id: u8) state.StreamTransport {
-        const idx = @min(@as(usize, sock_id), max_sockets - 1);
-        return self.sockets[idx].transport();
+    fn ensureInitialized(self: *C6HostTransport) void {
+        if (!self.endpoints_bound) {
+            if (self.bridge.socketKind(SocketId.http) == .closed) {
+                self.openDefaultSockets();
+            }
+            for (0..self.endpoints.len) |i| {
+                self.endpoints[i] = .{
+                    .bridge = &self.bridge,
+                    .id = @intCast(i),
+                };
+            }
+            self.endpoints_bound = true;
+        }
     }
 
-    pub fn sendHciFrame(self: *C6HostTransport, data: []const u8) bool {
-        if (data.len == 0 or data.len > 64 or self.hci_tx_count >= hci_ring_cap) return false;
-        var b = HciBuf{ .len = @intCast(data.len) };
-        @memcpy(b.data[0..data.len], data);
-        self.hci_tx[self.hci_tx_head] = b;
-        self.hci_tx_head = (self.hci_tx_head + 1) % hci_ring_cap;
-        self.hci_tx_count += 1;
+    pub fn rxAvailable(self: *C6HostTransport, socket_id: u4) usize {
+        self.ensureInitialized();
+        return self.bridge.streamFor(socket_id).rxAvailable();
+    }
+
+    pub fn streamFor(self: *C6HostTransport, socket_id: u4) state.StreamTransport {
+        self.ensureInitialized();
+        return self.endpoints[socket_id].stream();
+    }
+
+    /// Encode a canonical 12-byte ESP-Hosted-MCU SPI frame (`ra8_c6proto.spi_frame.Header` + checksum).
+    pub fn encodeFrame(
+        ch: FrameChannel,
+        socket_id: u4,
+        seq: u8,
+        payload: []const u8,
+        out_buf: []u8,
+    ) ?usize {
+        if (out_buf.len < ra8_c6proto.spi_frame.header_size + payload.len) return null;
+        var hdr = ra8_c6proto.Header{
+            .if_type_and_num = ra8_c6proto.Header.packIf(ch.toIfType(), socket_id),
+            .len = @intCast(payload.len),
+            .offset = ra8_c6proto.spi_frame.header_size,
+            .checksum = 0,
+            .seq_num = seq,
+            .pkt_type = if (ch == .hci and payload.len > 0) payload[0] else 0,
+        };
+        const hdr_bytes = hdr.encode();
+        @memcpy(out_buf[0..ra8_c6proto.spi_frame.header_size], &hdr_bytes);
+        @memcpy(out_buf[ra8_c6proto.spi_frame.header_size..][0..payload.len], payload);
+        hdr.checksum = ra8_c6proto.spi_frame.computeChecksum(
+            out_buf[0 .. ra8_c6proto.spi_frame.header_size + payload.len],
+        );
+        const final_hdr = hdr.encode();
+        @memcpy(out_buf[0..ra8_c6proto.spi_frame.header_size], &final_hdr);
+        return ra8_c6proto.spi_frame.header_size + payload.len;
+    }
+
+    /// Ingest a received ESP-Hosted-MCU SPI wire frame and process any serial control status.
+    pub fn ingestWireFrame(self: *C6HostTransport, wire: []const u8) bool {
+        self.ensureInitialized();
+        self.bridge.ingestWireFrame(wire) catch return false;
+        self.online = true;
+        self.drainControlRx();
         return true;
     }
 
-    pub fn popHciRx(self: *C6HostTransport, out: *[64]u8) ?[]const u8 {
-        if (self.hci_rx_count == 0) return null;
-        const b = self.hci_rx[self.hci_rx_tail];
-        self.hci_rx_tail = (self.hci_rx_tail + 1) % hci_ring_cap;
-        self.hci_rx_count -= 1;
-        @memcpy(out[0..b.len], b.slice());
-        return out[0..b.len];
+    pub fn sendHciFrame(self: *C6HostTransport, frame: []const u8) bool {
+        self.ensureInitialized();
+        self.bridge.sendHci(frame) catch return false;
+        return true;
+    }
+
+    pub fn popHciRx(self: *C6HostTransport, out: []u8) ?[]const u8 {
+        self.ensureInitialized();
+        const n = (self.bridge.popHci(out) catch return null) orelse return null;
+        return out[0..n];
     }
 
     pub fn sendControlJson(self: *C6HostTransport, json: []const u8) bool {
-        if (json.len == 0 or json.len > self.ctrl_tx_buf.len or self.ctrl_tx_len != 0) return false;
-        @memcpy(self.ctrl_tx_buf[0..json.len], json);
-        self.ctrl_tx_len = json.len;
+        self.ensureInitialized();
+        self.bridge.sendControl(json) catch return false;
+        self.tx_ctrl_count +%= 1;
         return true;
     }
 
     pub fn requestWifiConnect(self: *C6HostTransport, ssid: []const u8, pass: []const u8) bool {
-        var tmp: [256]u8 = undefined;
-        const msg = std.fmt.bufPrint(&tmp, "{{\"cmd\":\"wifi_connect\",\"ssid\":\"{s}\",\"pass\":\"{s}\"}}", .{ ssid, pass }) catch return false;
         self.wifi.setSsid(ssid);
         self.wifi.mode = .connecting;
+        var buf: [192]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "{{\"cmd\":\"wifi_connect\",\"ssid\":\"{s}\",\"pass\":\"{s}\"}}", .{
+            ssid, pass,
+        }) catch return false;
         return self.sendControlJson(msg);
     }
 
-    pub fn startProvisioningAp(self: *C6HostTransport) bool {
-        self.wifi.mode = .provisioning_ap;
-        self.wifi.ip_v4 = .{ 192, 168, 4, 1 };
-        self.wifi.setSsid("RA8-Espresso-Setup");
-        return self.sendControlJson("{\"cmd\":\"softap_start\",\"ssid\":\"RA8-Espresso-Setup\"}");
+    /// Service one non-blocking SPI transaction via `ra8_c6proto.SpiSocketBridge` and drain control updates.
+    pub fn poll(self: *C6HostTransport) bool {
+        self.ensureInitialized();
+        const active = self.bridge.poll() catch false;
+        if (active) self.online = true;
+        self.drainControlRx();
+        return active;
     }
 
-    /// Build a wire SPI frame (`FrameHeader` + payload) into `out` and return total bytes.
-    pub fn encodeFrame(if_type: IfType, if_num: u8, seq: u16, payload: []const u8, out: []u8) ?usize {
-        if (payload.len == 0 or payload.len > max_frame_payload) return null;
-        const total = @sizeOf(FrameHeader) + payload.len;
-        if (out.len < total) return null;
-        var hdr = FrameHeader{
-            .if_type = @backingInt(if_type),
-            .if_num = if_num,
-            .len = @intCast(payload.len),
-            .seq_num = seq,
-        };
-        hdr.checksum = hdr.computeChecksum(payload);
-        @memcpy(out[0..@sizeOf(FrameHeader)], std.mem.asBytes(&hdr));
-        @memcpy(out[@sizeOf(FrameHeader)..total], payload);
-        return total;
-    }
-
-    /// Decode and dispatch one incoming `esp-hosted-mcu` SPI frame.
-    pub fn ingestWireFrame(self: *C6HostTransport, raw: []const u8) bool {
-        if (raw.len < @sizeOf(FrameHeader)) return false;
-        var hdr: FrameHeader = undefined;
-        @memcpy(std.mem.asBytes(&hdr), raw[0..@sizeOf(FrameHeader)]);
-        if (hdr.len == 0 or @sizeOf(FrameHeader) + hdr.len > raw.len) return false;
-        const payload = raw[@sizeOf(FrameHeader) .. @sizeOf(FrameHeader) + hdr.len];
-        if (!hdr.isValid(payload)) {
-            self.stats.crc_errors +%= 1;
-            return false;
+    fn drainControlRx(self: *C6HostTransport) void {
+        var ctrl_buf: [ra8_c6proto.spi_socket_bridge.max_ctrl_frame_bytes]u8 = undefined;
+        while (true) {
+            const maybe_n = self.bridge.popControl(&ctrl_buf) catch break;
+            const n = maybe_n orelse break;
+            self.rx_ctrl_count +%= 1;
+            self.handleControlMessage(ctrl_buf[0..n]);
         }
-        self.online = true;
-        self.stats.frames_rx +%= 1;
-
-        const kind = std.enums.fromInt(IfType, hdr.if_type) orelse return false;
-        switch (kind) {
-            .hci => {
-                if (payload.len <= 64 and self.hci_rx_count < hci_ring_cap) {
-                    var b = HciBuf{ .len = @intCast(payload.len) };
-                    @memcpy(b.data[0..payload.len], payload);
-                    self.hci_rx[self.hci_rx_head] = b;
-                    self.hci_rx_head = (self.hci_rx_head + 1) % hci_ring_cap;
-                    self.hci_rx_count += 1;
-                }
-            },
-            .tcp_stream, .udp_dgram => {
-                if (hdr.if_num < max_sockets) {
-                    _ = self.sockets[hdr.if_num].pushRx(payload);
-                }
-            },
-            .serial_ctrl => self.handleControlEvent(payload),
-            .sta, .softap => {},
-        }
-        return true;
     }
 
-    fn handleControlEvent(self: *C6HostTransport, payload: []const u8) void {
-        // Compact status frame: "WIFI:1:192.168.1.42:-58:MySSID" or "WIFI:0"
-        if (std.mem.startsWith(u8, payload, "WIFI:1:")) {
-            var it = std.mem.splitScalar(u8, payload[7..], ':');
-            const ip_s = it.next() orelse return;
-            const rssi_s = it.next() orelse "-60";
-            const ssid_s = it.next() orelse "";
-            if (parseIpv4(ip_s)) |ip| {
-                self.wifi.ip_v4 = ip;
+    fn handleControlMessage(self: *C6HostTransport, msg: []const u8) void {
+        // Parse compact C6 status event: `WIFI:<connected 0|1>:<ip>:<rssi>:<ssid>`
+        if (std.mem.startsWith(u8, msg, "WIFI:")) {
+            var it = std.mem.splitScalar(u8, msg["WIFI:".len..], ':');
+            const conn_str = it.next() orelse return;
+            const ip_str = it.next() orelse return;
+            const rssi_str = it.next() orelse return;
+            const ssid_str = it.rest();
+
+            if (std.mem.eql(u8, conn_str, "1")) {
                 self.wifi.mode = .connected;
-                self.wifi.mdns_active = true;
-                self.wifi.rssi_dbm = std.fmt.parseInt(i8, rssi_s, 10) catch -60;
-                if (ssid_s.len > 0) self.wifi.setSsid(ssid_s);
-            }
-        } else if (std.mem.startsWith(u8, payload, "WIFI:0")) {
-            self.wifi.mode = .offline;
-            self.wifi.ip_v4 = .{ 0, 0, 0, 0 };
-            self.wifi.mdns_active = false;
-        }
-    }
-
-    /// Perform one non-blocking full-duplex SPI transaction when ESP32-C6 asserts HANDSHAKE.
-    pub fn poll(self: *C6HostTransport) PollStats {
-        const hal = self.hal orelse return self.stats;
-        const hs = hal.readHandshake(hal.ctx);
-        const dr = hal.readDataReady(hal.ctx);
-        if (!hs and !dr) return self.stats;
-
-        @memset(&self.tx_wire, 0);
-        @memset(&self.rx_wire, 0);
-        var tx_len: usize = 0;
-
-        if (self.hci_tx_count > 0) {
-            const b = self.hci_tx[self.hci_tx_tail];
-            self.hci_tx_tail = (self.hci_tx_tail + 1) % hci_ring_cap;
-            self.hci_tx_count -= 1;
-            self.seq_num +%= 1;
-            tx_len = encodeFrame(.hci, 0, self.seq_num, b.slice(), &self.tx_wire) orelse 0;
-        } else if (self.ctrl_tx_len > 0) {
-            const n = self.ctrl_tx_len;
-            self.ctrl_tx_len = 0;
-            self.seq_num +%= 1;
-            tx_len = encodeFrame(.serial_ctrl, 0, self.seq_num, self.ctrl_tx_buf[0..n], &self.tx_wire) orelse 0;
-        } else {
-            var sid: u8 = 0;
-            while (sid < max_sockets) : (sid += 1) {
-                if (self.sockets[sid].txAvailable() > 0) {
-                    var chunk: [max_frame_payload]u8 = undefined;
-                    const got = self.sockets[sid].popTxChunk(&chunk);
-                    if (got > 0) {
-                        const if_t: IfType = if (sid >= SocketId.sntp_udp) .udp_dgram else .tcp_stream;
-                        self.seq_num +%= 1;
-                        tx_len = encodeFrame(if_t, sid, self.seq_num, chunk[0..got], &self.tx_wire) orelse 0;
-                        break;
-                    }
-                }
+                if (parseIpv4(ip_str)) |ip| self.wifi.ip_v4 = ip;
+                self.wifi.rssi_dbm = std.fmt.parseInt(i8, rssi_str, 10) catch -60;
+                self.wifi.setSsid(ssid_str);
+                self.online = true;
+            } else {
+                self.wifi.mode = .offline;
             }
         }
-
-        if (tx_len == 0 and !dr) return self.stats;
-        const xfer_len = @max(tx_len, @sizeOf(FrameHeader) + 64);
-        hal.setCs(hal.ctx, true);
-        hal.transfer(hal.ctx, self.tx_wire[0..xfer_len], self.rx_wire[0..xfer_len]);
-        hal.setCs(hal.ctx, false);
-
-        if (tx_len > 0) self.stats.frames_tx +%= 1;
-        _ = self.ingestWireFrame(self.rx_wire[0..xfer_len]);
-        return self.stats;
     }
 
     pub fn otaTransport(self: *C6HostTransport) ota.C6Transport {
@@ -597,6 +361,39 @@ pub const C6HostTransport = struct {
         };
     }
 
+    /// Build a `fw_ota.c6_coprocessor_ota.Transport` backed by this ESP-Hosted SPI link.
+    pub fn fwOtaTransport(self: *C6HostTransport) c6_fw_ota.Transport {
+        const Impl = struct {
+            fn begin(ctx: ?*anyopaque, meta: c6_fw_ota.ImageMeta) u16 {
+                const s: *C6HostTransport = @ptrCast(@alignCast(ctx.?));
+                otaBeginFn(@ptrCast(s), meta.total_bytes) catch return 0x103;
+                return 0;
+            }
+            fn chunk(ctx: ?*anyopaque, seq: u32, _: u32, data: []const u8, crc32: u32) u16 {
+                const s: *C6HostTransport = @ptrCast(@alignCast(ctx.?));
+                otaWriteChunkFn(@ptrCast(s), seq, data, crc32) catch return 0x103;
+                return 0;
+            }
+            fn end(ctx: ?*anyopaque, _: u32, crc32: u32) u16 {
+                const s: *C6HostTransport = @ptrCast(@alignCast(ctx.?));
+                otaEndFn(@ptrCast(s), crc32) catch return 0x103;
+                return 0;
+            }
+            fn reboot(ctx: ?*anyopaque) u16 {
+                const s: *C6HostTransport = @ptrCast(@alignCast(ctx.?));
+                s.bridge.hardwareReset(false);
+                return 0;
+            }
+        };
+        return .{
+            .ctx = @ptrCast(self),
+            .beginFn = &Impl.begin,
+            .writeChunkFn = &Impl.chunk,
+            .endFn = &Impl.end,
+            .rebootFn = &Impl.reboot,
+        };
+    }
+
     fn otaBeginFn(ctx: *anyopaque, total_size: u32) ota.OtaError!void {
         const self: *C6HostTransport = @ptrCast(@alignCast(ctx));
         var tmp: [96]u8 = undefined;
@@ -607,7 +404,7 @@ pub const C6HostTransport = struct {
     fn otaWriteChunkFn(ctx: *anyopaque, _: u32, data: []const u8, _: u32) ota.OtaError!void {
         const self: *C6HostTransport = @ptrCast(@alignCast(ctx));
         if (data.len > ota.max_c6_chunk_bytes) return error.InvalidArg;
-        self.stats.frames_tx +%= 1;
+        _ = self.bridge.sendControl(data) catch {};
     }
 
     fn otaEndFn(ctx: *anyopaque, expected_crc32: u32) ota.OtaError!void {
@@ -621,12 +418,9 @@ pub const C6HostTransport = struct {
         return 0x0001_0000;
     }
 
-    fn otaHardwareResetFn(ctx: *anyopaque, _: bool) void {
+    fn otaHardwareResetFn(ctx: *anyopaque, enter_bootloader: bool) void {
         const self: *C6HostTransport = @ptrCast(@alignCast(ctx));
-        if (self.hal) |h| {
-            h.setReset(h.ctx, true);
-            h.setReset(h.ctx, false);
-        }
+        self.bridge.hardwareReset(enter_bootloader);
     }
 };
 
@@ -641,9 +435,9 @@ fn parseIpv4(s: []const u8) ?[4]u8 {
     return if (idx == 4) out else null;
 }
 
-test "C6HostTransport frames SPI HCI/TCP/control packets and parses HCI H4 events" {
+test "C6HostTransport uses canonical ra8_c6proto SpiSocketBridge framing and HCI H4 parser" {
     const MockHal = struct {
-        rx_frame: [@sizeOf(FrameHeader) + max_frame_payload]u8 = @splat(0),
+        rx_frame: [ra8_c6proto.spi_host.default_frame_bytes]u8 = @splat(0),
         rx_ready: bool = false,
         last_tx_len: usize = 0,
 
@@ -656,7 +450,8 @@ test "C6HostTransport frames SPI HCI/TCP/control packets and parses HCI H4 event
         }
         fn cs(_: *anyopaque, _: bool) void {}
         fn rst(_: *anyopaque, _: bool) void {}
-        fn xfer(ctx: *anyopaque, tx: []const u8, rx: []u8) void {
+        fn boot(_: *anyopaque, _: bool) void {}
+        fn xfer(ctx: *anyopaque, tx: []const u8, rx: []u8) ra8_c6proto.spi_host.TransportError!void {
             const m: *@This() = @ptrCast(@alignCast(ctx));
             m.last_tx_len = tx.len;
             const n = @min(rx.len, m.rx_frame.len);
@@ -672,10 +467,11 @@ test "C6HostTransport frames SPI HCI/TCP/control packets and parses HCI H4 event
         .readDataReady = &MockHal.dr,
         .setCs = &MockHal.cs,
         .setReset = &MockHal.rst,
+        .setBoot = &MockHal.boot,
         .transfer = &MockHal.xfer,
     });
 
-    // Inject Wi-Fi connected status event from C6.
+    // Inject Wi-Fi connected status event from C6 over canonical 12-byte ESP-Hosted header + checksum.
     const status_msg = "WIFI:1:192.168.1.77:-54:HomeEspresso";
     _ = C6HostTransport.encodeFrame(.serial_ctrl, 0, 1, status_msg, &mock.rx_frame).?;
     mock.rx_ready = true;
@@ -687,6 +483,7 @@ test "C6HostTransport frames SPI HCI/TCP/control packets and parses HCI H4 event
     try std.testing.expectEqual(@as(i8, -54), c6.wifi.rssi_dbm);
 
     // Inject TCP HTTP bytes into socket 0 and read via StreamTransport.
+    @memset(&mock.rx_frame, 0);
     _ = C6HostTransport.encodeFrame(.tcp_stream, SocketId.http, 2, "GET / HTTP/1.1\r\n", &mock.rx_frame).?;
     mock.rx_ready = true;
     _ = c6.poll();
@@ -694,7 +491,7 @@ test "C6HostTransport frames SPI HCI/TCP/control packets and parses HCI H4 event
     const rn = try c6.streamFor(SocketId.http).read(&rbuf);
     try std.testing.expectEqualStrings("GET / HTTP/1.1\r\n", rbuf[0..rn]);
 
-    // Parse HCI H4 LE Connection Complete event.
+    // Parse HCI H4 LE Connection Complete event via ra8_c6proto.parseHciH4.
     const conn_evt = [_]u8{ 0x04, 0x3E, 14, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 1, 2, 3, 4, 5, 6, 0x08, 0x00 };
     const ev = parseHciH4(&conn_evt);
     switch (ev) {

@@ -362,7 +362,7 @@ test "E2E (RA8FW-2294): C6 SPI/TCP/HCI transport, mDNS ra8-espresso.local, Wi-Fi
     try std.testing.expectEqual(net.c6_transport.WifiMode.connecting, c6.wifi.mode);
 
     // 2. C6 confirms association + IP -> mDNS answers ra8-espresso.local A query!
-    var wire: [@sizeOf(net.c6_transport.FrameHeader) + 64]u8 = undefined;
+    var wire: [128]u8 = undefined;
     const wlen = net.c6_transport.C6HostTransport.encodeFrame(
         .serial_ctrl,
         0,
