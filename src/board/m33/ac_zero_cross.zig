@@ -136,8 +136,8 @@ pub const AcActuatorEngine = struct {
     fn syncOutputs(self: *AcActuatorEngine, ext_out: ext_ac.ActuatorOutputs) ActuatorOutputs {
         self.outputs = .{
             .safety_relay_closed = ext_out.safety_relay_closed,
-            .boiler_ssr_on = ext_out.heater_ssr_on,
-            .ulka_triac_on = ext_out.pump_triac_on,
+            .boiler_ssr_on = ext_out.primary_ssr_on,
+            .ulka_triac_on = ext_out.aux_triac_on,
             .solenoid_open = ext_out.solenoid_open,
             .bldc_pwm_permille = ext_out.bldc_pwm_permille,
         };
@@ -196,7 +196,7 @@ pub const AcActuatorEngine = struct {
         const cs = safety.CriticalSection.enter();
         defer cs.exit();
         self.inner.cfg = self.cfg.toExtConfig();
-        self.inner.onBldcTachIsr(now_us);
+        self.inner.bldc.onTachPulseIsr(now_us, self.cfg.toExtConfig());
         _ = self.syncOutputs(self.inner.outputs);
     }
 
@@ -204,7 +204,7 @@ pub const AcActuatorEngine = struct {
         const cs = safety.CriticalSection.enter();
         defer cs.exit();
         self.inner.cfg = self.cfg.toExtConfig();
-        const stalled = self.inner.isBldcStalled(now_us);
+        const stalled = self.inner.bldc.poll(now_us, self.cfg.toExtConfig());
         _ = self.syncOutputs(self.inner.outputs);
         return stalled;
     }

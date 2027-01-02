@@ -32,6 +32,7 @@ pub const RtdFaultKind = enum(u8) {
     spi_fail = 4,
 };
 
+pub const Max31865Config = RtdConfig;
 pub const RtdConfig = struct {
     r0_ohm: f32 = 1000.0,
     /// Precision 4.02 kOhm 0.1% reference resistor on BOM (matches `gaggia_e24.profile.rtd_r_ref_ohm`).

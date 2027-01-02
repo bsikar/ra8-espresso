@@ -32,14 +32,8 @@ fn resolveFwModules(
         .optimize = optimize,
         .off_target = (target.result.os.tag != .freestanding),
     });
-    const tm_dep = b.dependency("ra8_target_model", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const rpc_dep = b.dependency("fw_rpc", .{
-        .target = target,
-        .optimize = optimize,
-    });
+    const tm_dep = b.dependency("ra8_target_model", .{});
+    const rpc_dep = b.dependency("fw_rpc", .{});
     return .{
         .ra8_hal = fw_dep.module("ra8_hal"),
         .ra8_regs = fw_dep.module("ra8_regs"),

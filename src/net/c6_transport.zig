@@ -29,7 +29,7 @@ pub const SpiHal = ra8_c6proto.BusHal;
 pub const ParsedHciEvent = ra8_c6proto.ParsedHciEvent;
 pub const parseHciH4 = ra8_c6proto.parseHciH4;
 pub const FrameHeader = ra8_c6proto.Header;
-pub const max_frame_payload: usize = ra8_c6proto.spi_host.default_frame_bytes - ra8_c6proto.spi_frame.header_size;
+pub const max_frame_payload: usize = ra8_c6proto.Frame.max_payload;
 
 pub const SocketId = struct {
     pub const http: u4 = 0;
@@ -132,16 +132,16 @@ pub const Ra8d2C6Spi = struct {
 fn noopBusHal() SpiHal {
     const Noop = struct {
         var dummy: u8 = 0;
-        fn hs(_: *anyopaque) bool {
+        fn hs(_: ?*anyopaque) bool {
             return false;
         }
-        fn dr(_: *anyopaque) bool {
+        fn dr(_: ?*anyopaque) bool {
             return false;
         }
-        fn cs(_: *anyopaque, _: bool) void {}
-        fn rst(_: *anyopaque, _: bool) void {}
-        fn boot(_: *anyopaque, _: bool) void {}
-        fn xfer(_: *anyopaque, _: []const u8, rx: []u8) ra8_c6proto.spi_host.TransportError!void {
+        fn cs(_: ?*anyopaque, _: bool) void {}
+        fn rst(_: ?*anyopaque, _: bool) void {}
+        fn boot(_: ?*anyopaque, _: bool) void {}
+        fn xfer(_: ?*anyopaque, _: []const u8, rx: []u8) ra8_c6proto.spi_host.TransportError!void {
             @memset(rx, 0);
         }
     };
@@ -244,30 +244,28 @@ pub const C6HostTransport = struct {
         payload: []const u8,
         out_buf: []u8,
     ) ?usize {
-        if (out_buf.len < ra8_c6proto.spi_frame.header_size + payload.len) return null;
+        const hlen = ra8_c6proto.Frame.header_bytes;
+        if (out_buf.len < hlen + payload.len) return null;
         var hdr = ra8_c6proto.Header{
-            .if_type_and_num = ra8_c6proto.Header.packIf(ch.toIfType(), socket_id),
+            .if_type = ch.toIfType(),
+            .if_num = socket_id,
             .len = @intCast(payload.len),
-            .offset = ra8_c6proto.spi_frame.header_size,
+            .offset = hlen,
             .checksum = 0,
             .seq_num = seq,
             .pkt_type = if (ch == .hci and payload.len > 0) payload[0] else 0,
         };
-        const hdr_bytes = hdr.encode();
-        @memcpy(out_buf[0..ra8_c6proto.spi_frame.header_size], &hdr_bytes);
-        @memcpy(out_buf[ra8_c6proto.spi_frame.header_size..][0..payload.len], payload);
-        hdr.checksum = ra8_c6proto.spi_frame.computeChecksum(
-            out_buf[0 .. ra8_c6proto.spi_frame.header_size + payload.len],
-        );
-        const final_hdr = hdr.encode();
-        @memcpy(out_buf[0..ra8_c6proto.spi_frame.header_size], &final_hdr);
-        return ra8_c6proto.spi_frame.header_size + payload.len;
+        hdr.encode(out_buf[0..hlen]);
+        @memcpy(out_buf[hlen..][0..payload.len], payload);
+        hdr.checksum = ra8_c6proto.spi_frame.computeChecksum(out_buf[0 .. hlen + payload.len]);
+        hdr.encode(out_buf[0..hlen]);
+        return hlen + payload.len;
     }
 
     /// Ingest a received ESP-Hosted-MCU SPI wire frame and process any serial control status.
     pub fn ingestWireFrame(self: *C6HostTransport, wire: []const u8) bool {
         self.ensureInitialized();
-        self.bridge.ingestWireFrame(wire) catch return false;
+        if (!self.bridge.ingestWireFrame(wire)) return false;
         self.online = true;
         self.drainControlRx();
         return true;
@@ -281,7 +279,7 @@ pub const C6HostTransport = struct {
 
     pub fn popHciRx(self: *C6HostTransport, out: []u8) ?[]const u8 {
         self.ensureInitialized();
-        const n = (self.bridge.popHci(out) catch return null) orelse return null;
+        const n = (self.bridge.popHciRx(out) catch return null) orelse return null;
         return out[0..n];
     }
 
@@ -314,7 +312,7 @@ pub const C6HostTransport = struct {
     fn drainControlRx(self: *C6HostTransport) void {
         var ctrl_buf: [ra8_c6proto.spi_socket_bridge.max_ctrl_frame_bytes]u8 = undefined;
         while (true) {
-            const maybe_n = self.bridge.popControl(&ctrl_buf) catch break;
+            const maybe_n = self.bridge.popControlRx(&ctrl_buf) catch break;
             const n = maybe_n orelse break;
             self.rx_ctrl_count +%= 1;
             self.handleControlMessage(ctrl_buf[0..n]);
@@ -437,22 +435,22 @@ fn parseIpv4(s: []const u8) ?[4]u8 {
 
 test "C6HostTransport uses canonical ra8_c6proto SpiSocketBridge framing and HCI H4 parser" {
     const MockHal = struct {
-        rx_frame: [ra8_c6proto.spi_host.default_frame_bytes]u8 = @splat(0),
+        rx_frame: [ra8_c6proto.Frame.bytes]u8 = @splat(0),
         rx_ready: bool = false,
         last_tx_len: usize = 0,
 
-        fn hs(_: *anyopaque) bool {
+        fn hs(_: ?*anyopaque) bool {
             return true;
         }
-        fn dr(ctx: *anyopaque) bool {
-            const m: *@This() = @ptrCast(@alignCast(ctx));
+        fn dr(ctx: ?*anyopaque) bool {
+            const m: *@This() = @ptrCast(@alignCast(ctx.?));
             return m.rx_ready;
         }
-        fn cs(_: *anyopaque, _: bool) void {}
-        fn rst(_: *anyopaque, _: bool) void {}
-        fn boot(_: *anyopaque, _: bool) void {}
-        fn xfer(ctx: *anyopaque, tx: []const u8, rx: []u8) ra8_c6proto.spi_host.TransportError!void {
-            const m: *@This() = @ptrCast(@alignCast(ctx));
+        fn cs(_: ?*anyopaque, _: bool) void {}
+        fn rst(_: ?*anyopaque, _: bool) void {}
+        fn boot(_: ?*anyopaque, _: bool) void {}
+        fn xfer(ctx: ?*anyopaque, tx: []const u8, rx: []u8) ra8_c6proto.spi_host.TransportError!void {
+            const m: *@This() = @ptrCast(@alignCast(ctx.?));
             m.last_tx_len = tx.len;
             const n = @min(rx.len, m.rx_frame.len);
             @memcpy(rx[0..n], m.rx_frame[0..n]);

@@ -172,9 +172,9 @@ pub const Cpu0MramOtaBackend = struct {
         return net.ota_dualchip.verifyEd25519(&pubkey, digest, sig);
     }
 
-    fn saveMeta(ctx: *anyopaque, meta: net.ota_dualchip.BankMetadata) net.ota_dualchip.OtaError!void {
+    fn saveMeta(ctx: *anyopaque, meta: *const net.ota_dualchip.BankMetadata) net.ota_dualchip.OtaError!void {
         const self: *Cpu0MramOtaBackend = @ptrCast(@alignCast(ctx));
-        self.meta = meta;
+        self.meta = meta.*;
     }
 
     fn loadMeta(ctx: *anyopaque) net.ota_dualchip.OtaError!net.ota_dualchip.BankMetadata {
@@ -593,9 +593,6 @@ pub const Cpu0CommsRuntime = struct {
                             true,
                         );
                     }
-                },
-                .ble_scan => {
-                    _ = self.ble_mgr.client.startScan();
                 },
             }
         }

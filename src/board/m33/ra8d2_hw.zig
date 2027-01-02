@@ -584,7 +584,7 @@ pub fn mramNvsLoadSchedule(
     const a_ok = a.isValid();
     const b_ok = b.isValid();
     if (a_ok and b_ok) {
-        return if (b.generation > a.generation) b else a;
+        return if (b.seq > a.seq) b else a;
     }
     if (a_ok) return a;
     if (b_ok) return b;
@@ -601,13 +601,13 @@ pub fn mramNvsCommitSchedule(
     const a_ok = slot_a.isValid();
     const b_ok = slot_b.isValid();
     const use_b = if (a_ok and b_ok)
-        slot_a.generation >= slot_b.generation
+        slot_a.seq >= slot_b.seq
     else
         a_ok;
 
-    next.generation = @max(
-        if (a_ok) slot_a.generation else 0,
-        if (b_ok) slot_b.generation else 0,
+    next.seq = @max(
+        if (a_ok) slot_a.seq else 0,
+        if (b_ok) slot_b.seq else 0,
     ) +% 1;
     next.seal();
 
@@ -639,11 +639,11 @@ test "ra8d2_hw sources canonical silicon bases from ra8_target_model and selects
     try std.testing.expectEqual(@as(u4, 11), PinBits.p4_scale_drdy);
 
     var a = rtc.MramScheduleRecord{};
-    a.generation = 4;
+    a.seq = 4;
     a.seal();
     var b = rtc.MramScheduleRecord{};
-    b.generation = 7;
+    b.seq = 7;
     b.seal();
     const picked = mramNvsLoadSchedule(&a, &b);
-    try std.testing.expectEqual(@as(u32, 7), picked.generation);
+    try std.testing.expectEqual(@as(u32, 7), picked.seq);
 }
