@@ -9,8 +9,8 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const build_options = @import("build_options");
 const board = @import("board");
-const plant = @import("plant");
 const ui = @import("ui");
 const ble = @import("ble");
 const net = @import("net");
@@ -82,10 +82,36 @@ pub var g_last_touch_pressed: bool = false;
 pub var g_glcdc_vsync_irqs: u32 = 0;
 pub var g_touch_irqs: u32 = 0;
 
-/// Minimal zero-heap MRAM OTA backend wired to CPU0 hardware safe-standby check.
+fn parseHexNibble(ch: u8) ?u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => null,
+    };
+}
+
+fn parseOtaPubkey(hex_opt: ?[]const u8) ?[net.ota_dualchip.ed25519_pubkey_len]u8 {
+    const hex = hex_opt orelse return null;
+    if (hex.len != net.ota_dualchip.ed25519_pubkey_len * 2) return null;
+    var out: [net.ota_dualchip.ed25519_pubkey_len]u8 = undefined;
+    for (&out, 0..) |*slot, i| {
+        const hi = parseHexNibble(hex[i * 2]) orelse return null;
+        const lo = parseHexNibble(hex[i * 2 + 1]) orelse return null;
+        slot.* = (hi << 4) | lo;
+    }
+    return out;
+}
+
+/// Fail-closed CPU0 MRAM OTA backend wired to hardware safe-standby interlock.
+/// Hardware MRAM flash operations return `error.OtaBackendUnavailable` until wired to `ra8_hal.flash`,
+/// and unprovisioned builds (no `-Dota-pubkey`) reject all OTA image signatures.
 const Cpu0MramOtaBackend = struct {
     ipc_ref: *ui.schedule.SharedIpcMemory,
     meta: net.ota_dualchip.BankMetadata = .{},
+
+    const provisioned_ota_pubkey: ?[net.ota_dualchip.ed25519_pubkey_len]u8 =
+        parseOtaPubkey(build_options.ota_pubkey_hex);
 
     fn loadMeta(ctx: *anyopaque) net.ota_dualchip.OtaError!net.ota_dualchip.BankMetadata {
         const self: *Cpu0MramOtaBackend = @ptrCast(@alignCast(ctx));
@@ -95,22 +121,22 @@ const Cpu0MramOtaBackend = struct {
         const self: *Cpu0MramOtaBackend = @ptrCast(@alignCast(ctx));
         self.meta = meta.*;
     }
-    fn eraseBank(_: *anyopaque, _: u8) net.ota_dualchip.OtaError!void {}
-    fn writeBank(_: *anyopaque, _: u8, _: u32, _: []const u8) net.ota_dualchip.OtaError!void {}
-    fn readBank(_: *anyopaque, _: u8, _: u32, out: []u8) net.ota_dualchip.OtaError!void {
-        @memset(out, 0);
+    fn eraseBank(_: *anyopaque, _: u8) net.ota_dualchip.OtaError!void {
+        return error.OtaBackendUnavailable;
     }
-    fn setStartupBank(_: *anyopaque, _: u8) net.ota_dualchip.OtaError!void {}
-    /// Device OTA Ed25519 verifying key (provisioned per release build).
-    const pinned_ota_pubkey: [net.ota_dualchip.ed25519_pubkey_len]u8 = .{
-        0xD7, 0x5A, 0x98, 0x01, 0x82, 0xB1, 0x0A, 0xB7,
-        0xD5, 0x4B, 0xFE, 0xD3, 0xC9, 0x64, 0x07, 0x3A,
-        0x0E, 0xE1, 0x72, 0xF3, 0xDA, 0xA6, 0x23, 0x25,
-        0xAF, 0x02, 0x1A, 0x68, 0xF7, 0x07, 0x51, 0x1A,
-    };
+    fn writeBank(_: *anyopaque, _: u8, _: u32, _: []const u8) net.ota_dualchip.OtaError!void {
+        return error.OtaBackendUnavailable;
+    }
+    fn readBank(_: *anyopaque, _: u8, _: u32, _: []u8) net.ota_dualchip.OtaError!void {
+        return error.OtaBackendUnavailable;
+    }
+    fn setStartupBank(_: *anyopaque, _: u8) net.ota_dualchip.OtaError!void {
+        return error.OtaBackendUnavailable;
+    }
 
     fn verifySig(_: *anyopaque, digest: *const [32]u8, sig: []const u8) bool {
-        return net.ota_dualchip.verifyEd25519Manifest(&pinned_ota_pubkey, digest, sig);
+        const pubkey = provisioned_ota_pubkey orelse return false;
+        return net.ota_dualchip.verifyEd25519Manifest(&pubkey, digest, sig);
     }
     fn requestReboot(_: *anyopaque) void {
         if (comptime is_freestanding) {
@@ -343,28 +369,7 @@ pub const Cpu0CommsRuntime = struct {
     }
 
     fn applyIpcPayload(ipc_mem: *ui.schedule.SharedIpcMemory, p: net.ipc_bridge.IpcCommandPayload) void {
-        var cmd = ui.schedule.Command{
-            .cmd_id = p.cmd_id,
-            .m85_heartbeat_ms = p.m85_heartbeat_ms,
-            .target_brew_temp_c_x100 = p.target_brew_temp_c_x100,
-            .target_steam_temp_c_x100 = p.target_steam_temp_c_x100,
-            .target_pressure_bar_x1000 = p.target_pressure_bar_x1000,
-            .rtc_year = p.rtc_year,
-            .cmd_type = p.cmd_type,
-            .profile_id = p.profile_id,
-            .requested_mode = p.requested_mode,
-            .auto_sleep_min = p.auto_sleep_min,
-            .rtc_month = p.rtc_month,
-            .rtc_day = p.rtc_day,
-            .rtc_weekday = p.rtc_weekday,
-            .rtc_hour = p.rtc_hour,
-            .rtc_minute = p.rtc_minute,
-            .rtc_second = p.rtc_second,
-        };
-        for (p.schedule_days, 0..) |d, i| {
-            cmd.schedule_days[i] = .{ .enabled = d.enabled, .hour = d.hour, .minute = d.minute, .reserved = 0 };
-        }
-        ui.schedule.writeCommandSeqlock(&ipc_mem.mailbox, cmd);
+        ui.schedule.writeCommandSeqlock(&ipc_mem.mailbox, p);
     }
 
     /// One deterministic non-blocking tick of ESP32-C6 SPI, BLE/NAU7802 BBW, HTTP/WS, MQTT, mDNS, SNTP & IPC bridge.
@@ -377,13 +382,11 @@ pub const Cpu0CommsRuntime = struct {
     ) bool {
         var sent_ipc = false;
 
-        // 1. Pump outbound BLE HCI frames into C6 SPI queue and poll C6 full-duplex link.
         while (self.ble_mgr.client.popTx()) |f| {
             if (!self.c6.sendHciFrame(f.slice())) break;
         }
         _ = self.c6.poll();
 
-        // 2. Dispatch incoming BLE HCI H4 events & ACL notifications from ESP32-C6.
         var hci_buf: [64]u8 = undefined;
         while (self.c6.popHciRx(&hci_buf)) |pkt| {
             switch (net.c6_transport.parseHciH4(pkt)) {
@@ -411,7 +414,6 @@ pub const Cpu0CommsRuntime = struct {
             }
         }
 
-        // 3. Synchronize shot lifecycle with BLE/NAU7802 auto-tare, BBW predictive stop & M33 ScaleLiveBridge.
         if (snap) |s| {
             const is_brewing = ui.schedule.MachineMode.fromRaw(s.mode) == .brewing;
             if (is_brewing and !self.was_brewing) {
@@ -451,13 +453,11 @@ pub const Cpu0CommsRuntime = struct {
             sent_ipc = true;
         }
 
-        // 4. Sync M33 telemetry into EspressoNetState + dashboard (with BLE or wired NAU7802 scale state).
         if (snap) |s| {
             self.sync_tracker.syncTelemetry(&self.net_state, s, ui_scale.weight_g_x10);
             dash.onTelemetry(s, ui_scale);
         }
 
-        // 5. Apply newly provisioned Wi-Fi credentials (from SoftAP or Improv BLE).
         if (self.prov.pending_apply and self.prov.creds.valid) {
             if (self.c6.requestWifiConnect(self.prov.creds.ssidSlice(), self.prov.creds.passSlice())) {
                 self.prov.pending_apply = false;
@@ -472,7 +472,6 @@ pub const Cpu0CommsRuntime = struct {
             }
         }
 
-        // 6. Service HTTP/WS server (socket 0), MQTT (socket 1), SNTP (socket 2), and mDNS (socket 3).
         if (self.c6.sockets[net.c6_transport.SocketId.http].rxAvailable() > 0) {
             _ = self.web.serveOne(self.c6.streamFor(net.c6_transport.SocketId.http)) catch {};
         }
@@ -514,7 +513,6 @@ pub const Cpu0CommsRuntime = struct {
             }
         }
 
-        // 7. Upload edited multi-stage ProfileProgram via CRC32 ActiveProfileSlot if queued by UI.
         if (!sent_ipc) {
             if (dash.takePendingProfileProgram()) |prog| {
                 if (ipc_mem.profile_slot.publish(prog)) {
@@ -530,7 +528,6 @@ pub const Cpu0CommsRuntime = struct {
             }
         }
 
-        // 8. Drain queued REST/MQTT commands into ESP1 SharedBlock when no local UI command preempted.
         if (!sent_ipc) {
             self.net_cmd_seq +%= 1;
             switch (net.ipc_bridge.drainNextCommand(&self.net_state, self.net_cmd_seq, now_ms)) {
@@ -910,8 +907,6 @@ test "CPU0 links BLE + Net + ESP32-C6 transport + IPC bridge + ProfileProgram up
     try std.testing.expect(@sizeOf(ui.framebuffer.Surface(.clut8_double)) <= board.linker_contract.sram_display_fb.size);
     try std.testing.expectEqual(@as(usize, 48), g_vectors.len);
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(OfsOptionBlock));
-    const p = plant.PlantParams{};
-    try std.testing.expect(p.validate());
 
     // End-to-end host verification of Cpu0CommsRuntime (BLE scale -> UI + M33 IPC + Net bridge + Wi-Fi status).
     var ipc_mem = ui.schedule.SharedIpcMemory{};
@@ -965,14 +960,12 @@ test "CPU0 dispatches all UiAction variants and bridges wired NAU7802 scale to U
     var rt: Cpu0CommsRuntime = undefined;
     rt.initInPlace(&ipc_mem, spi.hal());
 
-    // 1. ble_scan_toggle transitions idle -> scanning -> idle.
     try std.testing.expectEqual(ble.gatt_client.ClientState.idle, rt.ble_mgr.client.state);
     try std.testing.expect(!rt.dispatchUiAction(.ble_scan_toggle, 100, &ipc_mem, &dash));
     try std.testing.expectEqual(ble.gatt_client.ClientState.scanning, rt.ble_mgr.client.state);
     try std.testing.expect(!rt.dispatchUiAction(.ble_scan_toggle, 150, &ipc_mem, &dash));
     try std.testing.expectEqual(ble.gatt_client.ClientState.idle, rt.ble_mgr.client.state);
 
-    // 2. Wired NAU7802 scale reading feeds UI + ScaleLiveBridge when no BLE scale is connected.
     rt.wired_scale.counts_per_gram = 1_000.0;
     _ = rt.wired_scale.ingestRawCounts(12_500, 200);
     var tel = ui.schedule.Telemetry{};
@@ -982,15 +975,49 @@ test "CPU0 dispatches all UiAction variants and bridges wired NAU7802 scale to U
     try std.testing.expectEqual(@as(i32, 125), dash.scale.weight_g_x10);
     try std.testing.expect(ipc_mem.scale_live.valid != 0);
 
-    // 3. ble_tare zeros wired NAU7802 scale cleanly.
     try std.testing.expect(!rt.dispatchUiAction(.ble_tare, 300, &ipc_mem, &dash));
     try std.testing.expectEqual(@as(i32, 12_500), rt.wired_scale.tare_counts);
 
-    // 4. ota_check_or_reboot confirms pending_confirm boot safely.
     rt.ra8_ota.meta.pending_confirm = 1;
     rt.ra8_ota.meta.staged_version = 2;
     rt.ra8_ota.meta.seal();
     rt.ra8_ota.phase = .pending_confirm;
     try std.testing.expect(!rt.dispatchUiAction(.ota_check_or_reboot, 400, &ipc_mem, &dash));
     try std.testing.expectEqual(net.ota_dualchip.Ra8Phase.confirmed, rt.ra8_ota.phase);
+}
+
+test "CPU0 OTA backend fails closed on unprovisioned builds and unimplemented MRAM flash ops" {
+    var ipc_mem = ui.schedule.SharedIpcMemory{};
+    var ota_be = Cpu0MramOtaBackend{ .ipc_ref = &ipc_mem };
+    const be = ota_be.backend();
+
+    // Unimplemented MRAM hardware operations must return OtaBackendUnavailable (never silent no-op).
+    try std.testing.expectError(error.OtaBackendUnavailable, be.eraseBank(be.ctx, 1));
+    try std.testing.expectError(error.OtaBackendUnavailable, be.writeBank(be.ctx, 1, 0, "abc"));
+    var read_buf: [8]u8 = @splat(0xAA);
+    try std.testing.expectError(error.OtaBackendUnavailable, be.readBank(be.ctx, 1, 0, &read_buf));
+    try std.testing.expectError(error.OtaBackendUnavailable, be.setStartupBank(be.ctx, 1));
+
+    // Unprovisioned default build must refuse signatures even from RFC 8032 Test Vector 1.
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const rfc8032_seed = [_]u8{
+        0x9D, 0x61, 0xB1, 0x9D, 0xEF, 0xFD, 0x5A, 0x60,
+        0xBA, 0x84, 0x4A, 0xF4, 0x92, 0xEC, 0x2C, 0xC4,
+        0x44, 0x49, 0xC5, 0x69, 0x7B, 0x32, 0x69, 0x19,
+        0x70, 0x3B, 0xAC, 0x03, 0x1C, 0xAE, 0x7F, 0x60,
+    };
+    const rfc8032_kp = try Ed25519.KeyPair.generateDeterministic(rfc8032_seed);
+    const digest: [32]u8 = @splat(0x5A);
+    const sig = (try rfc8032_kp.sign(&digest, null)).toBytes();
+    if (build_options.ota_pubkey_hex == null) {
+        try std.testing.expect(!be.verifySignature(be.ctx, &digest, &sig));
+    }
+
+    // parseOtaPubkey rejects null/short/bad hex and decodes valid 64-hex keys.
+    try std.testing.expect(parseOtaPubkey(null) == null);
+    try std.testing.expect(parseOtaPubkey("deadbeef") == null);
+    try std.testing.expect(parseOtaPubkey("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") == null);
+    const parsed = parseOtaPubkey("0101010101010101010101010101010101010101010101010101010101010101").?;
+    try std.testing.expectEqual(@as(u8, 0x01), parsed[0]);
+    try std.testing.expectEqual(@as(u8, 0x01), parsed[31]);
 }

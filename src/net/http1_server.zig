@@ -764,6 +764,7 @@ pub const EspressoWebServer = struct {
                 switch (err) {
                     error.SignatureInvalid => try w.sendJson(.forbidden, "{\"error\":\"signature_invalid\"}", req.keep_alive),
                     error.AntiRollbackViolation => try w.sendJson(.conflict, "{\"error\":\"anti_rollback_violation\"}", req.keep_alive),
+                    error.OtaBackendUnavailable => try w.sendJson(.service_unavailable, "{\"error\":\"ota_backend_unavailable\"}", req.keep_alive),
                     else => try w.sendJson(.conflict, "{\"error\":\"ota_begin_failed\"}", req.keep_alive),
                 }
                 return;
@@ -778,8 +779,12 @@ pub const EspressoWebServer = struct {
                 return;
             };
             const off = parseUintParam(req.queryParam("offset")) orelse mgr.bytes_written;
-            mgr.writeChunk(off, body) catch {
-                try w.sendJson(.conflict, "{\"error\":\"ota_chunk_failed\"}", req.keep_alive);
+            mgr.writeChunk(off, body) catch |err| {
+                if (err == error.OtaBackendUnavailable) {
+                    try w.sendJson(.service_unavailable, "{\"error\":\"ota_backend_unavailable\"}", req.keep_alive);
+                } else {
+                    try w.sendJson(.conflict, "{\"error\":\"ota_chunk_failed\"}", req.keep_alive);
+                }
                 return;
             };
             try w.sendJson(.ok, "{\"ok\":true}", req.keep_alive);
@@ -794,10 +799,10 @@ pub const EspressoWebServer = struct {
             const in_standby = self.net_state.telemetry.mode == .standby;
             const relay_open = !self.net_state.telemetry.relay_closed;
             mgr.finalizeAndCommitIfSafe(in_standby, relay_open) catch |err| {
-                if (err == error.UnsafeMachineState) {
-                    try w.sendJson(.conflict, "{\"error\":\"unsafe_machine_state\"}", req.keep_alive);
-                } else {
-                    try w.sendJson(.conflict, "{\"error\":\"ota_finalize_failed\"}", req.keep_alive);
+                switch (err) {
+                    error.UnsafeMachineState => try w.sendJson(.conflict, "{\"error\":\"unsafe_machine_state\"}", req.keep_alive),
+                    error.OtaBackendUnavailable => try w.sendJson(.service_unavailable, "{\"error\":\"ota_backend_unavailable\"}", req.keep_alive),
+                    else => try w.sendJson(.conflict, "{\"error\":\"ota_finalize_failed\"}", req.keep_alive),
                 }
                 return;
             };
@@ -1509,7 +1514,7 @@ test "EspressoWebServer supports HEAD /, multi-profile import, 7-day schedule, a
     try std.testing.expect(std.mem.startsWith(u8, pipe.writtenTx(), "HTTP/1.1 503 Service Unavailable"));
 }
 
-test "RA8FW-2202 & RA8FW-2230: fail-closed auth, CSRF/Content-Type guards, and minInt(i64) formatting/parsing" {
+test "fail-closed auth, CSRF/Content-Type guards, and minInt(i64) formatting/parsing" {
     // 1) Fail-closed when no auth token is configured on mutating /api/command
     var st = state.EspressoNetState.init();
     var web = EspressoWebServer.init(&st, null, null);

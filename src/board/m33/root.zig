@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Public module root and integrated zero-heap RA8D2 Cortex-M33 espresso safety
-//! and real-time control core (RA8FW-2083).
+//! and real-time control core.
 //!
 //! Physically isolated from Cortex-M85 UI/network core:
 //!   - Owns all 120 V / 60 Hz (or 230 V / 50 Hz) mains actuators (H11AA1 zero-cross ISR,
@@ -300,7 +300,6 @@ pub const EspressoM33Controller = struct {
         self.last_tick_ms = now_ms;
         self.has_prev_tick = true;
 
-        // 1. Sample RTC, MAX31865 PT1000 RTD, ADC_B pressure, and dry-contact switches.
         self.last_rtc = hw.read_rtc(hw.ctx);
         const rtd_raw = hw.read_max31865(hw.ctx);
         const rtd_sample = if (rtd_raw.spi_ok)
@@ -316,10 +315,8 @@ pub const EspressoM33Controller = struct {
             safety.BareMetalWdtBridge.checkin(self.wdt_handles.sensor_poll, now_ms);
         }
 
-        // 2. Process M85 IPC commands & heartbeat (runs even on stuck odd seqlock!).
         self.processIpc(now_ms, hw, mb);
 
-        // 3. Latch sensor, switch, AC zero-cross, BLDC, pressure, and thermal faults.
         self.rtd_transient_err = rtd_sample.spi_transient_err;
         switch (rtd_sample.fault) {
             .none => {
@@ -427,7 +424,6 @@ pub const EspressoM33Controller = struct {
             self.shot_stop_requested = false;
         }
 
-        // 4. Activity tracking, latching Power rocker edges, Steam timeout & Standby transitions.
         // Note: Steam switch left ON does NOT continuously reset auto-sleep.
         if (sw_state.any_activity or sw_state.brew_active) {
             self.wake.noteActivity(now_ms);
@@ -470,13 +466,11 @@ pub const EspressoM33Controller = struct {
             }
         }
 
-        // 5. Run control state machine and atomically apply actuator outputs under PRIMASK guard.
         const cs = safety.CriticalSection.enter();
         const out = self.runControlState(now_ms, now_us, step_dt_ms, self.last_switches);
         hw.apply_actuators(hw.ctx, out);
         cs.exit();
 
-        // 6. Watchdog rail: check in control loop and evaluate POEG + IWDT + TPS3823.
         if (self.wdt_active) {
             safety.BareMetalWdtBridge.checkin(self.wdt_handles.control_loop, now_ms);
             const rail = safety.BareMetalWdtBridge.evaluateRail(now_ms, self.faults.hasCriticalFault());
@@ -504,7 +498,6 @@ pub const EspressoM33Controller = struct {
             hw.strobe_tps3823_wdi(hw.ctx);
         }
 
-        // 7. Publish 20 Hz telemetry snapshot to shared-SRAM mailbox.
         if (safety.elapsedSince(now_ms, self.last_telemetry_ms) >= ipc.telemetry_period_ms or self.mode == .fault) {
             self.last_telemetry_ms = now_ms;
             self.publishTelemetry(now_ms, mb);
@@ -597,7 +590,6 @@ pub const EspressoM33Controller = struct {
             self.heat_soak_ms_accum = self.heat_soak_ms_accum -| step_dt_ms;
         }
 
-        // 1. Brew + Steam simultaneous: Hot Water / Post-Steam Boiler Refill mode.
         // Solenoid stays STRICTLY CLOSED so hot steam never flashes into the grouphead.
         if (sw_state.brew_active and sw_state.steam_active and !self.faults.blocksBrew() and !self.shot_stop_requested) {
             if (self.mode != .hot_water) {
@@ -633,7 +625,6 @@ pub const EspressoM33Controller = struct {
             return self.ac.setCommands(now_us, true, true, 0, pump_duty, false);
         }
 
-        // 2. Physical Brew switch extraction (works identically even if M85 crashed).
         // Never allow normal brewing while boiler is above brew ceiling (> 105 C).
         if (sw_state.brew_active and !sw_state.steam_active and
             !self.faults.blocksBrew() and !self.shot_stop_requested and
@@ -754,7 +745,6 @@ pub const EspressoM33Controller = struct {
         // Decay cumulative brew energy while not actively brewing.
         _ = self.brew_rate_guard.updateEnergy(false, step_dt_ms, self.cfg.safety_cfg.max_cumulative_brew_ms);
 
-        // 3. Active Auto-Backflush cycle with full safety interlocks.
         if (self.mode == .backflush) {
             const bf_elapsed = safety.elapsedSince(now_ms, self.backflush_start_ms);
             const cycle_ms = self.cfg.backflush_on_ms + self.cfg.backflush_off_ms;
@@ -792,7 +782,6 @@ pub const EspressoM33Controller = struct {
         }
         self.backflush_cycle_num = 0;
 
-        // 4. Safe 60 C Descale soak/rinse mode (solenoid CLOSED; exits through steam wand).
         if (self.mode == .descale) {
             const ds_elapsed = safety.elapsedSince(now_ms, self.descale_start_ms);
             const cycle_ms = self.cfg.descale_pump_ms + self.cfg.descale_soak_ms;
@@ -832,7 +821,6 @@ pub const EspressoM33Controller = struct {
             }
         }
 
-        // 5. Steam / DreamSteam mode when physical Steam switch is active.
         if (sw_state.steam_active and !sw_state.brew_active) {
             self.mode = .steaming;
             self.shot_elapsed_ms = 0;
@@ -858,7 +846,6 @@ pub const EspressoM33Controller = struct {
             return self.ac.setCommands(now_us, true, true, heater_duty, ds_pump_duty, false);
         }
 
-        // 6. Post-Steam or Hot-Boot Cooldown: heater strictly 0 until cooled near brew target!
         const cooldown_exit_c = @min(prof.brew_temp_c + 2.0, self.cfg.safety_cfg.max_brew_boiler_c);
         if ((self.mode == .steaming or self.mode == .cooldown) and self.raw_boiler_temp_c > cooldown_exit_c) {
             if (self.mode != .cooldown) {
@@ -876,7 +863,6 @@ pub const EspressoM33Controller = struct {
             return self.ac.setCommands(now_us, true, true, 0, 0, false);
         }
 
-        // 7. Preheat / Ready thermal hold with tightened <= 0.5 C sustained ready band.
         self.shot_elapsed_ms = 0;
         self.last_target_temp_c = base_brew_temp_c;
         self.last_target_pressure_bar = if (self.has_custom_program and !self.m85_hb.fallback_active)

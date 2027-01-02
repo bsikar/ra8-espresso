@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-disassembly dual-chip OTA orchestrator (RA8FW-2086):
+//! Zero-disassembly dual-chip OTA orchestrator:
 //! 1. `Ra8OtaManager`: `fw_ota`-aligned RA8D2 MRAM A/B bank staging with
 //!    CRC32 + SHA-256 + signature verification, anti-rollback version floor,
 //!    safe-standby reboot interlock, bank swap, and dual-core (M85 + M33)
@@ -84,6 +84,7 @@ pub const OtaError = error{
     VersionMismatch,
     RecoveryFailed,
     UnsafeMachineState,
+    OtaBackendUnavailable,
 };
 
 pub const Ra8Phase = enum(u8) {
@@ -657,7 +658,7 @@ test "RA8D2 OTA enforces 448 KiB MRAM slot limit matching linker_contract" {
     try std.testing.expectEqual(Ra8Phase.receiving, mgr.phase);
 }
 
-test "RA8FW-2202: RA8 OTA binds version/type/len into Ed25519 manifest and blocks forged-version replay" {
+test "RA8 OTA binds version/type/len into Ed25519 manifest and blocks forged-version replay" {
     const Ed25519 = std.crypto.sign.Ed25519;
     const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x42));
     const pk_bytes = kp.public_key.toBytes();
@@ -753,7 +754,7 @@ test "RA8FW-2202: RA8 OTA binds version/type/len into Ed25519 manifest and block
     );
 }
 
-test "RA8FW-2202: C6 coprocessor OTA rejects unsigned/tampered/downgraded images and verifies Ed25519 manifest" {
+test "C6 coprocessor OTA rejects unsigned/tampered/downgraded images and verifies Ed25519 manifest" {
     const Ed25519 = std.crypto.sign.Ed25519;
     const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x77));
     const pk_bytes = kp.public_key.toBytes();

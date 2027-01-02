@@ -10,16 +10,39 @@ pub fn build(b: *std.Build) void {
 
     // Optional emulator integration flag.
     const with_emu = b.option(bool, "with-emu", "Enable ra8-emulator integration targets") orelse false;
+    const ota_pubkey_hex = b.option(
+        []const u8,
+        "ota-pubkey",
+        "64-char hex Ed25519 verifying key for OTA images (omit for unprovisioned fail-closed builds)",
+    );
+    if (ota_pubkey_hex) |hex| {
+        if (hex.len != 64) {
+            std.debug.panic("invalid -Dota-pubkey: expected 64 hex characters (32 bytes), got {d}", .{hex.len});
+        }
+        for (hex) |ch| {
+            if (!std.ascii.isHex(ch)) {
+                std.debug.panic("invalid -Dota-pubkey: non-hex character '{c}'", .{ch});
+            }
+        }
+    }
+    const build_options = b.addOptions();
+    build_options.addOption(?[]const u8, "ota_pubkey_hex", ota_pubkey_hex);
+    const build_options_mod = build_options.createModule();
 
     const test_step = b.step("test", "Run host unit and E2E tests for ra8-espresso-controller");
 
+    const ipc_contract_mod = b.addModule("ipc_contract", .{
+        .root_source_file = b.path("src/ipc/contract.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const board_mod = b.addModule("board", .{
         .root_source_file = b.path("src/board/root.zig"),
         .target = target,
         .optimize = optimize,
     });
     const plant_mod = b.addModule("plant", .{
-        .root_source_file = b.path("src/plant/root.zig"),
+        .root_source_file = b.path("emu/plant/root.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -27,17 +50,25 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/board/m33/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ipc_contract", .module = ipc_contract_mod },
+        },
     });
     const ui_mod = b.addModule("ui", .{
         .root_source_file = b.path("src/apps/ui/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ipc_contract", .module = ipc_contract_mod },
+        },
     });
 
+    const ipc_contract_tests = b.addTest(.{ .root_module = ipc_contract_mod });
     const board_tests = b.addTest(.{ .root_module = board_mod });
     const plant_tests = b.addTest(.{ .root_module = plant_mod });
     const m33_tests = b.addTest(.{ .root_module = m33_mod });
     const ui_tests = b.addTest(.{ .root_module = ui_mod });
+    test_step.dependOn(&b.addRunArtifact(ipc_contract_tests).step);
     test_step.dependOn(&b.addRunArtifact(board_tests).step);
     test_step.dependOn(&b.addRunArtifact(plant_tests).step);
     test_step.dependOn(&b.addRunArtifact(m33_tests).step);
@@ -76,6 +107,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/net/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ipc_contract", .module = ipc_contract_mod },
+        },
     });
     const net_tests = b.addTest(.{ .root_module = net_mod });
     test_step.dependOn(&b.addRunArtifact(net_tests).step);
@@ -129,8 +163,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "board", .module = board_mod },
-            .{ .name = "plant", .module = plant_mod },
             .{ .name = "ui", .module = ui_mod },
             .{ .name = "ble", .module = ble_mod },
             .{ .name = "net", .module = net_mod },
@@ -142,7 +176,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "board", .module = board_mod },
-            .{ .name = "plant", .module = plant_mod },
             .{ .name = "m33", .module = m33_mod },
         },
     });
@@ -153,23 +186,23 @@ pub fn build(b: *std.Build) void {
     const cpu0_target = b.resolveTargetQuery(.{
         .cpu_arch = .thumb,
         .os_tag = .freestanding,
-        .abi = .eabi,
+        .abi = .eabihf,
         .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m85 },
     });
     const cpu1_target = b.resolveTargetQuery(.{
         .cpu_arch = .thumb,
         .os_tag = .freestanding,
-        .abi = .eabi,
+        .abi = .eabihf,
         .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m33 },
     });
 
-    const board_fs_m85 = b.createModule(.{
-        .root_source_file = b.path("src/board/root.zig"),
+    const ipc_contract_fs_m85 = b.createModule(.{
+        .root_source_file = b.path("src/ipc/contract.zig"),
         .target = cpu0_target,
         .optimize = .ReleaseSmall,
     });
-    const plant_fs_m85 = b.createModule(.{
-        .root_source_file = b.path("src/plant/root.zig"),
+    const board_fs_m85 = b.createModule(.{
+        .root_source_file = b.path("src/board/root.zig"),
         .target = cpu0_target,
         .optimize = .ReleaseSmall,
     });
@@ -177,12 +210,18 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/apps/ui/root.zig"),
         .target = cpu0_target,
         .optimize = .ReleaseSmall,
+        .imports = &.{
+            .{ .name = "ipc_contract", .module = ipc_contract_fs_m85 },
+        },
     });
     const net_fs_m85 = b.createModule(.{
         .root_source_file = b.path("src/net/root.zig"),
         .target = cpu0_target,
         .optimize = .ReleaseSmall,
         .unwind_tables = .none,
+        .imports = &.{
+            .{ .name = "ipc_contract", .module = ipc_contract_fs_m85 },
+        },
     });
     const ble_fs_m85 = b.createModule(.{
         .root_source_file = b.path("src/ble/root.zig"),
@@ -190,13 +229,13 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSmall,
         .unwind_tables = .none,
     });
-    const board_fs_m33 = b.createModule(.{
-        .root_source_file = b.path("src/board/root.zig"),
+    const ipc_contract_fs_m33 = b.createModule(.{
+        .root_source_file = b.path("src/ipc/contract.zig"),
         .target = cpu1_target,
         .optimize = .ReleaseSmall,
     });
-    const plant_fs_m33 = b.createModule(.{
-        .root_source_file = b.path("src/plant/root.zig"),
+    const board_fs_m33 = b.createModule(.{
+        .root_source_file = b.path("src/board/root.zig"),
         .target = cpu1_target,
         .optimize = .ReleaseSmall,
     });
@@ -204,6 +243,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/board/m33/root.zig"),
         .target = cpu1_target,
         .optimize = .ReleaseSmall,
+        .imports = &.{
+            .{ .name = "ipc_contract", .module = ipc_contract_fs_m33 },
+        },
     });
 
     const cpu0_m85_mod = b.createModule(.{
@@ -212,8 +254,8 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSmall,
         .unwind_tables = .none,
         .imports = &.{
+            .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "board", .module = board_fs_m85 },
-            .{ .name = "plant", .module = plant_fs_m85 },
             .{ .name = "ui", .module = ui_fs_m85 },
             .{ .name = "ble", .module = ble_fs_m85 },
             .{ .name = "net", .module = net_fs_m85 },
@@ -226,7 +268,6 @@ pub fn build(b: *std.Build) void {
         .unwind_tables = .none,
         .imports = &.{
             .{ .name = "board", .module = board_fs_m33 },
-            .{ .name = "plant", .module = plant_fs_m33 },
             .{ .name = "m33", .module = m33_fs_m33 },
         },
     });
@@ -269,7 +310,7 @@ pub fn build(b: *std.Build) void {
         if (ra8_dep) |dep| {
             const ra8_mod = dep.module("ra8");
             const plant_emu_mod = b.createModule(.{
-                .root_source_file = b.path("src/plant/root.zig"),
+                .root_source_file = b.path("emu/plant/root.zig"),
                 .target = target,
                 .optimize = emu_optimize,
             });
@@ -277,6 +318,9 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("src/board/m33/root.zig"),
                 .target = target,
                 .optimize = emu_optimize,
+                .imports = &.{
+                    .{ .name = "ipc_contract", .module = ipc_contract_mod },
+                },
             });
             const parts_mod = b.addModule("parts", .{
                 .root_source_file = b.path("parts/board.zig"),

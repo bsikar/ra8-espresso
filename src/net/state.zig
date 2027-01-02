@@ -6,6 +6,7 @@
 //! and freestanding `StreamTransport` interface aligned with M33 `ESP1` IPC.
 
 const std = @import("std");
+const contract = @import("ipc_contract");
 
 pub const builtin_profile_count: usize = 8;
 pub const profile_count: usize = 12; // 8 Traditional + Modern presets + 4 custom slots
@@ -116,106 +117,9 @@ pub fn MemoryPipe(comptime cap: usize) type {
     };
 }
 
-pub const MachineMode = enum(u8) {
-    standby = 0,
-    preheat = 1,
-    ready = 2,
-    brewing = 3,
-    steaming = 4,
-    backflush = 5,
-    fault = 6,
-    cooldown = 7,
-    hot_water = 8,
-    descale = 9,
-
-    pub fn asStr(self: MachineMode) []const u8 {
-        return switch (self) {
-            .standby => "standby",
-            .preheat => "preheat",
-            .ready => "ready",
-            .brewing => "brewing",
-            .steaming => "steaming",
-            .backflush => "backflush",
-            .fault => "fault",
-            .cooldown => "cooldown",
-            .hot_water => "hot_water",
-            .descale => "descale",
-        };
-    }
-
-    pub fn isPoweredOn(self: MachineMode) bool {
-        return self != .standby;
-    }
-};
-
-pub const FaultFlags = struct {
-    pub const rtd_open: u32 = 1 << 0;
-    pub const rtd_short: u32 = 1 << 1;
-    pub const rtd_oor: u32 = 1 << 2;
-    pub const rtd_spi_fail: u32 = 1 << 3;
-    pub const pressure_fault: u32 = 1 << 4;
-    pub const zc_missing: u32 = 1 << 5;
-    pub const zc_freq_oor: u32 = 1 << 6;
-    pub const over_temp: u32 = 1 << 7;
-    pub const dry_fire_dt_dt: u32 = 1 << 8;
-    pub const heater_runaway: u32 = 1 << 9;
-    pub const shot_timeout: u32 = 1 << 10;
-    pub const power_on_brew_latched: u32 = 1 << 11;
-    pub const bldc_stall: u32 = 1 << 12;
-    pub const poeg_tripped: u32 = 1 << 13;
-    pub const wdt_missed: u32 = 1 << 14;
-    pub const m85_ui_timeout: u32 = 1 << 15;
-    pub const rtd_detached: u32 = 1 << 16;
-    pub const over_pressure: u32 = 1 << 17;
-    pub const power_on_steam_latched: u32 = 1 << 18;
-    pub const empty_tank: u32 = 1 << 19;
-
-    /// Aligned with M33 `hasCriticalFault` (bits 0..3, 5..9, 13..14, 16..17).
-    pub const fatal_mask: u32 = 0x0003_63EF;
-
-    pub fn hasFatal(flags: u32) bool {
-        return (flags & fatal_mask) != 0;
-    }
-
-    pub fn primaryCode(flags: u32) []const u8 {
-        if ((flags & dry_fire_dt_dt) != 0) return "dry_fire";
-        if ((flags & over_temp) != 0) return "over_temp";
-        if ((flags & heater_runaway) != 0) return "heater_runaway";
-        if ((flags & rtd_detached) != 0) return "rtd_detached";
-        if ((flags & over_pressure) != 0) return "over_pressure";
-        if ((flags & rtd_open) != 0) return "rtd_open";
-        if ((flags & rtd_short) != 0) return "rtd_short";
-        if ((flags & rtd_oor) != 0) return "rtd_oor";
-        if ((flags & rtd_spi_fail) != 0) return "rtd_spi_fail";
-        if ((flags & zc_missing) != 0) return "zc_missing";
-        if ((flags & zc_freq_oor) != 0) return "zc_freq_oor";
-        if ((flags & poeg_tripped) != 0) return "poeg_tripped";
-        if ((flags & wdt_missed) != 0) return "wdt_missed";
-        if ((flags & pressure_fault) != 0) return "pressure_fault";
-        if ((flags & bldc_stall) != 0) return "bldc_stall";
-        if ((flags & empty_tank) != 0) return "empty_tank";
-        if ((flags & shot_timeout) != 0) return "shot_timeout";
-        if ((flags & power_on_brew_latched) != 0) return "power_on_brew_latched";
-        if ((flags & power_on_steam_latched) != 0) return "power_on_steam_latched";
-        if ((flags & m85_ui_timeout) != 0) return "m85_ui_timeout";
-        return "none";
-    }
-};
-
-pub const ScheduleDay = extern struct {
-    enabled: u8 = 0,
-    hour: u8 = 6,
-    minute: u8 = 30,
-    reserved: u8 = 0,
-
-    pub fn isValid(self: ScheduleDay) bool {
-        return self.enabled <= 1 and self.hour <= 23 and self.minute <= 59;
-    }
-};
-
-comptime {
-    std.debug.assert(@sizeOf(ScheduleDay) == 4);
-}
+pub const MachineMode = contract.MachineMode;
+pub const FaultFlags = contract.FaultFlags;
+pub const ScheduleDay = contract.ScheduleDay;
 
 pub const StopMode = enum(u8) {
     weight = 0,

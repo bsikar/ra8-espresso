@@ -240,18 +240,15 @@ pub export fn ra8_m33_tach_irq_handler() callconv(.c) void {
 
 fn resetHandler() callconv(.c) noreturn {
     if (is_freestanding) {
-        // 1. Mask IRQs & guarantee all mains actuators are OFF before touching RAM.
         asm volatile ("cpsid i" ::: .{ .memory = true });
         const port1: *volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port1);
         m33.ra8d2_hw.mmioPortConfigureOutputs(port1, m33.ra8d2_hw.port1_output_pdr_mask);
         m33.ra8d2_hw.mmioPortClearAllActuators(port1);
 
-        // 2. Enable Cortex-M33 FPU, hardware stack limit (MSPLIM), and VTOR.
         m33.ra8d2_hw.mmioEnableFpu();
         m33.ra8d2_hw.mmioSetMspLim(@intFromPtr(&_stack_limit));
         m33.ra8d2_hw.mmioSetVtor(@intFromPtr(&g_cpu1_vectors));
 
-        // 3. Zero .bss and copy .data from MRAM_CPU1 to SRAM_CPU1.
         var bss_ptr: [*]volatile u32 = @ptrCast(&g_ra8_cpu1_bss_start);
         const bss_end: [*]volatile u32 = @ptrCast(&g_ra8_cpu1_bss_end);
         while (@intFromPtr(bss_ptr) < @intFromPtr(bss_end)) : (bss_ptr += 1) {
@@ -267,44 +264,37 @@ fn resetHandler() callconv(.c) noreturn {
             data_ptr[0] = load_ptr[0];
         }
 
-        // 4. Un-gate peripherals (MSTPCR) and configure PFS pinmux.
         const mstp: *volatile m33.ra8d2_hw.MstpRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.mstp);
         m33.ra8d2_hw.mmioMstpUngateCpu1(mstp);
         m33.ra8d2_hw.mmioPinmuxInitCpu1();
         m33.ra8d2_hw.mmioPortConfigureOutputs(port1, m33.ra8d2_hw.port1_output_pdr_mask);
         m33.ra8d2_hw.mmioPortClearAllActuators(port1);
 
-        // 5. Initialize POEG0 (PIDE + active-low INV on P100/GTETRGA), GPT0 POEG link, GPT3 B BLDC PWM.
         const poeg0: *volatile m33.ra8d2_hw.PoegRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.poeg0);
         m33.ra8d2_hw.mmioPoegInit(poeg0, true);
         m33.ra8d2_hw.mmioGpt0InitPoegLinked(m33.ra8d2_hw.Ra8d2Base.gpt);
         m33.ra8d2_hw.mmioGpt3InitBldcPwm(m33.ra8d2_hw.Ra8d2Base.gpt, 1000);
 
-        // 6. Initialize SPI0 Controller Mode 3 and transmit MAX31865 POR config (0x80 -> 0xC2).
         const spi0: *volatile m33.ra8d2_hw.SpiBRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.spi0);
         const port7: *volatile m33.ra8d2_hw.PortRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.port7);
         m33.ra8d2_hw.mmioSpi0Init(spi0, port7);
         const cfg_frame = m33.sensors.buildMax31865ConfigFrame(.{}, true);
         g_diag_rtd_cfg_readback = m33.ra8d2_hw.mmioSpi0InitMax31865(spi0, port7, cfg_frame[1]);
 
-        // 7. Initialize ADC_B (clock + self-calibration) and sample diagnostic channels.
         m33.ra8d2_hw.mmioAdcBInit(m33.ra8d2_hw.Ra8d2Base.adc_b);
         g_diag_vref_5v_adc = m33.ra8d2_hw.mmioAdcBScanVref5vDiv(m33.ra8d2_hw.Ra8d2Base.adc_b);
         g_diag_board_ntc_adc = m33.ra8d2_hw.mmioAdcBScanBoardNtc(m33.ra8d2_hw.Ra8d2Base.adc_b);
 
-        // 8. Initialize VBATT RTC (SOSC / 24h / START) and AGT0 free-running timer.
         const rtc_regs: *volatile m33.ra8d2_hw.RtcRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.rtc_base);
         m33.ra8d2_hw.mmioRtcInit(rtc_regs);
         const agt0: *volatile m33.ra8d2_hw.AgtRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.agt0);
         m33.ra8d2_hw.mmioAgt0Init(agt0);
 
-        // 9. Route external ICU IRQs (P105/IRQ0 both-edges -> NVIC 0; P113 tach -> NVIC 1).
         m33.ra8d2_hw.mmioIcuConfigureIrqPin(0, 2, true); // IRQ0 both edges + digital filter
         m33.ra8d2_hw.mmioIcuConfigureIrqPin(1, 1, true); // IRQ1 rising edge + digital filter
         m33.ra8d2_hw.mmioIcuRouteEventToCpu1(0, m33.ra8d2_hw.IcuEvent.irq0_zcd);
         m33.ra8d2_hw.mmioIcuRouteEventToCpu1(1, m33.ra8d2_hw.IcuEvent.irq1_tach);
 
-        // 10. Load CRC32-sealed schedule from MRAM_NVS ping-pong slots and init safety controller.
         const nvs_a: *const volatile m33.rtc_schedule.MramScheduleRecord = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.mram_nvs_slot_a);
         const nvs_b: *const volatile m33.rtc_schedule.MramScheduleRecord = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.mram_nvs_slot_b);
         g_mram_schedule = m33.ra8d2_hw.mramNvsLoadSchedule(nvs_a, nvs_b);
@@ -316,7 +306,6 @@ fn resetHandler() callconv(.c) noreturn {
         g_m33_ctrl.attachSharedIpcMemory(&g_m33_ipc);
         g_m33_ctrl.start(hw, &g_m33_ipc.mailbox);
 
-        // 11. Initialize IWDT, WDT1, and 1 ms SysTick, then unmask interrupts.
         const iwdt: *volatile m33.ra8d2_hw.IwdtRegs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.iwdt);
         const wdt1: *volatile m33.ra8d2_hw.Wdt1Regs = @ptrFromInt(m33.ra8d2_hw.Ra8d2Base.wdt1);
         m33.ra8d2_hw.mmioIwdtInit(iwdt);

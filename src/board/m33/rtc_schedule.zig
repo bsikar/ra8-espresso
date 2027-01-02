@@ -8,6 +8,7 @@
 //! even when Wi-Fi or Cortex-M85 is unavailable.
 
 const std = @import("std");
+const contract = @import("ipc_contract");
 
 pub const schedule_magic: u32 = 0x4553_574B; // "ESWK"
 pub const schedule_version: u16 = 1;
@@ -45,18 +46,7 @@ pub const RtcDatetime = extern struct {
 };
 
 /// Single weekday wake alarm entry (0 = Sunday .. 6 = Saturday).
-pub const DayWakeEntry = extern struct {
-    enabled: u8 = 0,
-    hour: u8 = 6,
-    minute: u8 = 15,
-    reserved: u8 = 0,
-
-    pub fn isValid(self: DayWakeEntry) bool {
-        return (self.enabled == 0 or self.enabled == 1) and
-            self.hour <= 23 and
-            self.minute <= 59;
-    }
-};
+pub const DayWakeEntry = contract.ScheduleDay;
 
 /// Fixed-size MRAM persistence record protected by IEEE CRC32 (44 bytes).
 /// Written atomically to RA8D2 M33 MRAM (non-volatile across power loss).

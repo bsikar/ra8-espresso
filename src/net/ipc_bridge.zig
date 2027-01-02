@@ -5,43 +5,26 @@
 //! and `ESP1` shared-SRAM IPC (`0x2218_0000`) between CPU0 M85 and CPU1 M33.
 
 const std = @import("std");
+const contract = @import("ipc_contract");
 const state = @import("state.zig");
 const ntp_rtc = @import("ntp_rtc.zig");
 
 /// Wire-compatible ESP1 command payload emitted toward M33.
-pub const IpcCommandPayload = struct {
-    cmd_id: u32 = 0,
-    m85_heartbeat_ms: u32 = 0,
-    target_brew_temp_c_x100: i32 = 0,
-    target_steam_temp_c_x100: i32 = 0,
-    target_pressure_bar_x1000: u32 = 0,
-    rtc_year: u16 = 2026,
-    cmd_type: u8 = 0,
-    profile_id: u8 = 0,
-    requested_mode: u8 = 0,
-    auto_sleep_min: u8 = 45,
-    rtc_month: u8 = 1,
-    rtc_day: u8 = 1,
-    rtc_weekday: u8 = 0,
-    rtc_hour: u8 = 0,
-    rtc_minute: u8 = 0,
-    rtc_second: u8 = 0,
-    schedule_days: [7]state.ScheduleDay = @splat(.{}),
-};
+pub const IpcCommandPayload = contract.Command;
 
 pub const Esp1Cmd = struct {
-    pub const none: u8 = 0;
-    pub const select_profile: u8 = 1;
-    pub const set_mode: u8 = 2;
-    pub const set_targets: u8 = 3;
-    pub const update_schedule: u8 = 4;
-    pub const sync_rtc: u8 = 5;
-    pub const clear_faults: u8 = 6;
-    pub const start_backflush: u8 = 7;
-    pub const stop_shot: u8 = 8;
-    pub const start_descale: u8 = 9;
-    pub const set_schedule_flags: u8 = 10;
-    pub const load_profile: u8 = 11;
+    pub const none: u8 = @backingInt(contract.CommandType.none);
+    pub const select_profile: u8 = @backingInt(contract.CommandType.select_profile);
+    pub const set_mode: u8 = @backingInt(contract.CommandType.set_mode);
+    pub const set_targets: u8 = @backingInt(contract.CommandType.set_targets);
+    pub const update_schedule: u8 = @backingInt(contract.CommandType.update_schedule);
+    pub const sync_rtc: u8 = @backingInt(contract.CommandType.sync_rtc);
+    pub const clear_faults: u8 = @backingInt(contract.CommandType.clear_faults);
+    pub const start_backflush: u8 = @backingInt(contract.CommandType.start_backflush);
+    pub const stop_shot: u8 = @backingInt(contract.CommandType.stop_shot);
+    pub const start_descale: u8 = @backingInt(contract.CommandType.start_descale);
+    pub const set_schedule_flags: u8 = @backingInt(contract.CommandType.set_schedule_flags);
+    pub const load_profile: u8 = @backingInt(contract.CommandType.load_profile);
 };
 
 pub const BridgeAction = union(enum) {
@@ -92,8 +75,8 @@ pub const TelemetrySyncTracker = struct {
             .relay_closed = snap.relay_closed != 0,
             .rtc_epoch_utc = rtc_epoch,
         };
-        net_state.vacation_mode = (snap.reserved[1] & (1 << 3)) != 0;
-        net_state.skip_next_wake = (snap.reserved[1] & (1 << 4)) != 0;
+        net_state.vacation_mode = (snap.reserved[1] & contract.TelemetryStatusFlags.vacation_mode) != 0;
+        net_state.skip_next_wake = (snap.reserved[1] & contract.TelemetryStatusFlags.skip_next_wake) != 0;
 
         if (mode == .brewing) {
             if (!self.was_brewing) {
@@ -162,14 +145,14 @@ pub fn drainNextCommand(
         .set_vacation => {
             net_state.vacation_mode = cmd.arg_i32 != 0;
             out.cmd_type = Esp1Cmd.set_schedule_flags;
-            out.requested_mode = (if (net_state.vacation_mode) @as(u8, 1 << 0) else 0) |
-                (if (net_state.skip_next_wake) @as(u8, 1 << 1) else 0);
+            out.requested_mode = (if (net_state.vacation_mode) contract.ScheduleFlags.vacation_mode else 0) |
+                (if (net_state.skip_next_wake) contract.ScheduleFlags.skip_next_wake else 0);
         },
         .skip_next_wake => {
             net_state.skip_next_wake = cmd.arg_i32 != 0;
             out.cmd_type = Esp1Cmd.set_schedule_flags;
-            out.requested_mode = (if (net_state.vacation_mode) @as(u8, 1 << 0) else 0) |
-                (if (net_state.skip_next_wake) @as(u8, 1 << 1) else 0);
+            out.requested_mode = (if (net_state.vacation_mode) contract.ScheduleFlags.vacation_mode else 0) |
+                (if (net_state.skip_next_wake) contract.ScheduleFlags.skip_next_wake else 0);
         },
         .start_backflush => out.cmd_type = Esp1Cmd.start_backflush,
         .stop_shot => out.cmd_type = Esp1Cmd.stop_shot,
