@@ -440,13 +440,13 @@ test "PressureFilter converts 0-16 bar with 10k/15k (0.6000) divider, supports A
     _ = pf.updateRatiometric(2048, 2171);
     try std.testing.expect(pf.updateRatiometric(2048, 2171).fault);
 
-    // AN002 BOARD_NTC helper: midpoint 2048 -> 25 C (safe); hot ~645 counts -> > 75 C (over_temp).
+    // AN002 BOARD_NTC helper: midpoint 2048 -> 25 C (safe); hot 460 counts (~80 C) -> > 75 C (over_temp).
     const ntc_room = evaluateBoardNtc(2048, .{});
     try std.testing.expect(!ntc_room.sensor_fault);
     try std.testing.expect(!ntc_room.over_temp);
     try std.testing.expectApproxEqAbs(@as(f32, 25.0), ntc_room.temp_c, 0.5);
 
-    const ntc_hot = evaluateBoardNtc(645, .{});
+    const ntc_hot = evaluateBoardNtc(460, .{});
     try std.testing.expect(!ntc_hot.sensor_fault);
     try std.testing.expect(ntc_hot.over_temp);
     try std.testing.expect(ntc_hot.temp_c > 75.0);
