@@ -281,7 +281,7 @@ fn initOutputPin(pin: board.pinmux.Pin, init_high: bool) void {
     _ = ra8_hal.gpio.outputInit(pin.encoded(), if (init_high) 1 else 0);
     // Mirror output direction into PORTn.PCNTR1.PDR so PORTn.PCNTR3 writes drive pins on both silicon and ra8-emulator.
     const bus = ra8_hal.mmio.MmioBus.hardware();
-    const port_base: usize = tm.bus.port_base + @as(usize, pin.port) * 0x20;
+    const port_base: usize = tm.periph.ra8.port.base + @as(usize, pin.port) * 0x20;
     const bit: u32 = @as(u32, 1) << pin.pin;
     bus.write32(port_base, bus.read32(port_base) | bit);
     _ = ra8_hal.gpio.write(pin.encoded(), if (init_high) 1 else 0);

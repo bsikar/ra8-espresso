@@ -124,7 +124,7 @@ pub fn initClocksMstpAndPinmux() void {
     _ = ra8_hal.gpio.outputInit(p.lcd_rst_n.encoded(), 1);
     {
         const port_bus = ra8_hal.mmio.MmioBus.hardware();
-        const p6_base: usize = tm.bus.port_base + @as(usize, p.lcd_rst_n.port) * 0x20;
+        const p6_base: usize = tm.periph.ra8.port.base + @as(usize, p.lcd_rst_n.port) * 0x20;
         port_bus.write32(p6_base, port_bus.read32(p6_base) | (@as(u32, 1) << p.lcd_rst_n.pin));
         _ = ra8_hal.gpio.write(p.lcd_rst_n.encoded(), 1);
     }
