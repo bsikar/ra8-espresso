@@ -125,7 +125,7 @@ pub const Max31865Raw = struct {
     rtd_msb: u8 = 0xFF,
     rtd_lsb: u8 = 0xFF,
     fault_reg: u8 = 0xFF,
-    spi_ok: bool = false,
+    spi_ok: bool = true,
 };
 
 /// Dependency-injected hardware operations table consumed by `EspressoM33Controller`.
