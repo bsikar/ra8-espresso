@@ -122,6 +122,12 @@ pub fn initClocksMstpAndPinmux() void {
 
     // Display reset (P606) & TPS61169 backlight PWM (P514 / GTIOC13B)
     _ = ra8_hal.gpio.outputInit(p.lcd_rst_n.encoded(), 1);
+    {
+        const port_bus = ra8_hal.mmio.MmioBus.hardware();
+        const p6_base: usize = tm.bus.port_base + @as(usize, p.lcd_rst_n.port) * 0x20;
+        port_bus.write32(p6_base, port_bus.read32(p6_base) | (@as(u32, 1) << p.lcd_rst_n.pin));
+        _ = ra8_hal.gpio.write(p.lcd_rst_n.encoded(), 1);
+    }
     _ = ra8_hal.pfs.setPeripheralEx(p.lcd_blen.port, p.lcd_blen.pin, 0x03, .{});
 
     // Route GLCDC VSYNC (slot 0) and GT911 touch IRQ19 (slot 1) on CPU0 ICU/NVIC.

@@ -277,6 +277,16 @@ pub fn ungateCpu1Peripherals() void {
 }
 
 /// Configure all CPU1 safety, sensor, actuator, and SPI0 pins via `ra8_hal.gpio` / `ra8_hal.pfs`.
+fn initOutputPin(pin: board.pinmux.Pin, init_high: bool) void {
+    _ = ra8_hal.gpio.outputInit(pin.encoded(), if (init_high) 1 else 0);
+    // Mirror output direction into PORTn.PCNTR1.PDR so PORTn.PCNTR3 writes drive pins on both silicon and ra8-emulator.
+    const bus = ra8_hal.mmio.MmioBus.hardware();
+    const port_base: usize = tm.bus.port_base + @as(usize, pin.port) * 0x20;
+    const bit: u32 = @as(u32, 1) << pin.pin;
+    bus.write32(port_base, bus.read32(port_base) | bit);
+    _ = ra8_hal.gpio.write(pin.encoded(), if (init_high) 1 else 0);
+}
+
 pub fn initCpu1Pinmux() void {
     if (!is_freestanding) return;
     const p = board.pinmux.pins;
@@ -289,13 +299,13 @@ pub fn initCpu1Pinmux() void {
     _ = ra8_hal.gpio.inputInit(p.sw_power_n.encoded(), 1);
 
     _ = ra8_hal.pfs.setPeripheralEx(p.poeg_hv_fault_n.port, p.poeg_hv_fault_n.pin, 0x03, .{ .pull_up = true });
-    _ = ra8_hal.gpio.outputInit(p.boiler_ssr_ctrl.encoded(), 0);
-    _ = ra8_hal.gpio.outputInit(p.pump_triac_ctrl.encoded(), 0);
-    _ = ra8_hal.gpio.outputInit(p.solenoid_triac_ctrl.encoded(), 0);
-    _ = ra8_hal.gpio.outputInit(p.safety_relay_en.encoded(), 0);
+    initOutputPin(p.boiler_ssr_ctrl, false);
+    initOutputPin(p.pump_triac_ctrl, false);
+    initOutputPin(p.solenoid_triac_ctrl, false);
+    initOutputPin(p.safety_relay_en, false);
     _ = ra8_hal.gpio.inputInit(p.ac_zerocross_irq.encoded(), 1);
     _ = ra8_hal.gpio.mpcSetIrq(p.ac_zerocross_irq.port, p.ac_zerocross_irq.pin);
-    _ = ra8_hal.gpio.outputInit(p.wdt_heartbeat_out.encoded(), 0);
+    initOutputPin(p.wdt_heartbeat_out, false);
     _ = ra8_hal.gpio.inputInit(p.hv_en_sense_in.encoded(), 0);
     _ = ra8_hal.pfs.setPeripheralEx(p.bldc_pwm_out.port, p.bldc_pwm_out.pin, 0x03, .{});
     _ = ra8_hal.gpio.inputInit(p.bldc_tach_in.encoded(), 1);
@@ -304,7 +314,7 @@ pub fn initCpu1Pinmux() void {
     _ = ra8_hal.pfs.setPeripheralEx(p.rtd_spi_miso.port, p.rtd_spi_miso.pin, 0x06, .{});
     _ = ra8_hal.pfs.setPeripheralEx(p.rtd_spi_mosi.port, p.rtd_spi_mosi.pin, 0x06, .{});
     _ = ra8_hal.pfs.setPeripheralEx(p.rtd_spi_sck.port, p.rtd_spi_sck.pin, 0x06, .{});
-    _ = ra8_hal.gpio.outputInit(p.rtd_spi_cs_n.encoded(), 1);
+    initOutputPin(p.rtd_spi_cs_n, true);
     _ = ra8_hal.gpio.inputInit(p.rtd_drdy_n.encoded(), 1);
 }
 
