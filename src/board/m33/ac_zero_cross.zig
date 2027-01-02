@@ -124,6 +124,7 @@ pub const AcActuatorEngine = struct {
     cfg: AcConfig = .{},
     inner: ext_ac.AcActuatorEngine = .{},
     bldc: BldcController = .{},
+    freq_hz_x10: u16 = 0,
     outputs: ActuatorOutputs = .{},
 
     pub fn init(cfg: AcConfig) AcActuatorEngine {
@@ -145,6 +146,7 @@ pub const AcActuatorEngine = struct {
         self.bldc.commanded_permille = self.inner.bldc.commanded_permille;
         self.bldc.rpm = self.inner.bldc.rpm;
         self.bldc.stalled = self.inner.bldc.stalled;
+        self.freq_hz_x10 = self.inner.freq_hz_x10;
         return self.outputs;
     }
 

@@ -859,14 +859,14 @@ test "CPU0 links BLE + Net + ra8_c6proto transport + IPC bridge + ProfileProgram
     ).?;
     try std.testing.expect(rt.c6.ingestWireFrame(wire[0..wlen]));
 
-    // Connect a Bookoo BLE scale and stream 18.4 g weight.
+    // Connect a Bookoo BLE scale and stream 18.4 g weight over canonical ra8_c6proto HCI framing.
     rt.ble_mgr.attachScale(.bookoo, 100);
-    _ = rt.ble_mgr.client.startScan();
-    _ = rt.ble_mgr.client.onScanResult(.{ 1, 2, 3, 4, 5, 6 }, ble.scale_bookoo.service_uuid16, ble.scale_bookoo.service_uuid16);
-    _ = rt.ble_mgr.client.onConnectionComplete(0x0040, 8);
-    _ = rt.ble_mgr.client.onConnectionUpdateComplete(0x0040, 8);
     rt.ble_mgr.client.state = .ready;
-    _ = rt.ble_mgr.adapter.ingestNotification(&.{ 0x03, 0x0B, 0x00, 0x00, 0x00, 0x00, 0x2B, 0x00, 0x07, 0x30, 0x00, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x62 }, 150);
+    rt.ble_mgr.client.conn_handle = 0x0040;
+    const bookoo_ntf = ble.scale_bookoo.encodeNotificationForTest(18.4, 2.1, 88, true);
+    const acl = ble.gatt_client.buildNotificationAclFrame(0x0040, rt.ble_mgr.client.cfg.handles.notify_value_handle, &bookoo_ntf);
+    const hci_len = net.c6_transport.C6HostTransport.encodeFrame(.hci, 0, 2, acl.slice(), &wire).?;
+    try std.testing.expect(rt.c6.ingestWireFrame(wire[0..hci_len]));
 
     try std.testing.expect(rt.net_state.setTargetTempX100(9350));
     var tel = ui.schedule.Telemetry{};
