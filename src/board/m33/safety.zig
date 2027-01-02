@@ -17,6 +17,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const contract = @import("ipc_contract");
 
 /// Canonical Gaggia Classic E24 (`SIN035R`) thermal hierarchy matching `src/board/gaggia_e24.zig`.
 pub const gaggia_e24_brew_temp_max_c: f32 = 105.0;
@@ -151,63 +152,7 @@ pub const WdtSupervisor = struct {
 };
 
 /// Bit-exact fault bitmask shared with M85 over ESP1 IPC (`Telemetry.fault_flags`).
-pub const FaultFlags = packed struct(u32) {
-    rtd_open: bool = false, // bit 0
-    rtd_short: bool = false, // bit 1
-    rtd_oor: bool = false, // bit 2
-    rtd_spi_fail: bool = false, // bit 3
-    pressure_fault: bool = false, // bit 4 (non-fatal: aborts shot & vents solenoid)
-    zero_cross_missing: bool = false, // bit 5
-    zero_cross_freq_oor: bool = false, // bit 6
-    over_temp: bool = false, // bit 7 (hard latch)
-    dry_fire_dt_dt: bool = false, // bit 8 (hard latch)
-    heater_runaway: bool = false, // bit 9 (hard latch)
-    shot_timeout: bool = false, // bit 10 (non-fatal: clears when Brew OFF)
-    power_on_brew_latched: bool = false, // bit 11 (non-fatal interlock)
-    bldc_stall: bool = false, // bit 12 (non-fatal: blocks brew/backflush)
-    poeg_tripped: bool = false, // bit 13
-    wdt_missed: bool = false, // bit 14
-    m85_ui_timeout: bool = false, // bit 15 (non-fatal degraded fallback only)
-    rtd_detached: bool = false, // bit 16 (hard latch)
-    over_pressure: bool = false, // bit 17 (critical: >= 13.5 bar for >= 1.5 s)
-    power_on_steam_latched: bool = false, // bit 18 (non-fatal interlock)
-    empty_tank: bool = false, // bit 19 (non-fatal recoverable warning)
-    _reserved: u12 = 0,
-
-    /// Shared ABI critical fault mask: bits 0..3, 5..9, 13..14, 16..17.
-    /// Excludes pressure_fault(4), shot_timeout(10), power_on_brew_latched(11),
-    /// bldc_stall(12), m85_ui_timeout(15), power_on_steam_latched(18), empty_tank(19).
-    pub const critical_mask: u32 = 0x0003_63EF;
-
-    pub fn toU32(self: FaultFlags) u32 {
-        return @bitCast(self);
-    }
-
-    pub fn fromU32(bits: u32) FaultFlags {
-        return @bitCast(bits);
-    }
-
-    /// Critical faults that MUST immediately open the 16 A safety relay and
-    /// kill heater, pump, and solenoid outputs.
-    pub fn hasCriticalFault(self: FaultFlags) bool {
-        return (self.toU32() & critical_mask) != 0;
-    }
-
-    /// Hardware-severe faults requiring power-cycle / manual service rather
-    /// than a remote M85 clear command.
-    pub fn hasHardLatchFault(self: FaultFlags) bool {
-        return self.over_temp or self.dry_fire_dt_dt or self.heater_runaway or self.rtd_detached;
-    }
-
-    /// Faults that block starting or continuing an espresso extraction or backflush.
-    pub fn blocksBrew(self: FaultFlags) bool {
-        return self.hasCriticalFault() or
-            self.shot_timeout or
-            self.power_on_brew_latched or
-            self.bldc_stall or
-            self.empty_tank;
-    }
-};
+pub const FaultFlags = contract.FaultBits;
 
 pub const min_shot_ms: u32 = 10_000;
 pub const max_allowed_shot_ms: u32 = 90_000;

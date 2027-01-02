@@ -10,282 +10,31 @@
 //!   - CRC32 double-buffered `ActiveProfileSlot` and `ScaleLiveBridge` in `SRAM_IPC` (`0x2218_0000`)
 
 const std = @import("std");
+const contract = @import("ipc_contract");
 const ipc = @import("ipc.zig");
 const pid = @import("pid.zig");
 
-pub const max_stages: usize = 12;
-pub const profile_program_magic: u32 = 0x5052_4F47; // "PROG"
-pub const profile_program_version: u16 = 1;
+pub const max_stages = contract.max_stages;
+pub const profile_program_magic = contract.profile_program_magic;
+pub const profile_program_version = contract.profile_program_version;
 
-pub const scale_live_offset: usize = 0x0100;
-pub const profile_slot_offset: usize = 0x0200;
-pub const scale_live_addr: usize = ipc.shared_sram_base_addr + scale_live_offset;
-pub const active_profile_slot_addr: usize = ipc.shared_sram_base_addr + profile_slot_offset;
+pub const scale_live_offset = contract.scale_live_offset;
+pub const profile_slot_offset = contract.profile_slot_offset;
+pub const scale_live_addr = contract.scale_live_addr;
+pub const active_profile_slot_addr = contract.active_profile_slot_addr;
 
-pub const max_flow_ml_s_x1000: u32 = 12_000;
-pub const max_pressure_mbar: u32 = 12_000;
+pub const max_flow_ml_s_x1000 = contract.max_flow_ml_s_x1000;
+pub const max_pressure_mbar = contract.max_pressure_mbar;
 
-pub const ControlMode = enum(u8) {
-    pressure = 0,
-    flow = 1,
-};
-
-pub const CurveKind = enum(u8) {
-    linear = 0,
-    ease_in = 1,
-    ease_out = 2,
-    step = 3,
-};
-
-pub const ExitCond = enum(u8) {
-    none = 0,
-    pressure_gte = 1,
-    pressure_lte = 2,
-    flow_gte = 3,
-    flow_lte = 4,
-    weight_gte = 5,
-    volume_gte = 6,
-    time_gte = 7,
-};
-
-/// Single stage in a multi-stage espresso profile (32 bytes, zero implicit padding).
-pub const ProfileStage = extern struct {
-    duration_ms: u32 = 0,
-    /// Target start: mbar in pressure mode, uL/s (mL/s * 1000) in flow mode.
-    target_start_x1000: u32 = 0,
-    /// Target end: mbar in pressure mode, uL/s (mL/s * 1000) in flow mode.
-    target_end_x1000: u32 = 0,
-    /// Cross-loop limiter (0 = disabled): mL/s*1000 cap in pressure mode; mbar cap in flow mode.
-    limit_x1000: u32 = 0,
-    /// Exit threshold (mbar, mL/s*1000, g*1000, mL*1000, or ms depending on `exit_cond`).
-    exit_threshold_x1000: u32 = 0,
-    /// Per-stage brew temperature in 0.01 C (0 = inherit `ProfileProgram.default_temp_c_x100`).
-    temp_c_x100: i32 = 0,
-    mode: u8 = @backingInt(ControlMode.pressure),
-    curve: u8 = @backingInt(CurveKind.linear),
-    exit_cond: u8 = @backingInt(ExitCond.none),
-    solenoid_open: u8 = 1,
-    phase_hint: u8 = @backingInt(ipc.ActivePhase.extract),
-    reserved: [3]u8 = .{ 0, 0, 0 },
-};
-
-/// Fixed-layout zero-heap espresso program uploaded from M85 to M33 (400 bytes).
-pub const ProfileProgram = extern struct {
-    magic: u32 = profile_program_magic,
-    version: u16 = profile_program_version,
-    stage_count: u8 = 0,
-    profile_id: u8 = 0,
-    default_temp_c_x100: i32 = 9300,
-    target_yield_g_x10: u16 = 360,
-    max_shot_s: u16 = 60,
-    stages: [max_stages]ProfileStage = @splat(.{}),
-
-    pub fn isValid(self: *const ProfileProgram) bool {
-        if (self.magic != profile_program_magic or self.version != profile_program_version) return false;
-        if (self.stage_count == 0 or self.stage_count > max_stages) return false;
-        const def_temp = @as(f32, @floatFromInt(self.default_temp_c_x100)) / 100.0;
-        if (def_temp < pid.min_brew_temp_c or def_temp > pid.max_brew_temp_c) return false;
-
-        var i: usize = 0;
-        while (i < self.stage_count) : (i += 1) {
-            const st = self.stages[i];
-            if (st.duration_ms == 0) return false;
-            const mode = std.enums.fromInt(ControlMode, st.mode) orelse return false;
-            if (std.enums.fromInt(CurveKind, st.curve) == null) return false;
-            if (std.enums.fromInt(ExitCond, st.exit_cond) == null) return false;
-            if (st.solenoid_open > 1) return false;
-
-            if (st.temp_c_x100 != 0) {
-                const st_temp = @as(f32, @floatFromInt(st.temp_c_x100)) / 100.0;
-                if (st_temp < pid.min_brew_temp_c or st_temp > pid.max_brew_temp_c) return false;
-            }
-            switch (mode) {
-                .pressure => {
-                    if (st.target_start_x1000 > max_pressure_mbar or st.target_end_x1000 > max_pressure_mbar) return false;
-                    if (st.limit_x1000 > max_flow_ml_s_x1000) return false;
-                },
-                .flow => {
-                    if (st.target_start_x1000 > max_flow_ml_s_x1000 or st.target_end_x1000 > max_flow_ml_s_x1000) return false;
-                    if (st.limit_x1000 > max_pressure_mbar) return false;
-                },
-            }
-        }
-        return true;
-    }
-
-    pub fn stageTempC(self: *const ProfileProgram, idx: usize) f32 {
-        const raw = if (idx < self.stage_count and self.stages[idx].temp_c_x100 != 0)
-            self.stages[idx].temp_c_x100
-        else
-            self.default_temp_c_x100;
-        const t = @as(f32, @floatFromInt(raw)) / 100.0;
-        return std.math.clamp(t, pid.min_brew_temp_c, pid.max_brew_temp_c);
-    }
-
-    pub fn defaultTempC(self: *const ProfileProgram) f32 {
-        const t = @as(f32, @floatFromInt(self.default_temp_c_x100)) / 100.0;
-        return std.math.clamp(t, pid.min_brew_temp_c, pid.max_brew_temp_c);
-    }
-
-    pub fn nominalPeakPressureBar(self: *const ProfileProgram) f32 {
-        var peak_mbar: u32 = 0;
-        var i: usize = 0;
-        while (i < self.stage_count) : (i += 1) {
-            const st = self.stages[i];
-            if (st.mode == @backingInt(ControlMode.pressure)) {
-                peak_mbar = @max(peak_mbar, @max(st.target_start_x1000, st.target_end_x1000));
-            } else if (st.limit_x1000 > 0) {
-                peak_mbar = @max(peak_mbar, st.limit_x1000);
-            }
-        }
-        if (peak_mbar == 0) return pid.house_default_pressure_bar;
-        return @as(f32, @floatFromInt(peak_mbar)) / 1000.0;
-    }
-};
-
-/// Single CRC32-sealed slot buffer (416 bytes).
-pub const ProfileSlotBuffer = extern struct {
-    seq: u32 = 0,
-    crc32: u32 = 0,
-    reserved: [2]u32 = .{ 0, 0 },
-    program: ProfileProgram = .{},
-
-    pub fn computeCrc32(prog: *const ProfileProgram) u32 {
-        return std.hash.Crc32.hash(std.mem.asBytes(prog));
-    }
-
-    pub fn seal(self: *ProfileSlotBuffer, seq: u32) void {
-        self.seq = seq;
-        self.reserved = .{ 0, 0 };
-        self.crc32 = computeCrc32(&self.program);
-    }
-
-    pub fn isValid(self: *const ProfileSlotBuffer) bool {
-        if (!self.program.isValid()) return false;
-        return self.crc32 == computeCrc32(&self.program);
-    }
-};
-
-/// Double-buffered CRC32 active profile transfer slot in `SRAM_IPC` @ `0x2218_0200` (848 bytes).
-pub const ActiveProfileSlot = extern struct {
-    active_idx: u32 = 0,
-    generation: u32 = 0,
-    reserved: [2]u32 = .{ 0, 0 },
-    buffers: [2]ProfileSlotBuffer = .{ .{}, .{} },
-
-    /// M85 writer: populate inactive buffer, seal CRC32, barrier, flip `active_idx`.
-    pub fn publish(self: *ActiveProfileSlot, prog: ProfileProgram) bool {
-        if (!prog.isValid()) return false;
-        const cur_idx = @atomicLoad(u32, &self.active_idx, .acquire) & 1;
-        const next_idx: u32 = cur_idx ^ 1;
-        const next_gen = @atomicLoad(u32, &self.generation, .monotonic) +% 1;
-
-        var buf = ProfileSlotBuffer{ .program = prog };
-        buf.seal(next_gen);
-
-        const dst: *volatile ProfileSlotBuffer = &self.buffers[next_idx];
-        dst.* = buf;
-        ipc.memoryBarrier();
-        @atomicStore(u32, &self.active_idx, next_idx, .release);
-        @atomicStore(u32, &self.generation, next_gen, .release);
-        ipc.memoryBarrier();
-        return true;
-    }
-
-    /// M33 reader: load active buffer, verify CRC32, generation parity, and safety bounds.
-    pub fn latch(self: *const ActiveProfileSlot) ?ProfileProgram {
-        var tries: u8 = 0;
-        while (tries < 4) : (tries += 1) {
-            const gen1 = @atomicLoad(u32, &self.generation, .acquire);
-            if (gen1 == 0) return null;
-            const idx = @atomicLoad(u32, &self.active_idx, .acquire) & 1;
-            ipc.memoryBarrier();
-            const src: *const volatile ProfileSlotBuffer = &self.buffers[idx];
-            const copy = src.*;
-            ipc.memoryBarrier();
-            const gen2 = @atomicLoad(u32, &self.generation, .acquire);
-            if (gen1 == gen2 and copy.seq == gen1 and copy.isValid()) {
-                return copy.program;
-            }
-        }
-        return null;
-    }
-};
-
-/// Seqlock-protected live BLE/wired scale bridge written by M85 and read by M33 (16 bytes @ `0x2218_0100`).
-pub const ScaleLiveBridge = extern struct {
-    seq: u32 = 0,
-    weight_g_x10: i32 = 0,
-    flow_g_s_x100: i16 = 0,
-    valid: u8 = 0,
-    connected: u8 = 0,
-    timestamp_ms: u32 = 0,
-
-    pub fn write(self: *ScaleLiveBridge, weight_g_x10: i32, flow_g_s_x100: i16, valid: bool, connected: bool, now_ms: u32) void {
-        const cur = @atomicLoad(u32, &self.seq, .monotonic);
-        const odd = (cur & ~@as(u32, 1)) +% 1;
-        @atomicStore(u32, &self.seq, odd, .release);
-        ipc.memoryBarrier();
-        const next: ScaleLiveBridge = .{
-            .seq = odd,
-            .weight_g_x10 = weight_g_x10,
-            .flow_g_s_x100 = flow_g_s_x100,
-            .valid = if (valid) 1 else 0,
-            .connected = if (connected) 1 else 0,
-            .timestamp_ms = now_ms,
-        };
-        const dst_words: [*]volatile u32 = @ptrCast(self);
-        const src_words: [*]const u32 = @ptrCast(&next);
-        comptime std.debug.assert(@sizeOf(ScaleLiveBridge) == 16);
-        dst_words[1] = src_words[1];
-        dst_words[2] = src_words[2];
-        dst_words[3] = src_words[3];
-        ipc.memoryBarrier();
-        @atomicStore(u32, &self.seq, odd +% 1, .release);
-        ipc.memoryBarrier();
-    }
-
-    pub fn read(self: *const ScaleLiveBridge) ?ScaleLiveBridge {
-        var tries: u8 = 0;
-        while (tries < 4) : (tries += 1) {
-            const s1 = @atomicLoad(u32, &self.seq, .acquire);
-            if ((s1 & 1) != 0) continue;
-            ipc.memoryBarrier();
-            var snap: ScaleLiveBridge = undefined;
-            const dst_words: [*]u32 = @ptrCast(&snap);
-            const src_words: [*]const volatile u32 = @ptrCast(self);
-            dst_words[0] = s1;
-            dst_words[1] = src_words[1];
-            dst_words[2] = src_words[2];
-            dst_words[3] = src_words[3];
-            ipc.memoryBarrier();
-            const s2 = @atomicLoad(u32, &self.seq, .acquire);
-            if (s1 == s2) return snap;
-        }
-        return null;
-    }
-};
-
-/// Complete shared `SRAM_IPC` layout (`0x2218_0000`) preserving 152-byte `SharedMailbox` at offset 0.
-pub const SharedIpcMemory = extern struct {
-    mailbox: ipc.SharedMailbox = .{},
-    _pad0: [scale_live_offset - @sizeOf(ipc.SharedMailbox)]u8 = @splat(0),
-    scale_live: ScaleLiveBridge = .{},
-    _pad1: [profile_slot_offset - scale_live_offset - @sizeOf(ScaleLiveBridge)]u8 = @splat(0),
-    profile_slot: ActiveProfileSlot = .{},
-
-    comptime {
-        std.debug.assert(@sizeOf(ProfileStage) == 32);
-        std.debug.assert(@sizeOf(ProfileProgram) == 400);
-        std.debug.assert(@sizeOf(ProfileSlotBuffer) == 416);
-        std.debug.assert(@sizeOf(ActiveProfileSlot) == 848);
-        std.debug.assert(@sizeOf(ScaleLiveBridge) == 16);
-        std.debug.assert(@offsetOf(SharedIpcMemory, "mailbox") == 0);
-        std.debug.assert(@offsetOf(SharedIpcMemory, "scale_live") == scale_live_offset);
-        std.debug.assert(@offsetOf(SharedIpcMemory, "profile_slot") == profile_slot_offset);
-        std.debug.assert(@sizeOf(SharedIpcMemory) <= 64 * 1024);
-    }
-};
+pub const ControlMode = contract.ControlMode;
+pub const CurveKind = contract.CurveKind;
+pub const ExitCond = contract.ExitCond;
+pub const ProfileStage = contract.ProfileStageWire;
+pub const ProfileProgram = contract.ProfileProgramWire;
+pub const ProfileSlotBuffer = contract.ProfileSlotBufferWire;
+pub const ActiveProfileSlot = contract.ActiveProfileSlotWire;
+pub const ScaleLiveBridge = contract.ScaleLiveBridgeWire;
+pub const SharedIpcMemory = contract.SharedIpcMemory;
 
 pub const SensorFeedback = struct {
     pressure_bar: f32 = 0.0,
