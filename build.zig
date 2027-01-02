@@ -4,6 +4,55 @@
 const std = @import("std");
 const linker_scripts = @import("src/board/linker_scripts.zig");
 
+const FwModules = struct {
+    ra8_hal: *std.Build.Module,
+    ra8_regs: *std.Build.Module,
+    ra8_mpu: *std.Build.Module,
+    ra8_target_model: *std.Build.Module,
+    fw_rpc: *std.Build.Module,
+    fw_core: *std.Build.Module,
+    fw_arch_armv8m: *std.Build.Module,
+    fw_drv_ext: *std.Build.Module,
+    fw_wdt_supervisor: *std.Build.Module,
+    ra8_c6proto: *std.Build.Module,
+    fw_c6link: *std.Build.Module,
+    ra8_ble_host: *std.Build.Module,
+    ra8_tcpip: *std.Build.Module,
+    fw_ota: *std.Build.Module,
+    ra8_dfu: *std.Build.Module,
+};
+
+fn resolveFwModules(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) FwModules {
+    const fw_dep = b.dependency("ra8_firmware", .{
+        .target = target,
+        .optimize = optimize,
+        .off_target = (target.result.os.tag != .freestanding),
+    });
+    const tm_dep = b.dependency("ra8_target_model", .{});
+    const rpc_dep = b.dependency("fw_rpc", .{});
+    return .{
+        .ra8_hal = fw_dep.module("ra8_hal"),
+        .ra8_regs = fw_dep.module("ra8_regs"),
+        .ra8_mpu = fw_dep.module("ra8_mpu"),
+        .ra8_target_model = tm_dep.module("ra8_target_model"),
+        .fw_rpc = rpc_dep.module("fw_rpc"),
+        .fw_core = fw_dep.module("fw_core"),
+        .fw_arch_armv8m = fw_dep.module("fw_arch_armv8m"),
+        .fw_drv_ext = fw_dep.module("fw_drv_ext"),
+        .fw_wdt_supervisor = fw_dep.module("fw_wdt_supervisor"),
+        .ra8_c6proto = fw_dep.module("ra8_c6proto"),
+        .fw_c6link = fw_dep.module("fw_c6link"),
+        .ra8_ble_host = fw_dep.module("ra8_ble_host"),
+        .ra8_tcpip = fw_dep.module("ra8_tcpip"),
+        .fw_ota = fw_dep.module("fw_ota"),
+        .ra8_dfu = fw_dep.module("ra8_dfu"),
+    };
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -29,6 +78,8 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(?[]const u8, "ota_pubkey_hex", ota_pubkey_hex);
     const build_options_mod = build_options.createModule();
 
+    const fw_host = resolveFwModules(b, target, optimize);
+
     const test_step = b.step("test", "Run host unit and E2E tests for ra8-espresso-controller");
 
     const ipc_contract_mod = b.addModule("ipc_contract", .{
@@ -40,6 +91,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/board/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ra8_target_model", .module = fw_host.ra8_target_model },
+            .{ .name = "ra8_hal", .module = fw_host.ra8_hal },
+        },
     });
     const plant_mod = b.addModule("plant", .{
         .root_source_file = b.path("emu/plant/root.zig"),
@@ -52,6 +107,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "ipc_contract", .module = ipc_contract_mod },
+            .{ .name = "board", .module = board_mod },
+            .{ .name = "ra8_target_model", .module = fw_host.ra8_target_model },
+            .{ .name = "ra8_hal", .module = fw_host.ra8_hal },
+            .{ .name = "ra8_mpu", .module = fw_host.ra8_mpu },
+            .{ .name = "fw_arch_armv8m", .module = fw_host.fw_arch_armv8m },
+            .{ .name = "fw_drv_ext", .module = fw_host.fw_drv_ext },
+            .{ .name = "fw_wdt_supervisor", .module = fw_host.fw_wdt_supervisor },
+            .{ .name = "fw_core", .module = fw_host.fw_core },
         },
     });
     const ui_mod = b.addModule("ui", .{
@@ -89,6 +152,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/ble/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ra8_ble_host", .module = fw_host.ra8_ble_host },
+        },
     });
     const ble_tests = b.addTest(.{ .root_module = ble_mod });
     test_step.dependOn(&b.addRunArtifact(ble_tests).step);
@@ -109,6 +175,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "ipc_contract", .module = ipc_contract_mod },
+            .{ .name = "board", .module = board_mod },
+            .{ .name = "ra8_c6proto", .module = fw_host.ra8_c6proto },
+            .{ .name = "fw_c6link", .module = fw_host.fw_c6link },
+            .{ .name = "ra8_tcpip", .module = fw_host.ra8_tcpip },
+            .{ .name = "fw_ota", .module = fw_host.fw_ota },
+            .{ .name = "ra8_dfu", .module = fw_host.ra8_dfu },
+            .{ .name = "ra8_hal", .module = fw_host.ra8_hal },
+            .{ .name = "fw_rpc", .module = fw_host.fw_rpc },
         },
     });
     const net_tests = b.addTest(.{ .root_module = net_mod });
@@ -121,6 +195,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "board", .module = board_mod },
             .{ .name = "net", .module = net_mod },
+            .{ .name = "ra8_c6proto", .module = fw_host.ra8_c6proto },
         },
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = net_e2e_mod })).step);
@@ -158,6 +233,19 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui_e2e_mod })).step);
 
+    const hw_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/hw_parity_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "board", .module = board_mod },
+            .{ .name = "m33", .module = m33_mod },
+            .{ .name = "ra8_target_model", .module = fw_host.ra8_target_model },
+            .{ .name = "fw_drv_ext", .module = fw_host.fw_drv_ext },
+        },
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hw_parity_mod })).step);
+
     const cpu0_host_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -168,6 +256,19 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ui", .module = ui_mod },
             .{ .name = "ble", .module = ble_mod },
             .{ .name = "net", .module = net_mod },
+            .{ .name = "ra8_target_model", .module = fw_host.ra8_target_model },
+            .{ .name = "ra8_hal", .module = fw_host.ra8_hal },
+            .{ .name = "ra8_mpu", .module = fw_host.ra8_mpu },
+            .{ .name = "fw_arch_armv8m", .module = fw_host.fw_arch_armv8m },
+            .{ .name = "fw_drv_ext", .module = fw_host.fw_drv_ext },
+            .{ .name = "fw_wdt_supervisor", .module = fw_host.fw_wdt_supervisor },
+            .{ .name = "ra8_c6proto", .module = fw_host.ra8_c6proto },
+            .{ .name = "fw_c6link", .module = fw_host.fw_c6link },
+            .{ .name = "ra8_ble_host", .module = fw_host.ra8_ble_host },
+            .{ .name = "ra8_tcpip", .module = fw_host.ra8_tcpip },
+            .{ .name = "fw_ota", .module = fw_host.fw_ota },
+            .{ .name = "ra8_dfu", .module = fw_host.ra8_dfu },
+            .{ .name = "fw_core", .module = fw_host.fw_core },
         },
     });
     const cpu1_host_mod = b.createModule(.{
@@ -177,6 +278,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "board", .module = board_mod },
             .{ .name = "m33", .module = m33_mod },
+            .{ .name = "ra8_target_model", .module = fw_host.ra8_target_model },
+            .{ .name = "ra8_hal", .module = fw_host.ra8_hal },
+            .{ .name = "ra8_mpu", .module = fw_host.ra8_mpu },
+            .{ .name = "fw_arch_armv8m", .module = fw_host.fw_arch_armv8m },
+            .{ .name = "fw_drv_ext", .module = fw_host.fw_drv_ext },
+            .{ .name = "fw_wdt_supervisor", .module = fw_host.fw_wdt_supervisor },
+            .{ .name = "fw_core", .module = fw_host.fw_core },
         },
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cpu0_host_mod })).step);
@@ -196,6 +304,9 @@ pub fn build(b: *std.Build) void {
         .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m33 },
     });
 
+    const fw_cpu0 = resolveFwModules(b, cpu0_target, .ReleaseSmall);
+    const fw_cpu1 = resolveFwModules(b, cpu1_target, .ReleaseSmall);
+
     const ipc_contract_fs_m85 = b.createModule(.{
         .root_source_file = b.path("src/ipc/contract.zig"),
         .target = cpu0_target,
@@ -205,6 +316,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/board/root.zig"),
         .target = cpu0_target,
         .optimize = .ReleaseSmall,
+        .imports = &.{
+            .{ .name = "ra8_target_model", .module = fw_cpu0.ra8_target_model },
+            .{ .name = "ra8_hal", .module = fw_cpu0.ra8_hal },
+        },
     });
     const ui_fs_m85 = b.createModule(.{
         .root_source_file = b.path("src/apps/ui/root.zig"),
@@ -221,6 +336,14 @@ pub fn build(b: *std.Build) void {
         .unwind_tables = .none,
         .imports = &.{
             .{ .name = "ipc_contract", .module = ipc_contract_fs_m85 },
+            .{ .name = "board", .module = board_fs_m85 },
+            .{ .name = "ra8_c6proto", .module = fw_cpu0.ra8_c6proto },
+            .{ .name = "fw_c6link", .module = fw_cpu0.fw_c6link },
+            .{ .name = "ra8_tcpip", .module = fw_cpu0.ra8_tcpip },
+            .{ .name = "fw_ota", .module = fw_cpu0.fw_ota },
+            .{ .name = "ra8_dfu", .module = fw_cpu0.ra8_dfu },
+            .{ .name = "ra8_hal", .module = fw_cpu0.ra8_hal },
+            .{ .name = "fw_rpc", .module = fw_cpu0.fw_rpc },
         },
     });
     const ble_fs_m85 = b.createModule(.{
@@ -228,6 +351,9 @@ pub fn build(b: *std.Build) void {
         .target = cpu0_target,
         .optimize = .ReleaseSmall,
         .unwind_tables = .none,
+        .imports = &.{
+            .{ .name = "ra8_ble_host", .module = fw_cpu0.ra8_ble_host },
+        },
     });
     const ipc_contract_fs_m33 = b.createModule(.{
         .root_source_file = b.path("src/ipc/contract.zig"),
@@ -238,6 +364,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/board/root.zig"),
         .target = cpu1_target,
         .optimize = .ReleaseSmall,
+        .imports = &.{
+            .{ .name = "ra8_target_model", .module = fw_cpu1.ra8_target_model },
+            .{ .name = "ra8_hal", .module = fw_cpu1.ra8_hal },
+        },
     });
     const m33_fs_m33 = b.createModule(.{
         .root_source_file = b.path("src/board/m33/root.zig"),
@@ -245,6 +375,14 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSmall,
         .imports = &.{
             .{ .name = "ipc_contract", .module = ipc_contract_fs_m33 },
+            .{ .name = "board", .module = board_fs_m33 },
+            .{ .name = "ra8_target_model", .module = fw_cpu1.ra8_target_model },
+            .{ .name = "ra8_hal", .module = fw_cpu1.ra8_hal },
+            .{ .name = "ra8_mpu", .module = fw_cpu1.ra8_mpu },
+            .{ .name = "fw_arch_armv8m", .module = fw_cpu1.fw_arch_armv8m },
+            .{ .name = "fw_drv_ext", .module = fw_cpu1.fw_drv_ext },
+            .{ .name = "fw_wdt_supervisor", .module = fw_cpu1.fw_wdt_supervisor },
+            .{ .name = "fw_core", .module = fw_cpu1.fw_core },
         },
     });
 
@@ -259,6 +397,19 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ui", .module = ui_fs_m85 },
             .{ .name = "ble", .module = ble_fs_m85 },
             .{ .name = "net", .module = net_fs_m85 },
+            .{ .name = "ra8_target_model", .module = fw_cpu0.ra8_target_model },
+            .{ .name = "ra8_hal", .module = fw_cpu0.ra8_hal },
+            .{ .name = "ra8_mpu", .module = fw_cpu0.ra8_mpu },
+            .{ .name = "fw_arch_armv8m", .module = fw_cpu0.fw_arch_armv8m },
+            .{ .name = "fw_drv_ext", .module = fw_cpu0.fw_drv_ext },
+            .{ .name = "fw_wdt_supervisor", .module = fw_cpu0.fw_wdt_supervisor },
+            .{ .name = "ra8_c6proto", .module = fw_cpu0.ra8_c6proto },
+            .{ .name = "fw_c6link", .module = fw_cpu0.fw_c6link },
+            .{ .name = "ra8_ble_host", .module = fw_cpu0.ra8_ble_host },
+            .{ .name = "ra8_tcpip", .module = fw_cpu0.ra8_tcpip },
+            .{ .name = "fw_ota", .module = fw_cpu0.fw_ota },
+            .{ .name = "ra8_dfu", .module = fw_cpu0.ra8_dfu },
+            .{ .name = "fw_core", .module = fw_cpu0.fw_core },
         },
     });
     const cpu1_m33_mod = b.createModule(.{
@@ -269,6 +420,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "board", .module = board_fs_m33 },
             .{ .name = "m33", .module = m33_fs_m33 },
+            .{ .name = "ra8_target_model", .module = fw_cpu1.ra8_target_model },
+            .{ .name = "ra8_hal", .module = fw_cpu1.ra8_hal },
+            .{ .name = "ra8_mpu", .module = fw_cpu1.ra8_mpu },
+            .{ .name = "fw_arch_armv8m", .module = fw_cpu1.fw_arch_armv8m },
+            .{ .name = "fw_drv_ext", .module = fw_cpu1.fw_drv_ext },
+            .{ .name = "fw_wdt_supervisor", .module = fw_cpu1.fw_wdt_supervisor },
+            .{ .name = "fw_core", .module = fw_cpu1.fw_core },
         },
     });
 
@@ -320,6 +478,14 @@ pub fn build(b: *std.Build) void {
                 .optimize = emu_optimize,
                 .imports = &.{
                     .{ .name = "ipc_contract", .module = ipc_contract_mod },
+                    .{ .name = "board", .module = board_mod },
+                    .{ .name = "ra8_target_model", .module = fw_host.ra8_target_model },
+                    .{ .name = "ra8_hal", .module = fw_host.ra8_hal },
+                    .{ .name = "ra8_mpu", .module = fw_host.ra8_mpu },
+                    .{ .name = "fw_arch_armv8m", .module = fw_host.fw_arch_armv8m },
+                    .{ .name = "fw_drv_ext", .module = fw_host.fw_drv_ext },
+                    .{ .name = "fw_wdt_supervisor", .module = fw_host.fw_wdt_supervisor },
+                    .{ .name = "fw_core", .module = fw_host.fw_core },
                 },
             });
             const parts_mod = b.addModule("parts", .{

@@ -8,7 +8,7 @@
 //! hardware attached to the RA8D2:
 //!   - `MAX31865` PT1000 Class A RTD IC (SPI0, real POR CONFIG = 0x00)
 //!   - `0-16 bar` ratiometric pressure transducer (`ADC_B AN000`, 10%-90% 12-bit
-//!     via 0.667x 10k/20k divider onto 3.3 V Vref)
+//!     via 0.6000x 10k/15k divider onto 3.3 V Vref)
 //!   - `H11AA1` 120 Hz zero-cross edge generator (`P105/IRQ0`)
 //!   - Dry-contact active-low rocker switches (`SW_BREW_N`, `SW_STEAM_N`, `SW_POWER_N`)
 //!   - Heater SSR (`P101`), ULKA pump TRIAC (`P102`), 3-way solenoid (`P103`),
@@ -68,24 +68,23 @@ pub const pins = struct {
     pub const enc_sw_n: Pin = .{ .port = 3, .pin = 2 }; // P302
 
     // Wired NAU7802 load-cell scale (I2C0)
-    pub const scale_i2c_sda: Pin = .{ .port = 4, .pin = 7 }; // P407
-    pub const scale_i2c_scl: Pin = .{ .port = 4, .pin = 8 }; // P408
-    pub const scale_drdy: Pin = .{ .port = 4, .pin = 9 }; // P409
+    pub const scale_i2c_sda: Pin = .{ .port = 4, .pin = 9 }; // P409
+    pub const scale_i2c_scl: Pin = .{ .port = 4, .pin = 10 }; // P410
+    pub const scale_drdy: Pin = .{ .port = 4, .pin = 11 }; // P411
 
     // Display control
     pub const lcd_blen: Pin = .{ .port = 5, .pin = 14 }; // P514
     pub const lcd_rst_n: Pin = .{ .port = 6, .pin = 6 }; // P606
 
-    // ESP32-C6 Wi-Fi / BLE coprocessor interconnect
-    pub const c6_spi_cipo: Pin = .{ .port = 6, .pin = 1 }; // P601
-    pub const c6_spi_copi: Pin = .{ .port = 6, .pin = 2 }; // P602
-    pub const c6_spi_sck: Pin = .{ .port = 6, .pin = 3 }; // P603
+    // ESP32-C6 Wi-Fi / BLE coprocessor interconnect (specs/pinmux.json)
+    pub const c6_spi_sck: Pin = .{ .port = 6, .pin = 1 }; // P601
+    pub const c6_spi_cipo: Pin = .{ .port = 6, .pin = 2 }; // P602
+    pub const c6_spi_copi: Pin = .{ .port = 6, .pin = 3 }; // P603
     pub const c6_spi_cs_n: Pin = .{ .port = 6, .pin = 4 }; // P604
     pub const c6_handshake: Pin = .{ .port = 6, .pin = 5 }; // P605
     pub const c6_data_ready: Pin = .{ .port = 6, .pin = 7 }; // P607
-    pub const c6_reset_n: Pin = .{ .port = 6, .pin = 8 }; // P608
-    pub const c6_boot_n: Pin = .{ .port = 6, .pin = 9 }; // P609
-    pub const c6_uart_tx: Pin = .{ .port = 6, .pin = 10 }; // P610
+    pub const c6_reset_n: Pin = .{ .port = 6, .pin = 9 }; // P609
+    pub const c6_boot_n: Pin = .{ .port = 6, .pin = 10 }; // P610
 
     // MAX31865 PT1000 SPI0
     pub const rtd_spi_cipo: Pin = .{ .port = 7, .pin = 0 }; // P700
@@ -253,7 +252,7 @@ pub const VirtualE24Plant = struct {
 
     pub fn pressureBarToAdc12(bar: f64) u16 {
         const clamped = std.math.clamp(bar, 0.0, 16.0);
-        const counts = 410.0 + (clamped / 16.0) * (3686.0 - 410.0);
+        const counts = 372.0 + (clamped / 16.0) * (3350.0 - 372.0);
         return @intFromFloat(@round(counts));
     }
 
@@ -564,8 +563,8 @@ fn fillRect(dst: []u8, x0: u16, y0: u16, w: u16, h: u16, color: u16) void {
 
 test "VirtualE24Plant enforces cold-boot HV_EN safe start, TPS3823 1.6s timeout, true 1.10kg dry-fire, and multi-edge ZCD" {
     var v = VirtualE24Plant.init(93.0);
-    try std.testing.expectEqual(@as(u16, 410), v.pressureAdcCode());
-    try std.testing.expectEqual(@as(u16, 2253), VirtualE24Plant.pressureBarToAdc12(9.0));
+    try std.testing.expectEqual(@as(u16, 372), v.pressureAdcCode());
+    try std.testing.expectEqual(@as(u16, 2047), VirtualE24Plant.pressureBarToAdc12(9.0));
 
     // Cold boot: HV_EN starts LOW and TPS3823 is already armed (catches cold-boot hang).
     try std.testing.expect(!v.hv_en_high);

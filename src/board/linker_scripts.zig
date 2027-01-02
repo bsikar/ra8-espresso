@@ -83,6 +83,8 @@ pub const ra8d2_cpu0_m85_ld: []const u8 = blk: {
         \\_stack_limit           = g_ra8_cpu0_stack_limit;
         \\g_ra8_ipc_mailbox_base = ORIGIN(SRAM_IPC);
         \\g_ra8_ipc_mailbox_size = LENGTH(SRAM_IPC);
+    ++ "g_ra8_cpu1_vtor_base      = " ++ hex8(linker_contract.mram_cpu1_safety.base) ++ ";\n" ++
+        "g_ra8_cpu1_stack_top_addr = " ++ hex8(linker_contract.sram_cpu1_safety.base + linker_contract.sram_cpu1_safety.size) ++ ";\n" ++
         \\
         \\SECTIONS
         \\{

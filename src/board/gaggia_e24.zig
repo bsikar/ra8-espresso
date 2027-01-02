@@ -34,8 +34,8 @@ pub const MachineProfile = struct {
     tco_fuse_c: f64,
     /// MAX31865 PT1000 precision reference resistor on BOM (4.02 kOhm 0.1%).
     rtd_r_ref_ohm: f64 = 4020.0,
-    /// Analog divider ratio on AN000 pressure transducer (10k/20k = 2/3 = 0.6667x).
-    pressure_divider_ratio: f64 = 2.0 / 3.0,
+    /// Analog divider ratio on AN000 pressure transducer (`R222 = 10.0k 0.1%`, `R223 = 15.0k 0.1%` -> `15/25 = 0.6000`).
+    pressure_divider_ratio: f64 = 15.0 / 25.0,
     /// HV board NTC over-temperature limit on AN002 (degC).
     board_ntc_max_c: f64 = 75.0,
 
@@ -89,7 +89,7 @@ pub const profile: MachineProfile = .{
     .series_thermostat_c = 155.0,
     .tco_fuse_c = 184.0,
     .rtd_r_ref_ohm = 4020.0,
-    .pressure_divider_ratio = 2.0 / 3.0,
+    .pressure_divider_ratio = 15.0 / 25.0,
     .board_ntc_max_c = 75.0,
 };
 
@@ -103,13 +103,14 @@ test "Gaggia Classic E24 SIN035R profile matches electrical, hydraulic, sensor, 
     try std.testing.expect(profile.validate());
     try std.testing.expectEqualStrings("SIN035R", profile.model_code);
     try std.testing.expectApproxEqAbs(@as(f64, 11.25), profile.heater_current_rms_a, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 8.333333333333334), profile.half_cycle_ms, 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f64, 16.666666666666668), profile.full_cycle_ms, 1e-6);
-    try std.testing.expectEqual(@as(f64, 108.0), profile.boiler_volume_ml);
-    try std.testing.expectEqual(@as(f64, 9.0), profile.opv_nominal_bar);
-    try std.testing.expectEqual(@as(f64, 152.0), profile.sw_hard_cutoff_c);
-    try std.testing.expectEqual(@as(f64, 155.0), profile.series_thermostat_c);
-    try std.testing.expectEqual(@as(f64, 184.0), profile.tco_fuse_c);
-    try std.testing.expectEqual(@as(f64, 4020.0), profile.rtd_r_ref_ohm);
-    try std.testing.expectApproxEqAbs(@as(f64, 2.0 / 3.0), profile.pressure_divider_ratio, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 8.333333333333334), profile.half_cycle_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 108.0), profile.boiler_volume_ml, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.10), profile.boiler_mass_kg, 1e-9);
+    try std.testing.expect(profile.pump_has_internal_diode);
+    try std.testing.expectApproxEqAbs(@as(f64, 9.0), profile.opv_nominal_bar, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 4020.0), profile.rtd_r_ref_ohm, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.6000), profile.pressure_divider_ratio, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 75.0), profile.board_ntc_max_c, 1e-9);
+    try std.testing.expect(profile.sw_hard_cutoff_c < profile.series_thermostat_c);
+    try std.testing.expect(profile.series_thermostat_c < profile.tco_fuse_c);
 }

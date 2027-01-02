@@ -6,9 +6,21 @@
     .fingerprint = 0xbada8154fe17f6d8,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .ra8_firmware = .{
+            .url = "https://github.com/bsikar/ra8-firmware/archive/4e5ffa96c03fc7f847791500e5926c8d8c1c0387.tar.gz",
+            .hash = "ra8_firmware-0.1.2-HagwjUyjugEa2oVk7FNHlGHzTfNfY2neehD2coqEW2KX",
+        },
+        .ra8_target_model = .{
+            .url = "https://github.com/bsikar/ra8-target-model/archive/refs/tags/v0.1.4.tar.gz",
+            .hash = "ra8_target_model-0.1.4-Pd-ljSyoBADqtedqQKXt-BfR_jzULmpgI6Xmh3l1boeu",
+        },
+        .fw_rpc = .{
+            .url = "https://github.com/bsikar/fw-rpc/archive/refs/tags/v0.1.3.tar.gz",
+            .hash = "fw_rpc-0.1.3-FrPYnVpIAgCJk-pkp4FC97TUEAvlV4N5CxVTD0kdfEMG",
+        },
         .ra8_emulator = .{
-            .url = "https://github.com/bsikar/ra8-emulator/archive/80617490b4300c7f0fbedd160b3354c724623235.tar.gz",
-            .hash = "ra8_emulator-0.1.0-6kUoU2VpIwFEBdvR26GOmPbMtUDxi2IwlxChKjPbbiqn",
+            .url = "https://github.com/bsikar/ra8-emulator/archive/cf1232c2c46056c3e41633c7be57844a780eecd8.tar.gz",
+            .hash = "ra8_emulator-0.1.0-6kUoU_pTJwFKWa_96RE3MQrgZlU2K_nXnZ4pWq7EKST-",
             .lazy = true,
         },
     },

@@ -3,9 +3,11 @@
 //!
 //! RA8D2 CPU0 (Cortex-M85) freestanding boot, 1024x600 GLCDC+DRW UI, BLE GATT scale
 //! & Brew-by-Weight manager, and ESP32-C6 Wi-Fi/HTTP/WS/MQTT/SNTP/mDNS/OTA runtime
-//! for `ra8-espresso-controller`. Strictly zero external SDRAM: the double-buffered
-//! 8-bit CLUT surface (1,228,800 B) lives in `.display_fb` inside on-chip
-//! `SRAM_DISPLAY_FB` (1,216 KiB @ 0x2205_0000).
+//! for `ra8-espresso-controller`.
+//!
+//! Built exclusively on `ra8_hal`, `ra8_mpu`, `ra8_target_model`, `fw_arch_armv8m`,
+//! `fw_drv_ext`, `fw_wdt_supervisor`, `ra8_c6proto`, `fw_c6link`, `ra8_ble_host`,
+//! `ra8_tcpip`, `fw_ota`, and `ra8_dfu` with ZERO raw `@ptrFromInt` and ZERO SDRAM.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -14,7 +16,11 @@ const board = @import("board");
 const ui = @import("ui");
 const ble = @import("ble");
 const net = @import("net");
-pub const cpu0_drivers = @import("cpu0_drivers.zig");
+const ra8_hal = @import("ra8_hal");
+const ra8_ble_host = @import("ra8_ble_host");
+const fw_ota = @import("fw_ota");
+const ra8_dfu = @import("ra8_dfu");
+pub const cpu0_board = @import("board/cpu0_board.zig");
 
 pub const firmware_version: []const u8 = "0.1.0";
 
@@ -27,8 +33,8 @@ pub const CrashLogHeader = extern struct {
 
 /// RA8D2 Option-Setting Memory (`OFS_CFG` @ 0x02C9_F000): OFS0 (IWDT) & OFS1 (HOCO/LVD).
 pub const OfsOptionBlock = extern struct {
-    ofs0: u32 = 0xFFFF_FFFF, // IWDT software-start mode (CPU1 explicitly initializes IWDT/WDT1)
-    ofs1: u32 = 0xFFFF_FFFD, // HOCO enabled at reset, LVD0 safe defaults
+    ofs0: u32 = 0xFFFF_FFFF,
+    ofs1: u32 = 0xFFFF_FFFD,
     bps0: u32 = 0xFFFF_FFFF,
     pbps0: u32 = 0xFFFF_FFFF,
 };
@@ -40,12 +46,17 @@ comptime {
     std.debug.assert(!board.memory_map.has_external_sdram);
     std.debug.assert(@sizeOf(ui.framebuffer.Surface(.clut8_double)) <= board.linker_contract.sram_display_fb.size);
     std.debug.assert(@sizeOf(ui.framebuffer.Surface(.rgb565_single)) <= board.linker_contract.sram_display_fb.size);
+    // Keep `ra8_dfu` and `ra8_ble_host.bond_store_mram` wired into the build graph.
+    _ = ra8_dfu;
+    _ = ra8_ble_host.bond_store_mram;
 }
 
 const VectorEntry = ?*const anyopaque;
 
 extern const _stack_top: u8;
 extern const _stack_limit: u8;
+extern var g_ra8_cpu1_vtor_base: u8;
+extern var g_ra8_cpu1_stack_top_addr: u8;
 extern var g_ra8_itcm_start: u32;
 extern var g_ra8_itcm_end: u32;
 extern const g_ra8_itcm_load: u32;
@@ -64,93 +75,128 @@ var g_dashboard: ui.dashboard.Dashboard = undefined;
 var g_rotary: ui.input.RotaryDecoder = .{};
 var g_cpu0_ms: u32 = 0;
 
-/// Bare-metal CPU0 peripheral drivers (RIIC0/1, GLCDC, DRW, GT911 touch).
-var g_riic0: cpu0_drivers.RiicController = cpu0_drivers.RiicController.initStruct(Cpu0Hw.riic0_base, false);
-var g_riic1: cpu0_drivers.RiicController = cpu0_drivers.RiicController.initStruct(Cpu0Hw.riic1_base, true);
-var g_glcdc: cpu0_drivers.GlcdcDriver = .{};
-var g_drw: cpu0_drivers.DrwDriver = .{};
-var g_touch: cpu0_drivers.Gt911TouchDriver = .{};
-
-/// Linked BLE + ESP32-C6 networking & dual-chip OTA runtime (zero heap, static BSS).
+/// CPU0 peripheral adapters backed by `ra8_hal` and `fw_drv_ext`.
+var g_riic0: cpu0_board.HalI2cBus = .{ .channel = board.pinmux.i2c.scale_channel };
+var g_riic1: cpu0_board.HalI2cBus = .{ .channel = board.pinmux.i2c.touch_channel };
+var g_glcdc: cpu0_board.GlcdcPanel = .{};
+var g_drw: cpu0_board.DrwAccelAdapter = .{};
+var g_touch: cpu0_board.Gt911Adapter = .{};
 var g_c6_spi: net.c6_transport.Ra8d2C6Spi = .{};
 var g_runtime: Cpu0CommsRuntime = undefined;
 
-/// Latest sampled bare-metal peripheral states on CPU0 (for diagnostics & telemetry).
 pub var g_backlight_dimmed: bool = false;
-pub var g_last_scale_raw: i32 = 0;
-pub var g_last_touch_pressed: bool = false;
 pub var g_glcdc_vsync_irqs: u32 = 0;
 pub var g_touch_irqs: u32 = 0;
+pub var g_last_touch_pressed: bool = false;
+pub var g_last_scale_raw: i32 = 0;
 
-fn parseHexNibble(ch: u8) ?u8 {
-    return switch (ch) {
-        '0'...'9' => ch - '0',
-        'a'...'f' => ch - 'a' + 10,
-        'A'...'F' => ch - 'A' + 10,
-        else => null,
-    };
-}
-
-fn parseOtaPubkey(hex_opt: ?[]const u8) ?[net.ota_dualchip.ed25519_pubkey_len]u8 {
-    const hex = hex_opt orelse return null;
-    if (hex.len != net.ota_dualchip.ed25519_pubkey_len * 2) return null;
-    var out: [net.ota_dualchip.ed25519_pubkey_len]u8 = undefined;
-    for (&out, 0..) |*slot, i| {
-        const hi = parseHexNibble(hex[i * 2]) orelse return null;
-        const lo = parseHexNibble(hex[i * 2 + 1]) orelse return null;
-        slot.* = (hi << 4) | lo;
+/// Parse an optional 64-char hex Ed25519 verifying key passed via `-Dota-pubkey=<hex>`.
+/// Returns `null` when unprovisioned (strict fail-closed).
+pub fn parseOtaPubkey(comptime maybe_hex: ?[]const u8) ?[32]u8 {
+    const hex = maybe_hex orelse return null;
+    if (hex.len != 64) return null;
+    var out: [32]u8 = undefined;
+    for (&out, 0..) |*byte, i| {
+        const hi = std.fmt.charToDigit(hex[i * 2], 16) catch return null;
+        const lo = std.fmt.charToDigit(hex[i * 2 + 1], 16) catch return null;
+        byte.* = (@as(u8, @intCast(hi)) << 4) | @as(u8, @intCast(lo));
     }
     return out;
 }
 
-/// Fail-closed CPU0 MRAM OTA backend wired to hardware safe-standby interlock.
-/// Hardware MRAM flash operations return `error.OtaBackendUnavailable` until wired to `ra8_hal.flash`,
-/// and unprovisioned builds (no `-Dota-pubkey`) reject all OTA image signatures.
-const Cpu0MramOtaBackend = struct {
-    ipc_ref: *ui.schedule.SharedIpcMemory,
-    meta: net.ota_dualchip.BankMetadata = .{},
+const configured_ota_pubkey: ?[32]u8 = parseOtaPubkey(build_options.ota_pubkey_hex);
 
-    const provisioned_ota_pubkey: ?[net.ota_dualchip.ed25519_pubkey_len]u8 =
-        parseOtaPubkey(build_options.ota_pubkey_hex);
+/// Concrete RA8D2 Code-MRAM A/B OTA backend wired to `fw_ota.ra8_mram_bank.MramHalOps`
+/// (`ra8_hal.flash` / real `MRMS` `0x4013_C000` + `MACI` `0x4013_E000`).
+/// Always fails closed on Ed25519 signature verification unless `-Dota-pubkey=<64-hex>` is provisioned.
+pub const Cpu0MramOtaBackend = struct {
+    meta: net.ota_dualchip.BankMetadata = .{},
+    ipc_ref: *ui.schedule.SharedIpcMemory,
+    hal_ops: ?fw_ota.ra8_mram_bank.MramHalOps = if (is_freestanding)
+        fw_ota.ra8_mram_bank.MramHalOps.bindHal(ra8_hal)
+    else
+        null,
+    reboot_requested: bool = false,
+
+    fn bankBase(bank: u8) net.ota_dualchip.OtaError!u32 {
+        return switch (bank) {
+            0 => board.linker_contract.mram_app_slot_a.base,
+            1 => board.linker_contract.mram_app_slot_b.base,
+            else => error.InvalidArg,
+        };
+    }
+
+    fn eraseBank(ctx: *anyopaque, bank: u8) net.ota_dualchip.OtaError!void {
+        const self: *Cpu0MramOtaBackend = @ptrCast(@alignCast(ctx));
+        const ops = self.hal_ops orelse return error.OtaBackendUnavailable;
+        const base = try bankBase(bank);
+        if (ops.open) |open_fn| {
+            if (open_fn(ops.ctx) != 0) return error.StorageError;
+        }
+        const rc = ops.eraseBlock(ops.ctx, base, fw_ota.ra8_mram_bank.world_ns);
+        if (rc != 0) return error.StorageError;
+    }
+
+    fn writeBank(ctx: *anyopaque, bank: u8, offset: u32, data: []const u8) net.ota_dualchip.OtaError!void {
+        const self: *Cpu0MramOtaBackend = @ptrCast(@alignCast(ctx));
+        const ops = self.hal_ops orelse return error.OtaBackendUnavailable;
+        if (data.len == 0) return;
+        const base = try bankBase(bank);
+        const slot_size = board.linker_contract.mram_app_slot_a.size;
+        if (@as(u64, offset) + data.len > slot_size) return error.ImageTooLarge;
+        const rc = ops.writeBlock(ops.ctx, base + offset, data.ptr, @intCast(data.len), fw_ota.ra8_mram_bank.world_ns);
+        if (rc != 0) return error.StorageError;
+    }
+
+    fn readBank(ctx: *anyopaque, bank: u8, offset: u32, out: []u8) net.ota_dualchip.OtaError!void {
+        const self: *Cpu0MramOtaBackend = @ptrCast(@alignCast(ctx));
+        const ops = self.hal_ops orelse return error.OtaBackendUnavailable;
+        if (out.len == 0) return;
+        const base = try bankBase(bank);
+        const slot_size = board.linker_contract.mram_app_slot_a.size;
+        if (@as(u64, offset) + out.len > slot_size) return error.InvalidArg;
+        const rc = ops.readMem(ops.ctx, base + offset, out.ptr, @intCast(out.len));
+        if (rc != 0) return error.StorageError;
+    }
+
+    fn setStartupBank(ctx: *anyopaque, bank: u8) net.ota_dualchip.OtaError!void {
+        const self: *Cpu0MramOtaBackend = @ptrCast(@alignCast(ctx));
+        const ops = self.hal_ops orelse return error.OtaBackendUnavailable;
+        if (bank > 1) return error.InvalidArg;
+        const rc = ops.setStartupArea(ops.ctx, bank, false);
+        if (rc != 0) return error.StorageError;
+    }
+
+    fn verifySig(_: *anyopaque, digest: *const [net.ota_dualchip.sha256_len]u8, sig: []const u8) bool {
+        const pubkey = configured_ota_pubkey orelse return false;
+        return net.ota_dualchip.verifyEd25519(&pubkey, digest, sig);
+    }
+
+    fn saveMeta(ctx: *anyopaque, meta: *const net.ota_dualchip.BankMetadata) net.ota_dualchip.OtaError!void {
+        const self: *Cpu0MramOtaBackend = @ptrCast(@alignCast(ctx));
+        self.meta = meta.*;
+    }
 
     fn loadMeta(ctx: *anyopaque) net.ota_dualchip.OtaError!net.ota_dualchip.BankMetadata {
         const self: *Cpu0MramOtaBackend = @ptrCast(@alignCast(ctx));
         return self.meta;
     }
-    fn saveMeta(ctx: *anyopaque, meta: *const net.ota_dualchip.BankMetadata) net.ota_dualchip.OtaError!void {
-        const self: *Cpu0MramOtaBackend = @ptrCast(@alignCast(ctx));
-        self.meta = meta.*;
-    }
-    fn eraseBank(_: *anyopaque, _: u8) net.ota_dualchip.OtaError!void {
-        return error.OtaBackendUnavailable;
-    }
-    fn writeBank(_: *anyopaque, _: u8, _: u32, _: []const u8) net.ota_dualchip.OtaError!void {
-        return error.OtaBackendUnavailable;
-    }
-    fn readBank(_: *anyopaque, _: u8, _: u32, _: []u8) net.ota_dualchip.OtaError!void {
-        return error.OtaBackendUnavailable;
-    }
-    fn setStartupBank(_: *anyopaque, _: u8) net.ota_dualchip.OtaError!void {
-        return error.OtaBackendUnavailable;
-    }
 
-    fn verifySig(_: *anyopaque, digest: *const [32]u8, sig: []const u8) bool {
-        const pubkey = provisioned_ota_pubkey orelse return false;
-        return net.ota_dualchip.verifyEd25519Manifest(&pubkey, digest, sig);
-    }
-    fn requestReboot(_: *anyopaque) void {
-        if (comptime is_freestanding) {
-            const aircr: *volatile u32 = @ptrFromInt(0xE000_ED0C);
-            aircr.* = 0x05FA_0004; // SYSRESETREQ
+    fn requestReboot(ctx: *anyopaque) void {
+        const self: *Cpu0MramOtaBackend = @ptrCast(@alignCast(ctx));
+        self.reboot_requested = true;
+        if (self.hal_ops) |ops| {
+            if (ops.systemReset) |rst_fn| rst_fn(ops.ctx);
         }
     }
+
     fn isSafeToReboot(ctx: *anyopaque) bool {
         const self: *Cpu0MramOtaBackend = @ptrCast(@alignCast(ctx));
         const snap = ui.schedule.readTelemetryStable(&self.ipc_ref.mailbox, 2) orelse return false;
         return ui.schedule.MachineMode.fromRaw(snap.mode) == .standby and snap.relay_closed == 0;
     }
 
-    fn backend(self: *Cpu0MramOtaBackend) net.ota_dualchip.MramBankBackend {
+    pub fn backend(self: *Cpu0MramOtaBackend) net.ota_dualchip.MramBankBackend {
         return .{
             .ctx = @ptrCast(self),
             .eraseBank = &eraseBank,
@@ -169,7 +215,8 @@ const Cpu0MramOtaBackend = struct {
 /// Integrated CPU0 BLE + wired NAU7802 + ESP32-C6 HTTP/WS/MQTT/SNTP/mDNS/Provisioning/OTA + IPC bridge.
 pub const Cpu0CommsRuntime = struct {
     ble_mgr: ble.EspressoBleScaleManager = .{},
-    wired_scale: cpu0_drivers.Nau7802ScaleDriver = .{},
+    ble_bonds: ra8_ble_host.bond_store.BondStore = .{},
+    wired_scale: cpu0_board.Nau7802Adapter = .{},
     net_state: net.state.EspressoNetState = .{},
     c6: net.c6_transport.C6HostTransport = .{},
     web: net.http1_server.EspressoWebServer = undefined,
@@ -196,6 +243,7 @@ pub const Cpu0CommsRuntime = struct {
         hal: net.c6_transport.SpiHal,
     ) void {
         self.ble_mgr = ble.EspressoBleScaleManager.init(.{}, .{});
+        self.ble_bonds = .{};
         self.wired_scale = .{};
         self.net_state = net.state.EspressoNetState.init();
         self.c6 = net.c6_transport.C6HostTransport.init(hal);
@@ -213,7 +261,6 @@ pub const Cpu0CommsRuntime = struct {
             self.c6.otaTransportWithVerifier(&Cpu0MramOtaBackend.verifySig),
         );
         self.web = net.http1_server.EspressoWebServer.init(&self.net_state, &self.ra8_ota, &self.c6_ota);
-        // Require per-device LAN PIN/Bearer token on all mutating boiler & OTA HTTP endpoints.
         self.web.setAuthToken("e24-device-pin");
         self.last_scale_rssi = 0;
         self.was_brewing = false;
@@ -387,7 +434,7 @@ pub const Cpu0CommsRuntime = struct {
         }
         _ = self.c6.poll();
 
-        var hci_buf: [64]u8 = undefined;
+        var hci_buf: [260]u8 = undefined;
         while (self.c6.popHciRx(&hci_buf)) |pkt| {
             switch (net.c6_transport.parseHciH4(pkt)) {
                 .le_adv_uuid16 => |adv| {
@@ -472,14 +519,14 @@ pub const Cpu0CommsRuntime = struct {
             }
         }
 
-        if (self.c6.sockets[net.c6_transport.SocketId.http].rxAvailable() > 0) {
+        if (self.c6.rxAvailable(net.c6_transport.SocketId.http) > 0) {
             _ = self.web.serveOne(self.c6.streamFor(net.c6_transport.SocketId.http)) catch {};
         }
         if (self.c6.wifi.mode == .connected and (now_ms -% self.last_ws_ms) >= 50) {
             self.last_ws_ms = now_ms;
             _ = self.web.pushTelemetryWs(self.c6.streamFor(net.c6_transport.SocketId.http), now_ms) catch {};
         }
-        if (self.c6.sockets[net.c6_transport.SocketId.mqtt].rxAvailable() > 0) {
+        if (self.c6.rxAvailable(net.c6_transport.SocketId.mqtt) > 0) {
             var msg = net.mqtt_ha.MqttClient.ReceivedMessage{};
             if (self.mqtt.pollAndAnnounceOnline(now_ms, &msg) catch false) {
                 _ = self.mqtt.handleIncoming(msg.topic(), msg.payload(), &self.net_state);
@@ -489,7 +536,7 @@ pub const Cpu0CommsRuntime = struct {
             self.last_mqtt_pub_ms = now_ms;
             _ = self.mqtt.publishState(&self.net_state, now_ms) catch {};
         }
-        if (self.c6.sockets[net.c6_transport.SocketId.sntp_udp].rxAvailable() >= net.ntp_rtc.sntp_packet_len) {
+        if (self.c6.rxAvailable(net.c6_transport.SocketId.sntp_udp) >= net.ntp_rtc.sntp_packet_len) {
             var ntp_pkt: [net.ntp_rtc.sntp_packet_len]u8 = undefined;
             const n = self.c6.streamFor(net.c6_transport.SocketId.sntp_udp).read(&ntp_pkt) catch 0;
             if (n == net.ntp_rtc.sntp_packet_len) {
@@ -502,7 +549,7 @@ pub const Cpu0CommsRuntime = struct {
                 } else |_| {}
             }
         }
-        if (self.c6.sockets[net.c6_transport.SocketId.mdns_udp].rxAvailable() > 0) {
+        if (self.c6.rxAvailable(net.c6_transport.SocketId.mdns_udp) > 0) {
             var qbuf: [256]u8 = undefined;
             const qn = self.c6.streamFor(net.c6_transport.SocketId.mdns_udp).read(&qbuf) catch 0;
             if (qn > 0) {
@@ -556,180 +603,61 @@ pub const Cpu0CommsRuntime = struct {
     }
 };
 
-const Cpu0Hw = struct {
-    const scb_vtor: usize = 0xE000_ED08;
-    const scb_cpacr: usize = 0xE000_ED88;
-    const systick_base: usize = 0xE000_E010;
-    const mpu_base: usize = 0xE000_ED90;
-    const sysc_sckdivcr: usize = 0x4001_E020;
-    const sysc_sckdivcr2: usize = 0x4001_E024;
-    const sysc_sckscr: usize = 0x4001_E026;
-    const sysc_prcr: usize = 0x4001_E3FA;
-    const sysc_cpu1ctrl: usize = 0x4001_EC40;
-    const sysc_cpu1initvtor: usize = 0x4001_EC44;
-    const glcdc_base: usize = cpu0_drivers.HwBase.glcdc;
-    const drw_base: usize = cpu0_drivers.HwBase.drw;
-    const riic0_base: usize = cpu0_drivers.HwBase.riic0;
-    const riic1_base: usize = cpu0_drivers.HwBase.riic1;
-    const port1_base: usize = cpu0_drivers.HwBase.port1;
-    const port3_base: usize = cpu0_drivers.HwBase.port3;
-    const port4_base: usize = cpu0_drivers.HwBase.port4;
-    const systick_1ms_reload: u32 = 480_000 - 1;
+fn sendKeepaliveHeartbeat(now_ms: u32) void {
+    const hb = if (now_ms == 0) @as(u32, 1) else now_ms;
+    var cmd = g_ipc_mem.mailbox.command;
+    cmd.m85_heartbeat_ms = hb;
+    cpu0_board.dmb();
+    ui.schedule.writeCommandSeqlock(&g_ipc_mem.mailbox, cmd);
+    cpu0_board.dmb();
+}
 
-    inline fn dmb() void {
-        asm volatile ("dmb sy" ::: .{ .memory = true });
+fn updateBacklight(standby: bool, active_pct: u8) void {
+    const target_pct: u8 = if (standby) 0 else active_pct;
+    if (g_glcdc.backlight_pct != target_pct) {
+        g_glcdc.setBacklightPct(target_pct);
     }
-    inline fn dsb() void {
-        asm volatile ("dsb sy" ::: .{ .memory = true });
-    }
-    inline fn isb() void {
-        asm volatile ("isb sy" ::: .{ .memory = true });
-    }
+    g_backlight_dimmed = target_pct == 0;
+}
 
-    fn enableFpu() void {
-        const cpacr: *volatile u32 = @ptrFromInt(scb_cpacr);
-        cpacr.* |= 0x00F0_0000;
-        dsb();
-        isb();
-    }
-
-    fn setVtor(addr: u32) void {
-        const vtor: *volatile u32 = @ptrFromInt(scb_vtor);
-        vtor.* = addr;
-        dsb();
-        isb();
-    }
-
-    fn setMspLim(limit: u32) void {
-        asm volatile ("msr msplim, %[lim]"
-            :
-            : [lim] "r" (limit),
-            : .{ .memory = true });
-        isb();
-    }
-
-    fn configureMpuIpcNonCacheable() void {
-        const mpu_ctrl: *volatile u32 = @ptrFromInt(mpu_base + 0x04);
-        const mpu_rnr: *volatile u32 = @ptrFromInt(mpu_base + 0x08);
-        const mpu_rbar: *volatile u32 = @ptrFromInt(mpu_base + 0x0C);
-        const mpu_rlar: *volatile u32 = @ptrFromInt(mpu_base + 0x10);
-        const mpu_mair0: *volatile u32 = @ptrFromInt(mpu_base + 0x30);
-
-        dmb();
-        mpu_ctrl.* = 0;
-        mpu_mair0.* = (mpu_mair0.* & ~@as(u32, 0xFF)) | 0x44;
-        mpu_rnr.* = 0;
-        mpu_rbar.* = (0x2218_0000 & ~@as(u32, 0x1F)) | (0b11 << 3) | (0b01 << 1) | 1;
-        mpu_rlar.* = (0x2218_FFE0 & ~@as(u32, 0x1F)) | (0 << 1) | 1;
-        mpu_ctrl.* = 0x05; // PRIVDEFENA | ENABLE
-        dsb();
-        isb();
-    }
-
-    fn initClockTreeAndMstp() void {
-        const prcr: *volatile u16 = @ptrFromInt(sysc_prcr);
-        prcr.* = 0xA500 | 0x0001; // Unlock PRC0 (CGC)
-        const sckdivcr: *volatile u32 = @ptrFromInt(sysc_sckdivcr);
-        const sckdivcr2: *volatile u16 = @ptrFromInt(sysc_sckdivcr2);
-        const sckscr: *volatile u8 = @ptrFromInt(sysc_sckscr);
-        sckdivcr.* = 0x2121_2212;
-        sckdivcr2.* = 0x0010;
-        sckscr.* = 0x00;
-        prcr.* = 0xA500; // Re-lock PRCR
-
-        cpu0_drivers.ungateCpu0Peripherals();
-        cpu0_drivers.initCpu0PinmuxAndIrqs();
-    }
-
-    fn releaseCpu1SafetyCore() void {
-        const prcr: *volatile u16 = @ptrFromInt(sysc_prcr);
-        prcr.* = 0xA500 | 0x0022; // Unlock PRC5 (RST) + PRC1 (LPM)
-        const initvtor: *volatile u32 = @ptrFromInt(sysc_cpu1initvtor);
-        const cpu1ctrl: *volatile u32 = @ptrFromInt(sysc_cpu1ctrl);
-        initvtor.* = board.linker_contract.mram_cpu1_safety.base;
-        dsb();
-        cpu1ctrl.* = 0x0000_0001;
-        prcr.* = 0xA500;
-    }
-
-    fn initSysTick() void {
-        const csr: *volatile u32 = @ptrFromInt(systick_base + 0x00);
-        const rvr: *volatile u32 = @ptrFromInt(systick_base + 0x04);
-        const cvr: *volatile u32 = @ptrFromInt(systick_base + 0x08);
-        csr.* = 0;
-        rvr.* = systick_1ms_reload;
-        cvr.* = 0;
-        csr.* = 0x0000_0007; // ENABLE | TICKINT | CLKSOURCE
-    }
-
-    fn initDisplayPanel(fb_addr: usize) void {
-        g_drw.init(&g_display_surface, drw_base);
-        g_glcdc.init(ui.framebuffer.er_tft070_6_timing, fb_addr, &g_display_surface.storage.clut);
-    }
-
-    fn updateBacklight(standby: bool, active_pct: u8) void {
-        const target_pct: u8 = if (standby) 0 else active_pct;
-        if (g_glcdc.backlight_pct != target_pct) {
-            g_glcdc.setBacklightPct(target_pct);
-        }
-        g_backlight_dimmed = target_pct == 0;
-    }
-
-    fn pollRotary(now_ms: u32) bool {
-        const p3_pcntr2: *const volatile u32 = @ptrFromInt(port3_base + 0x04);
-        const pidr = p3_pcntr2.*;
-        const a = (pidr & (@as(u32, 1) << 0)) != 0;
-        const b = (pidr & (@as(u32, 1) << 1)) != 0;
-        const pressed = (pidr & (@as(u32, 1) << 2)) == 0;
-        var sent_ipc = false;
-
-        const delta = g_rotary.sampleQuadrature(a, b);
-        if (delta != 0) {
-            const act = g_dashboard.handleInput(.{ .rotary = .{ .rotate = delta } });
-            if (g_runtime.dispatchUiAction(act, now_ms, &g_ipc_mem, &g_dashboard)) {
-                sent_ipc = true;
-            }
-        }
-        if (g_rotary.sampleButton(pressed, now_ms)) |ev| {
-            const act = g_dashboard.handleInput(.{ .rotary = ev });
-            if (g_runtime.dispatchUiAction(act, now_ms, &g_ipc_mem, &g_dashboard)) {
-                sent_ipc = true;
-            }
-        }
-        return sent_ipc;
-    }
-
-    fn pollTouch(now_ms: u32) bool {
-        const p1_pcntr2: *const volatile u32 = @ptrFromInt(port1_base + 0x04);
-        const tp_int_low = (p1_pcntr2.* & (@as(u32, 1) << 11)) == 0;
-        var sent_ipc = false;
-        if (g_touch.poll(g_riic1.bus(), tp_int_low, now_ms)) |ev| {
-            const act = g_dashboard.handleInput(.{ .touch = ev });
-            if (g_runtime.dispatchUiAction(act, now_ms, &g_ipc_mem, &g_dashboard)) {
-                sent_ipc = true;
-            }
-        }
-        g_last_touch_pressed = g_touch.pressed;
-        return sent_ipc;
-    }
-
-    fn pollNau7802Scale(now_ms: u32) void {
-        const p4_pcntr2: *const volatile u32 = @ptrFromInt(port4_base + 0x04);
-        const drdy_high = (p4_pcntr2.* & (@as(u32, 1) << 9)) != 0;
-        if (g_runtime.wired_scale.poll(g_riic0.bus(), drdy_high, now_ms)) |_| {
-            g_last_scale_raw = g_runtime.wired_scale.last_raw_counts;
+fn pollRotary(now_ms: u32) bool {
+    const r = cpu0_board.readRotaryPins();
+    var sent_ipc = false;
+    const delta = g_rotary.sampleQuadrature(r.a, r.b);
+    if (delta != 0) {
+        const act = g_dashboard.handleInput(.{ .rotary = .{ .rotate = delta } });
+        if (g_runtime.dispatchUiAction(act, now_ms, &g_ipc_mem, &g_dashboard)) {
+            sent_ipc = true;
         }
     }
-
-    fn sendKeepaliveHeartbeat(now_ms: u32) void {
-        const hb = if (now_ms == 0) @as(u32, 1) else now_ms;
-        var cmd = g_ipc_mem.mailbox.command;
-        cmd.m85_heartbeat_ms = hb;
-        dmb();
-        ui.schedule.writeCommandSeqlock(&g_ipc_mem.mailbox, cmd);
-        dmb();
+    if (g_rotary.sampleButton(r.pressed, now_ms)) |ev| {
+        const act = g_dashboard.handleInput(.{ .rotary = ev });
+        if (g_runtime.dispatchUiAction(act, now_ms, &g_ipc_mem, &g_dashboard)) {
+            sent_ipc = true;
+        }
     }
-};
+    return sent_ipc;
+}
+
+fn pollTouch(now_ms: u32) bool {
+    const tp_int_low = cpu0_board.readTouchIntLow();
+    var sent_ipc = false;
+    if (g_touch.poll(tp_int_low, now_ms)) |ev| {
+        const act = g_dashboard.handleInput(.{ .touch = ev });
+        if (g_runtime.dispatchUiAction(act, now_ms, &g_ipc_mem, &g_dashboard)) {
+            sent_ipc = true;
+        }
+    }
+    g_last_touch_pressed = g_touch.pressed;
+    return sent_ipc;
+}
+
+fn pollNau7802Scale(now_ms: u32) void {
+    const drdy_high = cpu0_board.readScaleDrdyHigh();
+    if (g_runtime.wired_scale.poll(drdy_high, now_ms)) |_| {
+        g_last_scale_raw = g_runtime.wired_scale.last_raw_counts;
+    }
+}
 
 fn faultLoop() callconv(.c) noreturn {
     if (is_freestanding) {
@@ -763,9 +691,9 @@ fn touchIntIrqHandler() callconv(.c) void {
 
 fn resetHandler() callconv(.c) noreturn {
     if (is_freestanding) {
-        Cpu0Hw.enableFpu();
-        Cpu0Hw.setMspLim(@intFromPtr(&_stack_limit));
-        Cpu0Hw.setVtor(@intFromPtr(&g_vectors));
+        cpu0_board.enableFpu();
+        cpu0_board.setMspLim(@intFromPtr(&_stack_limit));
+        cpu0_board.setVtor(@intFromPtr(&g_vectors));
 
         var itcm_ptr: [*]volatile u32 = @ptrCast(&g_ra8_itcm_start);
         const itcm_end: [*]volatile u32 = @ptrCast(&g_ra8_itcm_end);
@@ -777,24 +705,26 @@ fn resetHandler() callconv(.c) noreturn {
             itcm_ptr[0] = itcm_load[0];
         }
 
+        var data_dst: [*]volatile u32 = @ptrCast(&g_ra8_cpu0_data_start);
+        const data_end: [*]volatile u32 = @ptrCast(&g_ra8_cpu0_data_end);
+        var data_src: [*]const u32 = @ptrCast(&g_ra8_cpu0_data_load);
+        while (@intFromPtr(data_dst) < @intFromPtr(data_end)) : ({
+            data_dst += 1;
+            data_src += 1;
+        }) {
+            data_dst[0] = data_src[0];
+        }
+
         var bss_ptr: [*]volatile u32 = @ptrCast(&g_ra8_cpu0_bss_start);
         const bss_end: [*]volatile u32 = @ptrCast(&g_ra8_cpu0_bss_end);
         while (@intFromPtr(bss_ptr) < @intFromPtr(bss_end)) : (bss_ptr += 1) {
             bss_ptr[0] = 0;
         }
-        var data_ptr: [*]volatile u32 = @ptrCast(&g_ra8_cpu0_data_start);
-        const data_end: [*]volatile u32 = @ptrCast(&g_ra8_cpu0_data_end);
-        var load_ptr: [*]const u32 = @ptrCast(&g_ra8_cpu0_data_load);
-        while (@intFromPtr(data_ptr) < @intFromPtr(data_end)) : ({
-            data_ptr += 1;
-            load_ptr += 1;
-        }) {
-            data_ptr[0] = load_ptr[0];
-        }
 
-        Cpu0Hw.initClockTreeAndMstp();
-        Cpu0Hw.configureMpuIpcNonCacheable();
-        Cpu0Hw.releaseCpu1SafetyCore();
+        // Configure MPU (Non-Cacheable SRAM_IPC), PLL1 clocks, MSTP, verified pinmux, and release CPU1 via `ra8_hal.dual_core`.
+        cpu0_board.configureMpuIpcNonCacheable();
+        cpu0_board.initClocksMstpAndPinmux();
+        _ = cpu0_board.releaseCpu1(@ptrCast(&g_ra8_cpu1_vtor_base), @ptrCast(&g_ra8_cpu1_stack_top_addr));
 
         const crashlog: *volatile CrashLogHeader = &g_crashlog;
         if (crashlog.magic != 0xE590_C0DE) {
@@ -806,53 +736,61 @@ fn resetHandler() callconv(.c) noreturn {
             crashlog.reset_count +%= 1;
         }
 
-        // Initialize RIIC0/1, NAU7802 scale, ESP32-C6 SPI, BLE scale manager, networking, GLCDC+DRW, and dashboard.
-        g_riic0.initHardware();
-        g_riic1.initHardware();
+        // Initialize RIIC0/1, GT911 touch, NAU7802 scale, ESP32-C6 SPI, BLE, networking, GLCDC+DRW, and dashboard.
+        g_riic0 = cpu0_board.HalI2cBus.init(board.pinmux.i2c.scale_channel, board.pinmux.i2c.scale_speed_hz);
+        g_riic1 = cpu0_board.HalI2cBus.init(board.pinmux.i2c.touch_channel, board.pinmux.i2c.touch_speed_hz);
+        g_touch.attach(g_riic1.bus());
         g_c6_spi.initHardware();
         g_runtime.initInPlace(&g_ipc_mem, g_c6_spi.hal());
-        _ = g_runtime.wired_scale.init(g_riic0.bus());
+        _ = g_runtime.wired_scale.attach(g_riic0.bus());
+
         g_display_surface.initInPlace();
-        Cpu0Hw.initDisplayPanel(@intFromPtr(&g_display_surface.storage.buffers[0]));
+        g_drw.init(&g_display_surface);
+        g_glcdc.init(
+            ui.framebuffer.er_tft070_6_timing,
+            @intFromPtr(&g_display_surface.storage.buffers[0]),
+            &g_display_surface.storage.clut,
+        );
         g_dashboard = ui.dashboard.Dashboard.init();
         g_dashboard.render(.clut8_double, &g_display_surface, g_drw.accel());
         _ = g_display_surface.commitOnVsync();
         g_glcdc.swapFramebuffer(@intFromPtr(&g_display_surface.storage.buffers[g_display_surface.storage.front_idx]));
 
-        Cpu0Hw.initSysTick();
+        cpu0_board.initSysTick();
         asm volatile ("cpsie i" ::: .{ .memory = true });
-        Cpu0Hw.sendKeepaliveHeartbeat(1);
+        sendKeepaliveHeartbeat(1);
 
         var last_frame_ms: u32 = 0;
         var last_hb_ms: u32 = 0;
         while (true) {
             const now_ms: u32 = @as(*const volatile u32, &g_cpu0_ms).*;
-            const rot_sent = Cpu0Hw.pollRotary(now_ms);
-            const touch_sent = Cpu0Hw.pollTouch(now_ms);
+            const rot_sent = pollRotary(now_ms);
+            const touch_sent = pollTouch(now_ms);
             if (rot_sent or touch_sent) {
                 last_hb_ms = now_ms;
-                Cpu0Hw.dmb();
+                cpu0_board.dmb();
             }
 
             if ((now_ms -% last_frame_ms) >= 50) {
                 last_frame_ms = now_ms;
-                Cpu0Hw.dmb();
+                cpu0_board.dmb();
                 const snap = ui.schedule.readTelemetryStable(&g_ipc_mem.mailbox, 2);
                 if (snap) |s| {
                     const in_standby = ui.schedule.MachineMode.fromRaw(s.mode) == .standby;
-                    Cpu0Hw.updateBacklight(in_standby, g_dashboard.backlightLevelPct());
+                    updateBacklight(in_standby, g_dashboard.backlightLevelPct());
                 }
-                Cpu0Hw.pollNau7802Scale(now_ms);
+                pollNau7802Scale(now_ms);
 
                 const ui_sent = g_dashboard.flushPendingCommand(&g_ipc_mem.mailbox, if (now_ms == 0) 1 else now_ms);
                 const comms_sent = g_runtime.step(now_ms, &g_ipc_mem, &g_dashboard, snap);
                 if (ui_sent or comms_sent) {
                     last_hb_ms = now_ms;
-                    Cpu0Hw.dmb();
+                    cpu0_board.dmb();
                 } else if ((now_ms -% last_hb_ms) >= 200) {
                     last_hb_ms = now_ms;
-                    Cpu0Hw.sendKeepaliveHeartbeat(now_ms);
+                    sendKeepaliveHeartbeat(now_ms);
                 }
+                cpu0_board.refreshWdt0();
                 g_dashboard.render(.clut8_double, &g_display_surface, g_drw.accel());
                 _ = g_display_surface.commitOnVsync();
                 g_glcdc.swapFramebuffer(@intFromPtr(&g_display_surface.storage.buffers[g_display_surface.storage.front_idx]));
@@ -881,8 +819,8 @@ const g_vectors: [48]VectorEntry = if (is_freestanding) blk: {
     vecs[13] = null;
     vecs[14] = @ptrCast(&faultLoop);
     vecs[15] = @ptrCast(&sysTickHandler);
-    vecs[16] = @ptrCast(&glcdcVsyncIrqHandler); // NVIC IRQ0: GLCDC VSYNC line detect
-    vecs[17] = @ptrCast(&touchIntIrqHandler); // NVIC IRQ1: GT911 P111 TP_INT_N
+    vecs[16] = @ptrCast(&glcdcVsyncIrqHandler);
+    vecs[17] = @ptrCast(&touchIntIrqHandler);
     break :blk vecs;
 } else @splat(null);
 
@@ -896,11 +834,7 @@ comptime {
     }
 }
 
-test {
-    _ = cpu0_drivers;
-}
-
-test "CPU0 links BLE + Net + ESP32-C6 transport + IPC bridge + ProfileProgram upload cleanly" {
+test "CPU0 links BLE + Net + ra8_c6proto transport + IPC bridge + ProfileProgram upload cleanly" {
     try std.testing.expect(!board.memory_map.has_external_sdram);
     try std.testing.expectEqual(@as(usize, board.linker_contract.ipc_mailbox_base), ui.schedule.shared_sram_base);
     try std.testing.expectEqualStrings("SIN035R", board.gaggia_e24.profile.model_code);
@@ -908,18 +842,24 @@ test "CPU0 links BLE + Net + ESP32-C6 transport + IPC bridge + ProfileProgram up
     try std.testing.expectEqual(@as(usize, 48), g_vectors.len);
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(OfsOptionBlock));
 
-    // End-to-end host verification of Cpu0CommsRuntime (BLE scale -> UI + M33 IPC + Net bridge + Wi-Fi status).
     var ipc_mem = ui.schedule.SharedIpcMemory{};
     var dash = ui.dashboard.Dashboard.init();
     var spi = net.c6_transport.Ra8d2C6Spi{};
     var rt: Cpu0CommsRuntime = undefined;
     rt.initInPlace(&ipc_mem, spi.hal());
 
-    // Simulate C6 Wi-Fi connected + BLE Bookoo scale live reading.
-    var wire: [@sizeOf(net.c6_transport.FrameHeader) + 64]u8 = undefined;
-    const wifi_len = net.c6_transport.C6HostTransport.encodeFrame(.serial_ctrl, 0, 1, "WIFI:1:192.168.1.99:-52:BrewLab", &wire).?;
-    try std.testing.expect(rt.c6.ingestWireFrame(wire[0..wifi_len]));
+    // Inject Wi-Fi connected event + REST target change over canonical ESP-Hosted-MCU SPI framing.
+    var wire: [128]u8 = undefined;
+    const wlen = net.c6_transport.C6HostTransport.encodeFrame(
+        .serial_ctrl,
+        0,
+        1,
+        "WIFI:1:192.168.1.99:-52:BrewLab",
+        &wire,
+    ).?;
+    try std.testing.expect(rt.c6.ingestWireFrame(wire[0..wlen]));
 
+    // Connect a Bookoo BLE scale and stream 18.4 g weight over canonical ra8_c6proto HCI framing.
     rt.ble_mgr.attachScale(.bookoo, 100);
     rt.ble_mgr.client.state = .ready;
     rt.ble_mgr.client.conn_handle = 0x0040;
@@ -928,12 +868,9 @@ test "CPU0 links BLE + Net + ESP32-C6 transport + IPC bridge + ProfileProgram up
     const hci_len = net.c6_transport.C6HostTransport.encodeFrame(.hci, 0, 2, acl.slice(), &wire).?;
     try std.testing.expect(rt.c6.ingestWireFrame(wire[0..hci_len]));
 
-    // Queue a REST set_target_temp command and verify it bridges into ESP1 SharedBlock!
     try std.testing.expect(rt.net_state.setTargetTempX100(9350));
-
     var tel = ui.schedule.Telemetry{};
     tel.mode = @backingInt(ui.schedule.MachineMode.ready);
-    tel.temp_c_x100 = 9300;
     const sent = rt.step(200, &ipc_mem, &dash, tel);
     try std.testing.expect(sent);
     try std.testing.expectEqual(@as(u8, @backingInt(ui.schedule.CommandType.set_targets)), ipc_mem.mailbox.command.cmd_type);
@@ -944,7 +881,7 @@ test "CPU0 links BLE + Net + ESP32-C6 transport + IPC bridge + ProfileProgram up
     try std.testing.expectEqualStrings("192.168.1.99", dash.wifi_status.ipSlice());
     try std.testing.expectEqualStrings("BrewLab", dash.wifi_status.ssidSlice());
 
-    // Profile editor Apply publishes CRC32 ProfileProgram into ActiveProfileSlot and emits load_profile!
+    // Profile editor Apply publishes CRC32 ProfileProgram into ActiveProfileSlot and emits load_profile.
     _ = dash.activateControl(.pe_apply);
     _ = dash.flushPendingCommand(&ipc_mem.mailbox, 300);
     const sent_prof = rt.step(350, &ipc_mem, &dash, tel);
@@ -986,17 +923,67 @@ test "CPU0 dispatches all UiAction variants and bridges wired NAU7802 scale to U
     try std.testing.expectEqual(net.ota_dualchip.Ra8Phase.confirmed, rt.ra8_ota.phase);
 }
 
-test "CPU0 OTA backend fails closed on unprovisioned builds and unimplemented MRAM flash ops" {
+test "CPU0 OTA backend wires fw_ota.ra8_mram_bank and fails closed on unprovisioned Ed25519 builds" {
     var ipc_mem = ui.schedule.SharedIpcMemory{};
     var ota_be = Cpu0MramOtaBackend{ .ipc_ref = &ipc_mem };
     const be = ota_be.backend();
 
-    // Unimplemented MRAM hardware operations must return OtaBackendUnavailable (never silent no-op).
+    // On host without injected HAL ops, flash ops cleanly return OtaBackendUnavailable.
     try std.testing.expectError(error.OtaBackendUnavailable, be.eraseBank(be.ctx, 1));
     try std.testing.expectError(error.OtaBackendUnavailable, be.writeBank(be.ctx, 1, 0, "abc"));
     var read_buf: [8]u8 = @splat(0xAA);
     try std.testing.expectError(error.OtaBackendUnavailable, be.readBank(be.ctx, 1, 0, &read_buf));
     try std.testing.expectError(error.OtaBackendUnavailable, be.setStartupBank(be.ctx, 1));
+
+    // With fw_ota.ra8_mram_bank MramHalOps bound, erase/write/read/swap execute end-to-end.
+    const MockMram = struct {
+        buf: [64]u8 = @splat(0xFF),
+        startup_bank: u8 = 0,
+        fn erase(ctx: ?*anyopaque, _: u32, _: u8) u16 {
+            const m: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memset(&m.buf, 0xFF);
+            return 0;
+        }
+        fn write(ctx: ?*anyopaque, addr: u32, src: [*]const u8, len: u32, _: u8) u16 {
+            const m: *@This() = @ptrCast(@alignCast(ctx.?));
+            const off = addr - board.linker_contract.mram_app_slot_b.base;
+            @memcpy(m.buf[off..][0..len], src[0..len]);
+            return 0;
+        }
+        fn read(ctx: ?*anyopaque, addr: u32, dst: [*]u8, len: u32) u16 {
+            const m: *@This() = @ptrCast(@alignCast(ctx.?));
+            const off = addr - board.linker_contract.mram_app_slot_b.base;
+            @memcpy(dst[0..len], m.buf[off..][0..len]);
+            return 0;
+        }
+        fn swap(ctx: ?*anyopaque, target: u8, _: bool) u16 {
+            const m: *@This() = @ptrCast(@alignCast(ctx.?));
+            m.startup_bank = target;
+            return 0;
+        }
+        fn wdtArm(_: ?*anyopaque, _: u32) u16 {
+            return 0;
+        }
+        fn wdtRefresh(_: ?*anyopaque) u16 {
+            return 0;
+        }
+    };
+    var mm = MockMram{};
+    ota_be.hal_ops = .{
+        .ctx = @ptrCast(&mm),
+        .eraseBlock = &MockMram.erase,
+        .writeBlock = &MockMram.write,
+        .readMem = &MockMram.read,
+        .setStartupArea = &MockMram.swap,
+        .wdtArm = &MockMram.wdtArm,
+        .wdtRefresh = &MockMram.wdtRefresh,
+    };
+    try be.eraseBank(be.ctx, 1);
+    try be.writeBank(be.ctx, 1, 0, "ESPRESSO");
+    try be.readBank(be.ctx, 1, 0, &read_buf);
+    try std.testing.expectEqualStrings("ESPRESSO", &read_buf);
+    try be.setStartupBank(be.ctx, 1);
+    try std.testing.expectEqual(@as(u8, 1), mm.startup_bank);
 
     // Unprovisioned default build must refuse signatures even from RFC 8032 Test Vector 1.
     const Ed25519 = std.crypto.sign.Ed25519;
@@ -1013,7 +1000,6 @@ test "CPU0 OTA backend fails closed on unprovisioned builds and unimplemented MR
         try std.testing.expect(!be.verifySignature(be.ctx, &digest, &sig));
     }
 
-    // parseOtaPubkey rejects null/short/bad hex and decodes valid 64-hex keys.
     try std.testing.expect(parseOtaPubkey(null) == null);
     try std.testing.expect(parseOtaPubkey("deadbeef") == null);
     try std.testing.expect(parseOtaPubkey("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") == null);
