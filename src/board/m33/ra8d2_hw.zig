@@ -467,7 +467,7 @@ const Spi0BusCtx = struct {
         const cs = board.pinmux.pins.rtd_spi_cs_n.encoded();
         _ = ra8_hal.gpio.write(cs, 0);
         defer _ = ra8_hal.gpio.write(cs, 1);
-        const rc = ra8_hal.spi.writeRead(0, tx.ptr, rx.ptr, @intCast(tx.len), 1);
+        const rc = ra8_hal.spi.writeRead(0, tx.ptr, rx.ptr, @intCast(tx.len), 7); // SPB = 7 (8-bit frame)
         if (rc != 0) return error.IoError;
     }
 
